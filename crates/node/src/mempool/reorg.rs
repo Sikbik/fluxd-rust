@@ -150,6 +150,17 @@ impl Replay {
         }
     }
 
+    /// A rejected trial restored the exact tip from before this replay.
+    /// No provisional block touched the private graph. Keep all residents
+    /// even if shutdown arrived during the final restoration commit.
+    pub fn restore(self, pool: &Mutex<Mempool>) -> Result<(), String> {
+        let old = self
+            .survivors
+            .into_inner()
+            .map_err(|_| "mempool lock poisoned")?;
+        Self::publish(pool, old)
+    }
+
     /// Without the complete set of confirmations even a previously valid
     /// resident could be mined or conflicted. Release the admission pause
     /// without exposing that stale graph or attempting further chain reads.

@@ -15,6 +15,7 @@ struct TestStore {
     fail_after: Mutex<Option<usize>>,
     halted: AtomicBool,
     reads: AtomicUsize,
+    check_selection_lock: Mutex<Option<Arc<Mutex<()>>>>,
     pause: Mutex<
         Option<(
             oneshot::Sender<std::thread::ThreadId>,
@@ -35,6 +36,14 @@ impl KeyValueStore for TestStore {
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.check_health()?;
+        if column == Column::Meta && key == b"best_header" {
+            if let Some(writer) = self.check_selection_lock.lock().unwrap().take() {
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+            }
+        }
         self.inner.get(column, key)
     }
     fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
@@ -77,6 +86,7 @@ impl KeyValueStore for TestStore {
 
 struct Fixture {
     cs: Arc<ChainState<TestStore>>,
+    store: Arc<TestStore>,
     params: Arc<ChainParams>,
     flags: ValidationFlags,
     policy: MempoolPolicy,
@@ -134,19 +144,25 @@ fn coinbase(params: &ChainParams, height: i32, branch: u8) -> Transaction {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_storage(ChainStateOptions::standard(), 16_000_000)
+    }
+
+    fn with_storage(options: ChainStateOptions, file_size: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(TestStore {
+            inner: MemoryStore::new(),
+            fail_after: Mutex::new(None),
+            halted: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
+            check_selection_lock: Mutex::new(None),
+            pause: Mutex::new(None),
+        });
         let cs = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
-            Arc::new(TestStore {
-                inner: MemoryStore::new(),
-                fail_after: Mutex::new(None),
-                halted: AtomicBool::new(false),
-                reads: AtomicUsize::new(0),
-                pause: Mutex::new(None),
-            }),
-            FlatFileStore::new(dir.path(), 16_000_000).unwrap(),
-            FlatFileStore::new_with_prefix(dir.path(), "undo", 16_000_000).unwrap(),
+            store.clone(),
+            FlatFileStore::new(dir.path(), file_size).unwrap(),
+            FlatFileStore::new_with_prefix(dir.path(), "undo", file_size).unwrap(),
             1024,
-            ChainStateOptions::standard(),
+            options,
         ));
         let params = Arc::new(chain_params(Network::Regtest));
         let flags = ValidationFlags {
@@ -173,6 +189,7 @@ impl Fixture {
         policy.limit_free_relay_kb_per_minute = 0;
         Self {
             cs,
+            store,
             params,
             flags,
             policy,
@@ -273,6 +290,8 @@ impl Fixture {
         (parent, next, first)
     }
 }
+
+mod recovery;
 
 #[tokio::test]
 async fn reorg_restores_dependencies_and_prunes_conflicts_without_txindex() {

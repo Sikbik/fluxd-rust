@@ -81,6 +81,8 @@ pub use genesis::GENESIS_COINBASE_TXID;
 mod publication;
 #[cfg(test)]
 mod publication_tests;
+mod reorg;
+pub use reorg::REORG_FALLBACK;
 mod utxo_info;
 use publication::consensus_lock;
 
@@ -2111,6 +2113,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 None => true,
             };
             if should_update_best {
+                self.check_header_promotion(&entry, best, &pending)?;
                 best = Some((hash, work));
                 self.index.set_best_header(batch, &hash);
             }
@@ -2481,6 +2484,7 @@ impl<S: KeyValueStore> ChainState<S> {
                                     None => true,
                                 };
                                 if should_update_best {
+                                    self.check_header_promotion(&updated, *best, pending)?;
                                     *best = Some((hash, expected_work));
                                     self.index.set_best_header(batch, &hash);
                                 }
@@ -2495,6 +2499,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     None => true,
                 };
                 if should_update_best {
+                    self.check_header_promotion(&existing, *best, pending)?;
                     *best = Some((hash, existing_work));
                     self.index.set_best_header(batch, &hash);
                 }
@@ -2703,6 +2708,7 @@ impl<S: KeyValueStore> ChainState<S> {
             None => true,
         };
         if should_update_best {
+            self.check_header_promotion(&entry, *best, pending)?;
             *best = Some((hash, new_work));
             self.index.set_best_header(batch, &hash);
         }
@@ -6037,7 +6043,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let tip_height = i64::from(tip.height);
         let keep_blocks = Self::block_retention(tip_height);
         let prune_height = tip_height - (keep_blocks + 1);
-        if prune_height < 0 {
+        if prune_height < 0 || self.reorg_fallback()?.is_some() {
             return Ok(());
         }
         let prune_height =
@@ -6640,12 +6646,21 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     fn prune_block_undo(&self, height: i32, batch: &mut WriteBatch) -> Result<(), ChainStateError> {
-        if !self.options.prune_undo || height < 0 {
+        if !self.options.prune_undo || height < 0 || self.reorg_fallback()?.is_some() {
             return Ok(());
         }
         let tip = i64::from(height);
         let start = (tip - Self::undo_retention(tip - 1) - 1).max(0);
         let end = tip - Self::undo_retention(tip) - 1;
+        self.prune_undo_range(start, end, batch)
+    }
+
+    fn prune_undo_range(
+        &self,
+        start: i64,
+        end: i64,
+        batch: &mut WriteBatch,
+    ) -> Result<(), ChainStateError> {
         for prune_height in start..=end {
             if let Some(hash) = self.index.height_hash(prune_height as i32)? {
                 batch.delete(Column::BlockUndo, hash);

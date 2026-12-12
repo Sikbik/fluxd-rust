@@ -24537,23 +24537,56 @@ pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
         .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "Block decode failed"))?;
     let hash = block.header.hash();
 
-    let mut block_present = false;
-    if let Some(entry) = chainstate.header_entry(&hash).map_err(map_internal)? {
-        block_present = true;
+    let duplicate = || -> Result<Option<Value>, RpcError> {
+        let Some(entry) = chainstate.header_entry(&hash).map_err(map_internal)? else {
+            return Ok(None);
+        };
         if entry.has_block() {
-            return Ok(Value::String("duplicate".to_string()));
+            return Ok(Some(Value::String("duplicate".to_string())));
         }
         if entry.is_failed() {
-            return Ok(Value::String("duplicate-invalid".to_string()));
+            return Ok(Some(Value::String("duplicate-invalid".to_string())));
         }
         if chainstate
-            .unconnected_block_bytes(&hash)
+            .has_unconnected_block(&hash)
             .map_err(map_internal)?
-            .is_some()
         {
-            return Ok(Value::String("duplicate-inconclusive".to_string()));
+            return Ok(Some(Value::String("duplicate-inconclusive".to_string())));
         }
+        Ok(None)
+    };
+    if let Some(value) = duplicate()? {
+        return Ok(value);
     }
+    let prev_hash = block.header.prev_block;
+    let is_genesis = prev_hash == [0u8; 32] && hash == chain_params.consensus.hash_genesis_block;
+    let height = if is_genesis {
+        0
+    } else if let Some(parent) = chainstate.header_entry(&prev_hash).map_err(map_internal)? {
+        parent.height.saturating_add(1)
+    } else {
+        return Ok(Value::String("inconclusive".to_string()));
+    };
+    // Only the context-free checks can precede the writer. Prepare header
+    // selection, failure and connection against the same tips we commit to.
+    let validated = fluxd_chainstate::validation::validate_block_with_txids(
+        &block,
+        height,
+        &chain_params.consensus,
+        flags,
+    );
+    let writer = write_lock
+        .lock()
+        .map_err(|_| map_internal("write lock poisoned"))?;
+    if let Some(value) = duplicate()? {
+        return Ok(value);
+    }
+    let block_present = chainstate
+        .header_entry(&hash)
+        .map_err(map_internal)?
+        .is_some();
+    let best = chainstate.best_block().map_err(map_internal)?;
+    let fallback = chainstate.reorg_fallback().map_err(map_internal)?;
     let duplicate_value = Value::String("duplicate".to_string());
     let map_result = |value: Value| {
         if block_present {
@@ -24568,41 +24601,35 @@ pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
         chainstate
             .mark_header_failed(&mut batch, &hash)
             .map_err(map_internal)?;
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| map_internal("write lock poisoned"))?;
+        if let Some(selected) = chainstate.best_header().map_err(map_internal)? {
+            if crate::header_descends_from(chainstate, selected.hash, hash, height)
+                .map_err(map_internal)?
+            {
+                if let Some(good) = fallback.or_else(|| best.as_ref().map(|tip| tip.hash)) {
+                    chainstate
+                        .stage_reorg_header(&mut batch, &good)
+                        .map_err(map_internal)?;
+                }
+            }
+        }
         chainstate.commit_batch(batch).map_err(map_internal)?;
         Ok(())
     };
 
-    let prev_hash = block.header.prev_block;
-    let best = chainstate.best_block().map_err(map_internal)?;
-    let is_genesis = prev_hash == [0u8; 32] && hash == chain_params.consensus.hash_genesis_block;
     let extends_tip = match best.as_ref() {
         Some(tip) => tip.hash == prev_hash,
         None => is_genesis,
     };
 
-    let height = if is_genesis {
-        0
-    } else {
-        match best.as_ref() {
-            Some(tip) if tip.hash == prev_hash => tip.height + 1,
-            _ => -1,
-        }
-    };
-
-    if extends_tip {
-        if height < 0 {
+    if extends_tip && fallback.is_none() {
+        if best
+            .as_ref()
+            .is_some_and(|tip| tip.height.checked_add(1) != Some(height))
+        {
             return Ok(map_result(Value::String("inconclusive".to_string())));
         }
 
-        let txids = match fluxd_chainstate::validation::validate_block_with_txids(
-            &block,
-            height,
-            &chain_params.consensus,
-            flags,
-        ) {
+        let txids = match validated {
             Ok(txids) => txids,
             Err(err) => {
                 let reason = err.to_string();
@@ -24653,7 +24680,10 @@ pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
                 })));
             }
             Err(ChainStateError::MissingInput) => {
-                return Ok(map_result(Value::String("missing input".to_string())))
+                if block_present {
+                    mark_block_failed()?;
+                }
+                return Ok(map_result(Value::String("missing input".to_string())));
             }
             Err(ChainStateError::MissingHeader) => {
                 return Ok(map_result(Value::String("missing header".to_string())))
@@ -24668,24 +24698,10 @@ pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
         };
         chainstate.delete_unconnected_block(&mut batch, &hash);
 
-        let purge = {
-            let _guard = write_lock
-                .lock()
-                .map_err(|_| map_internal("write lock poisoned"))?;
-            let current_tip = chainstate.best_block().map_err(map_internal)?;
-            if let Some(tip) = current_tip {
-                if tip.hash == hash {
-                    return Ok(Value::String("duplicate".to_string()));
-                }
-                if tip.hash != prev_hash {
-                    return Ok(map_result(Value::String("inconclusive".to_string())));
-                }
-            }
-            chainstate.commit_batch(batch).map_err(map_internal)?;
-            // A competing activation must not replay this block before its purge.
+        chainstate.commit_batch(batch).map_err(map_internal)?;
+        let purge =
             crate::purge_mempool_for_connected_block(mempool, height, &block, txids.as_slice())
-                .map_err(map_internal)?
-        };
+                .map_err(map_internal)?;
         if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
             let current_estimate = crate::current_fee_estimate(chainstate);
             if let Ok(mut estimator) = fee_estimator.lock() {
@@ -24738,7 +24754,7 @@ pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
             }
             Err(ChainStateError::Validation(err)) => {
                 let reason = err.to_string();
-                if block_present {
+                if block_present && ChainStateError::Validation(err).is_poisoning_block_error() {
                     mark_block_failed()?;
                 }
                 return Ok(map_result(Value::String(if reason.is_empty() {
@@ -24750,12 +24766,10 @@ pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
             Err(err) => return Err(map_internal(err.to_string())),
         };
 
-    if let Err(err) = fluxd_chainstate::validation::validate_block_with_txids(
-        &block,
-        header_entry.height,
-        &chain_params.consensus,
-        flags,
-    ) {
+    if header_entry.height != height {
+        return Ok(map_result(Value::String("inconclusive".to_string())));
+    }
+    if let Err(err) = validated {
         let reason = err.to_string();
         let non_poisoning = ChainStateError::Validation(err).is_non_poisoning_block_error();
         if block_present && !non_poisoning {
@@ -24769,20 +24783,8 @@ pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
     }
 
     chainstate.store_unconnected_block_bytes(&mut batch, &hash, bytes.as_slice());
-
-    {
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| map_internal("write lock poisoned"))?;
-        if chainstate
-            .header_entry(&hash)
-            .map_err(map_internal)?
-            .is_some_and(|entry| entry.has_block())
-        {
-            return Ok(Value::String("duplicate".to_string()));
-        }
-        chainstate.commit_batch(batch).map_err(map_internal)?;
-    }
+    chainstate.commit_batch(batch).map_err(map_internal)?;
+    drop(writer);
 
     let activated = crate::reorg::Activation {
         chainstate,

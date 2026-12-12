@@ -512,40 +512,14 @@ fn collect_ancestors_topo(
     }
 }
 
-/// Builds a complete, operator-signed PON block extending `prev_hash` at `next_height`.
+/// Builds an unsigned PON block extending `prev_hash` at `next_height`.
 ///
 /// Mirrors C++ `CreateNewBlock` + `PONMinter` coinbase layout:
 /// - `vout[0]` = `dev_fund_address` receiving `(block_subsidy - sum(fluxnode_payouts)) + total_fees`
 /// - `vout[1..]` = deterministic FluxNode tier payouts (Cumulus, Nimbus, Stratus), followed by
 ///   exchange / foundation / swap-pool outputs if active at `next_height`.
-#[allow(clippy::too_many_arguments, dead_code)]
-pub fn build_pon_block<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    mempool: &Mutex<Mempool>,
-    mempool_policy: &MempoolPolicy,
-    chain_params: &ChainParams,
-    identity: &ActiveFluxnodeIdentity,
-    prev_hash: Hash256,
-    next_height: i32,
-    block_time: u32,
-    bits: u32,
-) -> Result<(Block, Vec<Hash256>, i64), String> {
-    build_pon_block_inner(
-        chainstate,
-        mempool,
-        mempool_policy,
-        chain_params,
-        identity,
-        prev_hash,
-        next_height,
-        block_time,
-        bits,
-        true,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
-fn build_pon_block_inner<S: KeyValueStore>(
+fn build_unsigned_pon_block<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
     mempool_policy: &MempoolPolicy,
@@ -717,7 +691,7 @@ fn build_pon_block_inner<S: KeyValueStore>(
         .map_err(|err| format!("sapling root computation failed: {err}"))?;
     let merkle_root = compute_merkle_root(&txids);
 
-    let mut header = BlockHeader {
+    let header = BlockHeader {
         version: PON_VERSION,
         prev_block: prev_hash,
         merkle_root,
@@ -729,10 +703,6 @@ fn build_pon_block_inner<S: KeyValueStore>(
         nodes_collateral: identity.collateral.clone(),
         block_sig: Vec::new(),
     };
-
-    // Note: PON block header hash excludes `block_sig` (mirroring C++ `CBlockHeader::GetHash()`).
-    let block_hash = header.hash();
-    header.block_sig = identity.sign_pon_block_hash(&block_hash)?;
 
     let block = Block {
         header,
@@ -834,6 +804,37 @@ fn evict_invalid_template_txs<S: KeyValueStore>(
     evicted_txids.len()
 }
 
+// The writer keeps the marker and tip stable while checking and signing, and
+// again while committing. Template assembly and proof checks stay off the lock.
+fn verify_mint_tip<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    _writer: &std::sync::MutexGuard<'_, ()>,
+    expected: &Hash256,
+    next_height: i32,
+) -> Result<(), String> {
+    if chainstate
+        .reorg_fallback()
+        .map_err(|err| err.to_string())?
+        .is_some()
+    {
+        return Err("reorganization recovery is pending".into());
+    }
+    match chainstate
+        .best_block()
+        .map_err(|err| format!("best_block read failed: {err}"))?
+    {
+        Some(tip) if tip.hash != *expected || tip.height.checked_add(1) != Some(next_height) => {
+            Err(format!(
+                "tip moved before minting (expected {}, now {})",
+                hash256_to_hex(expected),
+                hash256_to_hex(&tip.hash)
+            ))
+        }
+        None if next_height != 0 => Err("missing best block tip for non-genesis PON block".into()),
+        _ => Ok(()),
+    }
+}
+
 /// Validates, connects, commits, purges mempool, updates fee estimator, emits ZMQ, and announces
 /// a newly minted PON block to connected P2P peers.
 ///
@@ -863,7 +864,7 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
     let mut mempool_attempts = 0usize;
 
     let (block, txids, block_hash, block_bytes, total_fees) = loop {
-        let (block, txids, total_fees) = build_pon_block_inner(
+        let (mut block, txids, total_fees) = build_unsigned_pon_block(
             chainstate,
             mempool,
             mempool_policy,
@@ -876,7 +877,15 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
             include_mempool,
         )?;
 
+        // C++ excludes the signature from the PoN header hash.
         let block_hash = block.header.hash();
+        {
+            let writer = write_lock
+                .lock()
+                .map_err(|_| "chainstate write lock poisoned".to_string())?;
+            verify_mint_tip(chainstate, &writer, &prev_hash, next_height)?;
+            block.header.block_sig = identity.sign_pon_block_hash(&block_hash)?;
+        }
         let block_bytes = block
             .consensus_encode()
             .map_err(|err| format!("pon block encode failed: {err}"))?;
@@ -929,23 +938,10 @@ pub fn mint_and_connect_pon_block<S: KeyValueStore>(
         }
 
         let attempt = {
-            let _guard = write_lock
+            let writer = write_lock
                 .lock()
                 .map_err(|_| "chainstate write lock poisoned".to_string())?;
-            let current_tip = chainstate
-                .best_block()
-                .map_err(|err| format!("best_block read failed: {err}"))?;
-            if let Some(tip) = current_tip {
-                if tip.hash != prev_hash {
-                    return Err(format!(
-                        "tip moved before commit (expected {}, now {})",
-                        hash256_to_hex(&prev_hash),
-                        hash256_to_hex(&tip.hash)
-                    ));
-                }
-            } else if next_height != 0 {
-                return Err("missing best block tip for non-genesis PON block".to_string());
-            }
+            verify_mint_tip(chainstate, &writer, &prev_hash, next_height)?;
 
             match chainstate.connect_block(
                 &block,
@@ -1201,6 +1197,10 @@ fn evaluate_slot_eligibility<S: KeyValueStore>(
         return EligibilityCheck::RetryAfter(Duration::from_secs(2));
     }
 
+    if !matches!(chainstate.reorg_fallback(), Ok(None)) {
+        return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
+    }
+
     // 5-second burst guard matching C++ `pon-minter.cpp:178`.
     if now.saturating_sub(prev_entry.time as i64) < MIN_BLOCK_GAP_SECS {
         return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
@@ -1323,6 +1323,13 @@ fn reverify_and_mint_pon_block<S: KeyValueStore>(
         return MintAttemptOutcome::Skipped;
     }
 
+    // A rank wait can straddle a cancelled trial. Do not reserve a slot
+    // against its temporary tip. Signing and publication recheck under lock.
+    match chainstate.reorg_fallback() {
+        Ok(None) => {}
+        Ok(Some(_)) => return MintAttemptOutcome::Skipped,
+        Err(err) => return MintAttemptOutcome::TransientError(err.to_string()),
+    }
     let current_tip = match chainstate.best_block() {
         Ok(Some(t)) => t,
         Ok(None) => return MintAttemptOutcome::Skipped,
@@ -2200,22 +2207,36 @@ mod tests {
         let fee_estimator = Mutex::new(FeeEstimator::new(1_000));
         let (block_announce, mut rx) = broadcast::channel(8);
 
-        let minted_hash = mint_and_connect_pon_block(
-            &chainstate,
-            &write_lock,
-            &mempool,
-            &policy,
-            &fee_estimator,
-            &params,
-            &flags,
-            &identity,
-            &block_announce,
+        let mint = || {
+            mint_and_connect_pon_block(
+                &chainstate,
+                &write_lock,
+                &mempool,
+                &policy,
+                &fee_estimator,
+                &params,
+                &flags,
+                &identity,
+                &block_announce,
+                genesis_hash,
+                1,
+                block_time,
+                bits,
+            )
+        };
+        let mut trial = WriteBatch::new();
+        trial.put(
+            Column::Meta,
+            fluxd_chainstate::state::REORG_FALLBACK,
             genesis_hash,
-            1,
-            block_time,
-            bits,
-        )
-        .expect("mint and connect PON block");
+        );
+        chainstate.commit_batch(trial).unwrap();
+        assert!(mint().unwrap_err().contains("reorganization recovery"));
+        assert_eq!(identity.pon_blocks_minted(), 0);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(chainstate.best_block().unwrap().unwrap().hash, genesis_hash);
+        chainstate.finish_reorg().unwrap();
+        let minted_hash = mint().expect("mint and connect PON block");
 
         assert_eq!(identity.pon_blocks_minted(), 1);
         assert_eq!(rx.try_recv().ok(), Some(minted_hash));

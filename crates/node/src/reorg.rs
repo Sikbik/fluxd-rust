@@ -8,7 +8,7 @@ use crate::{
     purge_mempool_for_connected_block, zmq, zmq_publisher,
 };
 use fluxd_chainstate::index::{ChainTip, HeaderEntry};
-use fluxd_chainstate::state::{BlockFailureClass, ChainState, ChainStateError};
+use fluxd_chainstate::state::{BlockFailureClass, ChainState, ChainStateError, REORG_FALLBACK};
 use fluxd_chainstate::validation::{validate_block_with_txids_and_size, ValidationFlags};
 use fluxd_consensus::params::ChainParams;
 use fluxd_consensus::Hash256;
@@ -17,10 +17,6 @@ use fluxd_storage::{Column, KeyValueStore, WriteBatch};
 use std::sync::{Arc, Mutex};
 
 const HEADER_WINDOW: i32 = 256;
-// Committed with the first disconnect, retired with the first superior
-// block (or restoration). Otherwise a restart on a short, valid prefix
-// could lose the identity of the better branch just before a rejection.
-const REORG_FALLBACK: &[u8] = b"reorg_fallback";
 
 pub(super) struct Activation<'a, S> {
     pub chainstate: &'a ChainState<S>,
@@ -41,7 +37,7 @@ pub(super) struct Outcome {
 struct Fork {
     ancestor_hash: Hash256,
     ancestor_height: i32,
-    active: Vec<Hash256>,
+    original: Vec<Hash256>,
     winner: ChainTip,
 }
 
@@ -73,7 +69,7 @@ impl<S: KeyValueStore> Activation<'_, S> {
                 .map_err(|err| err.to_string())?
                 && self
                     .chainstate
-                    .block_location(&hash)
+                    .retained_block_location(&hash)
                     .map_err(|err| err.to_string())?
                     .is_none()
             {
@@ -98,43 +94,61 @@ impl<S: KeyValueStore> Activation<'_, S> {
         let Some(tip) = cs.best_block().map_err(|err| err.to_string())? else {
             return Ok(Outcome::default());
         };
-        let Some(header) = cs.best_header().map_err(|err| err.to_string())? else {
+        let original = self.saved_tip()?;
+        let saved = original
+            .as_ref()
+            .filter(|old| old.hash != tip.hash && old.chainwork >= tip.chainwork);
+        if original.is_some() && saved.is_none() {
+            // Restart after a winning or restoring commit, possibly part
+            // way through the batched release of retained undo.
+            cs.finish_reorg().map_err(|err| err.to_string())?;
+        }
+        let Some(header) = cs
+            .best_header()
+            .map_err(|err| err.to_string())?
+            .or_else(|| original.clone())
+        else {
             return Ok(Outcome::default());
         };
-        if header.hash == tip.hash {
+        if header.hash == tip.hash && original.is_none() {
             return Ok(Outcome::default());
         }
-        let saved = self.saved_tip(&tip)?;
-        let mut outcome = self.activate(&tip, &header, saved.as_ref(), cancelled)?;
+        let mut outcome = self.activate(&tip, &header, saved, cancelled)?;
         if let Some(saved) = saved.filter(|saved| saved.hash != header.hash && !cancelled()) {
             let now = self.active_tip()?;
             if now.hash != saved.hash && now.chainwork <= saved.chainwork {
                 // The previous attempt stopped between commits and its
                 // replacement is invalid, failed, or missing a body.
-                let restored = self.activate(&now, &saved, Some(&saved), cancelled)?;
+                let restored = self.activate(&now, saved, Some(saved), cancelled)?;
                 outcome.disconnected |= restored.disconnected;
             }
         }
-        self.publish_tip(&tip, outcome.disconnected)?;
+        // A resumed direct extension can complete an earlier disconnect.
+        // Publish the change from the original tip only once it is final.
+        if cs
+            .reorg_fallback()
+            .map_err(|err| err.to_string())?
+            .is_none()
+        {
+            self.publish_tip(
+                original.as_ref().unwrap_or(&tip),
+                outcome.disconnected || original.is_some(),
+            )?;
+        }
         Ok(outcome)
     }
 
-    fn saved_tip(&self, current: &ChainTip) -> Result<Option<ChainTip>, String> {
+    fn saved_tip(&self) -> Result<Option<ChainTip>, String> {
         let cs = self.chainstate;
-        let Some(raw) = cs
-            .store()
-            .get(Column::Meta, REORG_FALLBACK)
-            .map_err(|err| err.to_string())?
-        else {
+        let Some(hash) = cs.reorg_fallback().map_err(|err| err.to_string())? else {
             return Ok(None);
         };
-        let hash = Hash256::try_from(raw).map_err(|_| "invalid reorg fallback")?;
         let entry = cs
             .header_entry(&hash)
             .map_err(|err| err.to_string())?
             .ok_or("missing reorg fallback header")?;
-        if entry.is_failed() || entry.chainwork < current.chainwork || hash == current.hash {
-            return Ok(None);
+        if entry.is_failed() {
+            return Err("invalid reorg fallback header".into());
         }
         Ok(Some(ChainTip {
             hash,
@@ -155,7 +169,7 @@ impl<S: KeyValueStore> Activation<'_, S> {
         if header.chainwork <= fallback.chainwork && header.hash != fallback.hash {
             return Ok(Outcome::default());
         }
-        if header_descends_from(cs, header.hash, tip.hash, tip.height)? {
+        if saved.is_none() && header_descends_from(cs, header.hash, tip.hash, tip.height)? {
             return self.connect_stored(
                 tip.hash,
                 tip.height,
@@ -172,9 +186,15 @@ impl<S: KeyValueStore> Activation<'_, S> {
             return Ok(Outcome::default());
         }
 
-        let mut disconnected = 0;
-        let unwind = self.disconnect(&fork, fallback, &mut disconnected, cancelled);
-        if disconnected == 0 {
+        let mut disconnected = false;
+        let unwind = self.disconnect_to(
+            fork.ancestor_hash,
+            fork.ancestor_height,
+            fallback,
+            &mut disconnected,
+            cancelled,
+        );
+        if !disconnected && tip.hash != fork.ancestor_hash {
             return unwind.map(|()| Outcome::default());
         }
 
@@ -182,30 +202,39 @@ impl<S: KeyValueStore> Activation<'_, S> {
         // From here through publication there must be no early error return.
         // The final tip can be the ancestor, part of either fork, or the winner.
         let trial = unwind.and_then(|()| {
-            if disconnected != fork.active.len() {
+            if cancelled() {
                 return Ok(Outcome::default());
             }
             let outcome = self.connect_stored(
                 fork.ancestor_hash,
                 fork.ancestor_height,
                 &fork.winner,
-                Connection::Trial,
+                if fork.winner.hash == fallback.hash {
+                    Connection::Restore
+                } else {
+                    Connection::Trial
+                },
                 Some(fallback),
                 cancelled,
             )?;
             if outcome.rejection.is_some() {
-                self.restore(&fork, tip, fallback, cancelled)?;
+                self.restore(fallback, &mut disconnected, cancelled)?;
             }
             Ok(outcome)
         });
         // Account for visible writes even when the backend returned an error.
         // Never purge a resident for a trial block that we just rolled back.
-        let prefix = self.reconcile_prefix(&fork, &mut replay, trial.is_ok(), cancelled);
+        let prefix = self.reconcile_prefix(&fork, fallback, &mut replay, trial.is_ok(), cancelled);
         let complete = matches!(prefix, Ok(Some(_)));
+        let unchanged = matches!(&prefix, Ok(Some(now)) if saved.is_none() && now.hash == tip.hash);
         let result = trial.and_then(|outcome| {
             let Some(now) = prefix? else {
                 return Ok(outcome);
             };
+            if now.hash == fallback.hash || now.chainwork > fallback.chainwork {
+                // Replay has consumed even the earliest bodies in lite mode.
+                cs.finish_reorg().map_err(|err| err.to_string())?;
+            }
             if now.hash != fork.winner.hash || outcome.rejection.is_some() {
                 return Ok(outcome);
             }
@@ -218,7 +247,9 @@ impl<S: KeyValueStore> Activation<'_, S> {
                 cancelled,
             )
         });
-        let reconciled = if complete {
+        let reconciled = if unchanged {
+            replay.restore(self.mempool)
+        } else if complete {
             replay.finish(
                 cs,
                 self.mempool,
@@ -233,7 +264,7 @@ impl<S: KeyValueStore> Activation<'_, S> {
         };
         let mut outcome = result?;
         reconciled?;
-        outcome.disconnected = true;
+        outcome.disconnected = disconnected;
         Ok(outcome)
     }
 
@@ -253,7 +284,9 @@ impl<S: KeyValueStore> Activation<'_, S> {
         if new_tip.hash == tip.hash {
             return Ok(());
         }
-        if disconnected {
+        if disconnected
+            && !header_descends_from(self.chainstate, new_tip.hash, tip.hash, tip.height)?
+        {
             if let Some(zmq) = zmq_publisher() {
                 let (hash, height) = find_common_ancestor(
                     self.chainstate,
@@ -279,7 +312,13 @@ impl<S: KeyValueStore> Activation<'_, S> {
             );
         }
         crate::notify_new_block();
-        if new_tip.chainwork > tip.chainwork {
+        if new_tip.chainwork > tip.chainwork
+            && self
+                .chainstate
+                .best_header()
+                .map_err(|err| err.to_string())?
+                .is_some_and(|header| header.height.saturating_sub(new_tip.height) <= 2)
+        {
             crate::announce_new_block(new_tip.hash);
         }
         Ok(())
@@ -287,32 +326,28 @@ impl<S: KeyValueStore> Activation<'_, S> {
 
     fn restore(
         &self,
-        fork: &Fork,
-        original: &ChainTip,
         fallback: &ChainTip,
+        disconnected: &mut bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        let cs = self.chainstate;
-        // Just the validated prefix up to (but excluding) the first winner
-        // can be active here. Its undo records came from ordinary connects.
-        let mut tip = self.active_tip()?;
-        while tip.hash != fork.ancestor_hash {
-            if cancelled() {
-                return Ok(());
-            }
-            if tip.height <= fork.ancestor_height || tip.chainwork > fallback.chainwork {
-                return Err("unexpected active branch during reorg recovery".into());
-            }
-            let batch = cs
-                .disconnect_block(&tip.hash)
-                .map_err(|err| err.to_string())?;
-            cs.commit_batch(batch).map_err(|err| err.to_string())?;
-            tip = self.active_tip()?;
+        if cancelled() {
+            return Ok(());
         }
-        self.connect_stored(
+        // A restart can leave the current attempt rooted part way along
+        // either branch. Roll back to the original fork, even at equal work.
+        let tip = self.active_tip()?;
+        let (hash, height) = find_common_ancestor(
+            self.chainstate,
             tip.hash,
             tip.height,
-            original,
+            fallback.hash,
+            fallback.height,
+        )?;
+        self.disconnect_to(hash, height, fallback, disconnected, cancelled)?;
+        self.connect_stored(
+            hash,
+            height,
+            fallback,
             Connection::Restore,
             Some(fallback),
             cancelled,
@@ -323,25 +358,31 @@ impl<S: KeyValueStore> Activation<'_, S> {
     fn reconcile_prefix(
         &self,
         fork: &Fork,
+        original: &ChainTip,
         replay: &mut Replay,
         notify: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<ChainTip>, String> {
         let cs = self.chainstate;
         let now = self.active_tip()?;
-        let detached = fork
-            .active
-            .iter()
-            .position(|h| *h == now.hash)
-            .unwrap_or(fork.active.len());
-        replay.collect(cs, &fork.active[..detached], cancelled)?;
-        if detached < fork.active.len() {
+        let (_, common) =
+            find_common_ancestor(cs, original.hash, original.height, now.hash, now.height)?;
+        let detached =
+            usize::try_from(original.height - common).map_err(|_| "invalid reorg replay depth")?;
+        let hashes = fork
+            .original
+            .get(..detached)
+            .ok_or("unplanned reorg replay depth")?;
+        replay.collect(cs, hashes, cancelled)?;
+        // Interrupted trials still rebuild against the visible UTXOs. Do
+        // not treat any provisional block as mined or notify subscribers.
+        if now.chainwork <= original.chainwork {
             return Ok(Some(now));
         }
         // Stream the committed prefix back from disk. Keeping all candidate
         // bodies in memory could take gigabytes during the extended PoN window.
-        for height in fork.ancestor_height + 1..=now.height {
-            if height > fork.ancestor_height + 1 && cancelled() {
+        for height in common + 1..=now.height {
+            if height > common + 1 && cancelled() {
                 return Ok(None);
             }
             cs.store().check_health().map_err(|err| err.to_string())?;
@@ -372,21 +413,27 @@ impl<S: KeyValueStore> Activation<'_, S> {
         Ok(Some(now))
     }
 
-    fn disconnect(
+    fn disconnect_to(
         &self,
-        fork: &Fork,
+        ancestor: Hash256,
+        height: i32,
         fallback: &ChainTip,
-        disconnected: &mut usize,
+        disconnected: &mut bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         let cs = self.chainstate;
-        for hash in &fork.active {
-            if cancelled() {
+        while !cancelled() {
+            let tip = self.active_tip()?;
+            if tip.hash == ancestor {
                 break;
             }
-            cs.store().check_health().map_err(|err| err.to_string())?;
-            let mut batch = cs.disconnect_block(hash).map_err(|err| err.to_string())?;
-            if *disconnected == 0 {
+            if tip.height <= height || tip.chainwork > fallback.chainwork {
+                return Err("unexpected active branch during reorg recovery".into());
+            }
+            let mut batch = cs
+                .disconnect_block(&tip.hash)
+                .map_err(|err| err.to_string())?;
+            if !*disconnected {
                 batch.put(Column::Meta, REORG_FALLBACK, fallback.hash);
             }
             let commit = cs.commit_batch(batch);
@@ -395,9 +442,9 @@ impl<S: KeyValueStore> Activation<'_, S> {
             if commit.is_ok()
                 || cs
                     .best_block()
-                    .is_ok_and(|now| now.is_some_and(|tip| tip.hash != *hash))
+                    .is_ok_and(|now| now.is_some_and(|now| now.hash != tip.hash))
             {
-                *disconnected += 1;
+                *disconnected = true;
             }
             commit.map_err(|err| err.to_string())?;
         }
@@ -421,38 +468,53 @@ impl<S: KeyValueStore> Activation<'_, S> {
             best_block.height,
         )?;
 
+        // Measure the actual reorganization against the branch that was
+        // active before the first disconnect. An unfinished trial can be
+        // longer, or have crossed the end of the extended PoN window.
+        let floor = if best_block.hash == fallback.hash {
+            ancestor_height
+        } else {
+            let (_, saved_fork) = find_common_ancestor(
+                chainstate,
+                best_block.hash,
+                best_block.height,
+                fallback.hash,
+                fallback.height,
+            )?;
+            ancestor_height.min(saved_fork)
+        };
         if chainstate
             .snapshot_base()
             .map_err(|err| err.to_string())?
-            .is_some_and(|(height, _)| ancestor_height < height)
+            .is_some_and(|(height, _)| floor < height)
         {
             log_warn!("Reorg requires history before the snapshot base. Full replay is required.");
             return Ok(None);
         }
-        let reorg_depth = (best_block.height as i64).saturating_sub(ancestor_height as i64);
-        if reorg_depth >= fluxd_consensus::constants::max_reorg_depth(best_block.height as i64) {
+        let reorg_depth = i64::from(fallback.height) - i64::from(floor);
+        if reorg_depth >= fluxd_consensus::constants::max_reorg_depth(i64::from(fallback.height)) {
             log_warn!(
                 "Refusing reorg deeper than max_reorg_depth (depth={} tip={} ancestor={})",
                 reorg_depth,
-                best_block.height,
-                ancestor_height
+                fallback.height,
+                floor
             );
             return Ok(None);
         }
 
         // Never unwind past a verified checkpoint on the active chain.
         for checkpoint in params.checkpoints.iter().rev() {
-            if checkpoint.height <= best_block.height {
+            if checkpoint.height <= fallback.height {
                 if let Some(hash_at_cp) = chainstate
-                    .height_hash(checkpoint.height)
+                    .header_ancestor_hash(&fallback.hash, checkpoint.height)
                     .map_err(|err| err.to_string())?
                 {
                     if hash_at_cp == checkpoint.hash {
-                        if ancestor_height < checkpoint.height {
+                        if floor < checkpoint.height {
                             log_warn!(
                                 "Refusing reorg past checkpoint height {} (ancestor={})",
                                 checkpoint.height,
-                                ancestor_height
+                                floor
                             );
                             return Ok(None);
                         }
@@ -480,7 +542,7 @@ impl<S: KeyValueStore> Activation<'_, S> {
                     .map_err(|err| err.to_string())?
                     && (!entry.has_block()
                         || chainstate
-                            .block_location(&hash)
+                            .retained_block_location(&hash)
                             .map_err(|err| err.to_string())?
                             .is_none())
                 {
@@ -501,11 +563,18 @@ impl<S: KeyValueStore> Activation<'_, S> {
             return Ok(None);
         };
 
-        // Verify undo data is available for every active block that would be disconnected before mutating tip.
-        let mut active = Vec::new();
+        // Check the entire path back, including any already committed trial
+        // prefix. Only keep the bounded original branch in memory.
         let mut hash = best_block.hash;
-        for height in (ancestor_height + 1..=best_block.height).rev() {
+        for height in (floor + 1..=best_block.height).rev() {
+            if height == ancestor_height && hash != ancestor_hash {
+                return Err("invalid trial ancestor".into());
+            }
             if cancelled()
+                || chainstate
+                    .retained_block_location(&hash)
+                    .map_err(|err| err.to_string())?
+                    .is_none()
                 || !chainstate
                     .has_block_undo(&hash)
                     .map_err(|err| err.to_string())?
@@ -517,17 +586,38 @@ impl<S: KeyValueStore> Activation<'_, S> {
                 .map_err(|err| err.to_string())?
                 .filter(|entry| entry.height == height)
                 .ok_or("invalid active branch while checking undo")?;
-            active.push(hash);
             hash = entry.prev_hash;
         }
-        if hash != ancestor_hash || active.is_empty() {
+        if floor == ancestor_height && hash != ancestor_hash {
             return Err("invalid common ancestor".into());
+        }
+        let mut original = Vec::new();
+        let mut saved_hash = fallback.hash;
+        for height in (floor + 1..=fallback.height).rev() {
+            if cancelled()
+                || chainstate
+                    .retained_block_location(&saved_hash)
+                    .map_err(|err| err.to_string())?
+                    .is_none()
+            {
+                return Ok(None);
+            }
+            let entry = chainstate
+                .header_entry(&saved_hash)
+                .map_err(|err| err.to_string())?
+                .filter(|entry| entry.height == height && !entry.is_failed() && entry.has_block())
+                .ok_or("invalid original branch while checking reorg bodies")?;
+            original.push(saved_hash);
+            saved_hash = entry.prev_hash;
+        }
+        if saved_hash != hash {
+            return Err("invalid reorg fallback ancestor".into());
         }
 
         Ok(Some(Fork {
             ancestor_hash,
             ancestor_height,
-            active,
+            original,
             winner,
         }))
     }
@@ -586,7 +676,7 @@ impl<S: KeyValueStore> Activation<'_, S> {
         height: i32,
         target: &ChainTip,
         mut mode: Connection<'_>,
-        mut saved: Option<&ChainTip>,
+        saved: Option<&ChainTip>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Outcome, String> {
         let cs = self.chainstate;
@@ -605,7 +695,8 @@ impl<S: KeyValueStore> Activation<'_, S> {
             // Prefer the validated flatfile over any subsequently staged
             // duplicate, especially when restoring a former active chain.
             let location = if entry.has_block() {
-                cs.block_location(&hash).map_err(|err| err.to_string())?
+                cs.retained_block_location(&hash)
+                    .map_err(|err| err.to_string())?
             } else {
                 None
             };
@@ -673,9 +764,14 @@ impl<S: KeyValueStore> Activation<'_, S> {
             if staged {
                 cs.delete_unconnected_block(&mut batch, &hash);
             }
-            if saved.is_some_and(|tip| entry.chainwork > tip.chainwork || hash == tip.hash) {
-                batch.delete(Column::Meta, REORG_FALLBACK);
-                saved = None;
+            if saved.is_some_and(|tip| hash == tip.hash)
+                && cs
+                    .best_header()
+                    .map_err(|err| err.to_string())?
+                    .is_none_or(|best| best.chainwork <= entry.chainwork)
+            {
+                cs.stage_reorg_header(&mut batch, &hash)
+                    .map_err(|err| err.to_string())?;
             }
             let commit = cs.commit_batch(batch);
             if let Err(err) = &commit {
@@ -815,7 +911,7 @@ pub(super) async fn recover<S: KeyValueStore + 'static>(
                 .map_err(|err| err.to_string())?
                 && (!has_block
                     || cs
-                        .block_location(hash)
+                        .retained_block_location(hash)
                         .map_err(|err| err.to_string())?
                         .is_none()))
         })?

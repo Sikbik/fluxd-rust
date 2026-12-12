@@ -20,7 +20,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 - PoN header requests resume as blocks arrive. Sparse undo files no longer cause a scan of millions of unrelated block heights at rollover.
 - Rebuild timestamp coverage independently with --reindex-timestampindex. The upgrade guide describes index dependencies, minting recovery and the new backup format.
 
-- After a chain reorganization, the node rechecks transactions and restores eligible parents before their children. Block recovery and peer reads run outside the network event loop.
+- The node retains rollback data and pauses minting during interrupted fork switches. After a chain reorganization, it rechecks transactions and restores eligible parents before their children. Block recovery and peer reads run outside the network event loop.
 - The node serves optional indexes only when they cover the active tip. A selective rebuild updates the database version before clearing old rows. Rebuild older indexes once to establish their coverage.
 - gettxout works without a transaction index. An older coin whose origin was already pruned reports a null transaction version.
 - The node checks the full sequence of compact mainnet headers before saving them and keeps recent rollback data even when headers are far ahead of blocks.

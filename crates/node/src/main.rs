@@ -11072,6 +11072,16 @@ fn collect_missing_blocks_filtered<S: KeyValueStore, F>(
 where
     F: FnMut(&fluxd_consensus::Hash256, bool) -> Result<bool, String>,
 {
+    // A cancelled trial can have no staged bodies and a rewound header
+    // equal to the temporary block tip. Recovery still owns that tip.
+    if defer_recovery
+        && chainstate
+            .reorg_fallback()
+            .map_err(|err| err.to_string())?
+            .is_some()
+    {
+        return Ok(None);
+    }
     if max_count == 0 {
         return Ok(Some(Vec::new()));
     }
@@ -12712,6 +12722,15 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
 
     while let Some(hash) = pending.front().copied() {
         if let Some(verified_block) = verified.remove(&hash) {
+            if chainstate
+                .reorg_fallback()
+                .map_err(|err| err.to_string())?
+                .is_some()
+            {
+                ibd_guard.flush_and_disable()?;
+                recover(hash, verified_block.bytes.as_slice())?;
+                return Ok(());
+            }
             let verify_start = Instant::now();
             let batch = match chainstate.connect_block_with_preverified(
                 verified_block.block.as_ref(),
@@ -12783,7 +12802,13 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     .map_err(|_| "write lock poisoned".to_string())?;
                 match chainstate.best_block().map_err(|err| err.to_string())? {
                     Some(tip) if tip.hash == hash => Some(MempoolPurgeOutcome::default()),
-                    Some(tip) if tip.hash == verified_block.block.header.prev_block => {
+                    Some(tip)
+                        if tip.hash == verified_block.block.header.prev_block
+                            && chainstate
+                                .reorg_fallback()
+                                .map_err(|err| err.to_string())?
+                                .is_none() =>
+                    {
                         chainstate
                             .commit_batch(batch)
                             .map_err(|err| err.to_string())?;

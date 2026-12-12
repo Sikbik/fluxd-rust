@@ -62,6 +62,10 @@ The listing RPCs report `preimageExposed` separately from `pendingSpendTxid`. Th
 
 After restore, let the node catch up before interpreting vault balances. `spendVerificationPending` means a prior confirmation still needs verification. The node can retry at the original height or near a recorded signing attempt. Each reconciliation checks at most 4,096 heights. Seed recovery checks at most 4,096 address deltas per vault. Older records without a locator or a ready index can fall outside the recent search. Treat `exposureUnknown` or a reuse warning as a reason to use a new address. The terminal hides deposit codes for vaults with a reuse warning.
 
+## Recovery after an interrupted fork switch
+
+Leave the block database and both block and undo files together. The node records the old tip with the first disconnect, keeps the files needed for either branch, then removes the recovery record after a winning branch or a return to the original tip. The minter waits while recovery is pending. A long trial can temporarily retain more disk space. After a restart, allow the node to recover before relying on observations of the active tip. Check the final block hash and mempool before resubmitting transactions.
+
 ## Minting halt
 
 `getmininginfo` exposes `ponminter_halted` and `ponminter_halt_reason`. A halted minter cannot sign. The node can continue serving P2P and RPC. Check the terminal status, logs and telemetry. Preserve `pon_last_slot.json` and its containing directory. Do not delete or reset a record to clear an alarm.
