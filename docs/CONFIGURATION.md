@@ -261,7 +261,7 @@ uses port `26125`. Use `--p2p-addr 127.0.0.1:26126` to bind the regtest port on 
 
 ## Sync and peer behavior
 
-The log and local TUI show a version advisory if a majority of at least three distinct outbound hosts advertise a newer protocol in two consecutive 30-second samples. A newer block version at the synced active tip also raises the advisory. Check official release notes when you see `UPGRADE?`. Version signals alone cannot identify a hard fork or detect every upgrade. They never change validation, install software or disconnect peers.
+The log and TUI, including attached sessions, show a version advisory if a majority of at least three distinct outbound hosts advertise a newer protocol in two consecutive 30-second samples. A newer block version at the synced active tip also raises the advisory. Check official release notes when you see `UPGRADE?`. Version signals alone cannot identify a hard fork or detect every upgrade. They never change validation, install software or disconnect peers.
 
 - `--p2p-addr IP:PORT` sets the inbound P2P [listener address](#network-selection).
 - `--no-p2p-listen` - disable inbound P2P listener (useful for running multiple local instances).

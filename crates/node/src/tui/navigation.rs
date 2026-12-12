@@ -100,9 +100,11 @@ pub(super) fn draw_header(
     if state.privacy_mode {
         badges.push(("PRIV".to_owned(), style_warn()));
     }
+    if snap.is_some_and(|s| s.upgrade_notice.is_some() && !s.assumeutxo_mismatch) {
+        badges.push(("UPGRADE?".to_owned(), style_warn()));
+    }
     badges.push(match snap {
         Some(s) if s.assumeutxo_mismatch => ("MISMATCH".to_owned(), style_error()),
-        _ if state.upgrade_notice.is_some() => ("UPGRADE?".to_owned(), style_warn()),
         Some(s) if is_synced(s) => ("SYNCED".to_owned(), style_ok()),
         Some(s) if s.best_header_height > 0 => {
             (format!("{:.1}%", sync_ratio(s) * 100.0), style_warn())
@@ -295,14 +297,18 @@ pub(super) fn draw_footer(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect
             .map(|s| (s, style_error()))
             .or_else(|| state.startup_status.clone().map(|s| (s, style_warn())))
             .or_else(|| {
-                state.upgrade_notice.map(|s| {
-                    let visible = if area.width < 125 {
-                        "Check Flux releases"
-                    } else {
-                        s
-                    };
-                    (visible.to_owned(), style_warn())
-                })
+                state
+                    .last_snapshot
+                    .as_ref()
+                    .and_then(|s| s.upgrade_notice)
+                    .map(|notice| {
+                        let visible = if area.width < 125 {
+                            "Check Flux releases"
+                        } else {
+                            notice.message()
+                        };
+                        (visible.to_owned(), style_warn())
+                    })
             });
         row.gap(1);
         let actions = [

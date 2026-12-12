@@ -9165,7 +9165,6 @@ struct TuiState {
     last_snapshot: Option<StatsSnapshot>,
     last_rate_snapshot: Option<StatsSnapshot>,
     last_error: Option<String>,
-    upgrade_notice: Option<&'static str>,
     startup_status: Option<String>,
     blocks_per_sec: Option<f64>,
     headers_per_sec: Option<f64>,
@@ -9364,7 +9363,6 @@ impl TuiState {
             last_snapshot: None,
             last_rate_snapshot: None,
             last_error: None,
-            upgrade_notice: None,
             startup_status: None,
             blocks_per_sec: None,
             headers_per_sec: None,
@@ -11640,12 +11638,6 @@ pub fn run_tui(
         if now >= next_sample {
             needs_redraw = true;
             if let Some(runtime) = runtime.as_ref() {
-                state.upgrade_notice = runtime
-                    .sync_metrics
-                    .upgrade_notice
-                    .lock()
-                    .ok()
-                    .and_then(|notice| *notice);
                 match stats::snapshot_stats(
                     runtime.chainstate.as_ref(),
                     Some(runtime.store.as_ref()),

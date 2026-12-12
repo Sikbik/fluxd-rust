@@ -14,6 +14,8 @@ to build dashboards and alerts (e.g. using `rate(fluxd_commit_blocks_total[5m])`
 `/stats` returns **cumulative counters** since process start. To get per-second rates or per-block
 costs, take two snapshots and compute deltas.
 
+The `upgrade_notice` status is `newer_peers`, `newer_block` or `null`. It carries the same advisory as the TUI without exposing any peer addresses. Older daemons omit it.
+
 Helper script:
 
 - `scripts/stats_delta.sh` fetches two snapshots and prints deltas plus ms/block breakdown. Example:
