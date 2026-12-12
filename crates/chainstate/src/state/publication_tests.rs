@@ -776,3 +776,50 @@ fn sparse_undo_rollover_visits_live_pointers_instead_of_two_million_heights() {
         Some(second)
     );
 }
+
+#[test]
+fn utxo_commitment_matches_cpp_coins_vector() {
+    // The independent LevelDB decoder in scripts/test_cpp_utxo_commitment.py
+    // sees one compressed CCoins row with vouts 0, 1 and 256.
+    let (_dir, cs) = test_state(MemoryStore::new());
+    let hash = std::array::from_fn(|i| i as u8);
+    let mut batch = WriteBatch::new();
+    cs.index.put_header(&mut batch, &hash, &header(42));
+    cs.index.set_best_block(&mut batch, &hash);
+    batch.put(
+        Column::Meta,
+        VALUE_POOLS_KEY,
+        ValuePools::default().encode(),
+    );
+    let mut p2sh = vec![0xa9, 0x14];
+    p2sh.extend_from_slice(&[0x33; 20]);
+    p2sh.push(0x87);
+    for (index, value, script_pubkey) in
+        [(0, 1, vec![0x51]), (1, 0, vec![]), (256, 100_000_000, p2sh)]
+    {
+        cs.utxos.put(
+            &mut batch,
+            &OutPoint {
+                hash: [0x11; 32],
+                index,
+            },
+            &UtxoEntry {
+                height: 7,
+                value,
+                script_pubkey,
+                is_coinbase: true,
+                tx_version: Some(1),
+            },
+        );
+    }
+    cs.commit_batch(batch).unwrap();
+    let info = cs.utxo_set_info().unwrap();
+    assert_eq!(
+        (info.transactions, info.txouts, info.total_amount),
+        (1, 3, 100_000_001)
+    );
+    assert_eq!(
+        info.utxo_commitment_v1.as_slice(),
+        hex_to_bytes("aef2605559ee5ad7da001b5cc206a744d299919fe291215d6abbeef42eaf99d7").unwrap()
+    );
+}

@@ -138,3 +138,20 @@ For a fresh sync, prefer a new data directory. `--resync` discards the local cha
   ```bash
   ./scripts/p2p_mempool_probe.sh --addr 127.0.0.1:16125
   ```
+
+## Compare an offline C++ UTXO snapshot
+
+The C++ v9.1.0 RPC does not emit `utxo_commitment_v1`. Use `scripts/shadow_sync_compare.py --check-utxo` for shared live RPC fields. Its stricter `--require-utxo-commitment` option needs V1 support on both sides.
+
+For an independent V1 comparison, first record the raw `gettxoutsetinfo` JSON from each node at the same height and block hash. Stop the test nodes cleanly. Keep the C++ `chainstate` directory with its corresponding JSON. Use an offline test copy on a POSIX filesystem with room for one more copy. Never point this tool at a running node.
+
+Build the small test reader using a C++17 compiler and LevelDB development headers. These are only needed for the comparison. Run from the repository root.
+
+```sh
+c++ -std=c++17 -O2 scripts/cpp_utxo_stream.cpp -lleveldb -pthread -o "$CPP_COPY/flux-utxo-reader"
+python3 -B scripts/cpp_utxo_commitment.py \
+  --reader "$CPP_COPY/flux-utxo-reader" --chainstate "$CPP_COPY/chainstate" \
+  --cpp-info "$CPP_COPY/gettxoutsetinfo.json" --rust-info "$RUST_COPY/gettxoutsetinfo.json"
+```
+
+The wrapper takes the C++ database lock, copies its table, journal and manifest files into a private temporary directory, then releases the lock. LevelDB opens only that temporary copy. The reader streams the database tip and compressed transaction rows. The wrapper reconstructs outpoints, amounts, scripts, creation heights and coinbase flags, checks the counts and integer total against C++, and compares its V1 digest to Rust. A mismatch or incomplete input exits with an error. Verify shielded pools and FluxNode state separately.

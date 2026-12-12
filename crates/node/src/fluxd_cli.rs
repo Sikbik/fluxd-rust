@@ -2457,6 +2457,7 @@ mod tests {
 
     #[test]
     fn rpc_http_roundtrip_formats_strings_json_null_and_errors() {
+        let rpc_dir = TempDirGuard::new("mock-rpc");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
         let port = listener.local_addr().expect("local addr").port();
 
@@ -2501,6 +2502,7 @@ mod tests {
         });
 
         let base_args = [
+            format!("-datadir={}", rpc_dir.path.display()),
             format!("-rpcport={port}"),
             "-rpcuser=user1".to_string(),
             "-rpcpassword=pass1".to_string(),
@@ -2547,6 +2549,7 @@ mod tests {
 
     #[test]
     fn rpcwait_retries_through_warmup_error() {
+        let rpc_dir = TempDirGuard::new("mock-rpc");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock warmup rpc");
         let port = listener.local_addr().expect("local addr").port();
 
@@ -2572,6 +2575,7 @@ mod tests {
         });
 
         let args = vec![
+            format!("-datadir={}", rpc_dir.path.display()),
             format!("-rpcport={port}"),
             "-rpcuser=u".to_string(),
             "-rpcpassword=p".to_string(),
@@ -2629,6 +2633,7 @@ mod tests {
 
     #[test]
     fn rejects_http_redirects_without_following_or_leaking_auth() {
+        let rpc_dir = TempDirGuard::new("mock-rpc");
         let sink_listener = TcpListener::bind("127.0.0.1:0").expect("bind sink");
         let sink_port = sink_listener.local_addr().expect("sink addr").port();
         sink_listener
@@ -2674,6 +2679,7 @@ mod tests {
 
         for expected_code in ["307", "301"] {
             let err = run(&[
+                format!("-datadir={}", rpc_dir.path.display()),
                 format!("-rpcport={redirect_port}"),
                 "-rpcuser=secretuser".to_string(),
                 "-rpcpassword=secretpass".to_string(),
@@ -2699,6 +2705,7 @@ mod tests {
 
     #[test]
     fn rpcwait_polls_getblockcount_then_sends_mutating_rpc_exactly_once_on_midflight_eof() {
+        let rpc_dir = TempDirGuard::new("mock-rpc");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
         let port = listener.local_addr().expect("local addr").port();
         let send_count = Arc::new(AtomicUsize::new(0));
@@ -2739,6 +2746,7 @@ mod tests {
         });
 
         let opts = CliOptions {
+            datadir: Some(rpc_dir.path.clone()),
             rpc_port: Some(port),
             rpc_user: Some("u".to_string()),
             rpc_password: Some("p".to_string()),
@@ -2770,6 +2778,7 @@ mod tests {
 
     #[test]
     fn rpcwait_does_not_retry_mutating_rpc_on_midflight_timeout() {
+        let rpc_dir = TempDirGuard::new("mock-rpc");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind timeout mock");
         let port = listener.local_addr().expect("local addr").port();
         let send_count = Arc::new(AtomicUsize::new(0));
@@ -2798,6 +2807,7 @@ mod tests {
         });
 
         let opts = CliOptions {
+            datadir: Some(rpc_dir.path.clone()),
             rpc_port: Some(port),
             rpc_user: Some("u".to_string()),
             rpc_password: Some("p".to_string()),
@@ -2825,6 +2835,7 @@ mod tests {
 
     #[test]
     fn rpcwait_401_retries_only_on_cookie_change_and_caps_at_five() {
+        let rpc_dir = TempDirGuard::new("mock-rpc");
         let write_401 = |stream: &mut TcpStream| {
             let resp =
                 "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -3013,6 +3024,7 @@ mod tests {
                 write_401(&mut stream);
             });
             let opts = CliOptions {
+                datadir: Some(rpc_dir.path.clone()),
                 rpc_port: Some(port),
                 rpc_user: Some("baduser".to_string()),
                 rpc_password: Some("badpass".to_string()),
@@ -3161,6 +3173,7 @@ mod tests {
 
     #[test]
     fn http_transport_chunked_encoding_and_response_size_cap() {
+        let rpc_dir = TempDirGuard::new("mock-rpc");
         // 1. Chunked Transfer-Encoding across multiple chunks + chunk extension over real TCP.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind chunked server");
         let port = listener.local_addr().expect("addr").port();
@@ -3184,6 +3197,7 @@ mod tests {
         });
 
         let out = run(&[
+            format!("-datadir={}", rpc_dir.path.display()),
             format!("-rpcport={port}"),
             "-rpcuser=u".to_string(),
             "-rpcpassword=p".to_string(),
@@ -3218,6 +3232,7 @@ mod tests {
 
     #[test]
     fn ipv6_loopback_http_rpc_roundtrip() {
+        let rpc_dir = TempDirGuard::new("mock-rpc");
         let listener = TcpListener::bind("[::1]:0").expect("bind IPv6 loopback [::1]:0");
         let port = listener.local_addr().expect("ipv6 local addr").port();
 
@@ -3253,6 +3268,7 @@ mod tests {
 
         // Bracketed IPv6 with port in -rpcconnect=[::1]:PORT.
         let out1 = run(&[
+            format!("-datadir={}", rpc_dir.path.display()),
             format!("-rpcconnect=[::1]:{port}"),
             "-rpcuser=v6user".to_string(),
             "-rpcpassword=v6pass".to_string(),
@@ -3264,6 +3280,7 @@ mod tests {
         // Bare IPv6 in -rpcconnect=::1 with separate -rpcport=PORT.
         let out2 = run(&[
             "-rpcconnect=::1".to_string(),
+            format!("-datadir={}", rpc_dir.path.display()),
             format!("-rpcport={port}"),
             "-rpcuser=v6user".to_string(),
             "-rpcpassword=v6pass".to_string(),
@@ -3560,6 +3577,7 @@ mod tests {
 
     #[test]
     fn fluxd_cli_hardening_stale_cookie_plaintext_tor_stdin_and_sanitization() {
+        let rpc_dir = TempDirGuard::new("mock-rpc");
         // 1. M20: Refuses stale .cookie when .lock is NOT held by a live daemon process.
         let dir = TempDirGuard::new("stale-cookie");
         fs::write(dir.path.join(".cookie"), "__cookie__:stale_token\n").expect("write cookie");
@@ -3654,6 +3672,7 @@ mod tests {
         let mut cursor = Cursor::new(b"stdin-secret-pw\nmy-passphrase\n60\n".as_slice());
         let out = run_with_reader(
             &s(&[
+                &format!("-datadir={}", rpc_dir.path.display()),
                 &format!("-rpcport={port}"),
                 "-rpcuser=alice",
                 "-stdinrpcpass",
