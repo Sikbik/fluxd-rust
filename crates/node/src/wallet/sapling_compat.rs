@@ -134,5 +134,62 @@ fn legacy_wallet_preserves_sapling_witnesses_when_keys_are_imported() {
         reloaded.sapling_viewing_addresses_bytes().unwrap(),
         addresses[2..]
     );
+    assert!(
+        reloaded.sapling_extsk_for_address(&addresses[0]).unwrap()
+            == Some(*hd.derive_sapling_extsk(0).unwrap())
+    );
+    assert!(
+        reloaded.sapling_extsk_for_address(&addresses[1]).unwrap() == Some(imported.to_bytes())
+    );
+    assert!(reloaded
+        .sapling_extsk_for_address(&addresses[2])
+        .unwrap()
+        .is_none());
     check(&reloaded);
+}
+
+#[test]
+fn sapling_import_preserves_issued_diversifiers_across_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Wallet::load_or_create(dir.path(), Network::Regtest).unwrap();
+    let mut wallet = open();
+    let key = wallet
+        .hd_seed
+        .as_ref()
+        .unwrap()
+        .derive_sapling_extsk(0)
+        .unwrap();
+    let view = sapling_extfvk_from_extsk(&key).unwrap();
+    let dfvk = sapling_crypto::zip32::ExtendedFullViewingKey::read(view.as_slice())
+        .unwrap()
+        .to_diversifiable_full_viewing_key();
+    // Emulate an older watch-only file with issued addresses on both sides
+    // of a carry. The wallet stores the 88-bit position in little-endian order.
+    for (stop, first_import) in [(256u32, true), (512, false)] {
+        assert!(wallet.import_sapling_extfvk(view).unwrap());
+        let stop = DiversifierIndex::from(stop);
+        wallet.sapling_viewing_keys[0].next_diversifier_index = *stop.as_bytes();
+        wallet.save().unwrap();
+        drop(wallet);
+        wallet = open();
+        let issued = wallet.sapling_viewing_addresses_bytes().unwrap();
+        assert!(issued.len() > 1);
+        let previous = wallet.sapling_addresses_bytes().unwrap();
+        let path = wallet.path.clone();
+        wallet.path = path.join("not-a-directory");
+        assert!(wallet.import_sapling_extsk(*key).is_err());
+        wallet.path = path;
+        assert_eq!(wallet.sapling_viewing_addresses_bytes().unwrap(), issued);
+        assert_eq!(wallet.sapling_addresses_bytes().unwrap(), previous);
+        assert_eq!(wallet.import_sapling_extsk(*key).unwrap(), first_import);
+        drop(wallet);
+        wallet = open();
+        assert!(wallet.sapling_viewing_addresses_bytes().unwrap().is_empty());
+        let spendable = wallet.sapling_addresses_bytes().unwrap();
+        assert_eq!(spendable.len(), issued.len());
+        assert_eq!(spendable, issued);
+        let next = wallet.generate_new_sapling_address_bytes().unwrap();
+        assert_eq!(next, dfvk.find_address(stop).unwrap().1.to_bytes());
+        assert!(!issued.contains(&next));
+    }
 }

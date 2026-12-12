@@ -4032,27 +4032,33 @@ impl Wallet {
             .map_err(|_| WalletError::InvalidData("invalid sapling spending key encoding"))?;
         let extfvk = sapling_extfvk_from_extsk(&secret)?;
 
+        // A watch-only wallet can already have issued several addresses.
+        // Compare the numeric ZIP-32 indexes, not their little-endian bytes.
+        let viewed_until = self
+            .sapling_viewing_keys
+            .iter()
+            .filter(|entry| entry.extfvk == extfvk)
+            .map(|entry| DiversifierIndex::from(entry.next_diversifier_index))
+            .max();
         if let Some(existing_idx) = self.sapling_keys.iter().position(|e| e.extfvk == extfvk) {
-            if self.sapling_keys[existing_idx].extsk.is_some() {
-                let prev_viewing = self.sapling_viewing_keys.clone();
-                if self.sapling_viewing_keys.iter().any(|v| v.extfvk == extfvk) {
-                    self.sapling_viewing_keys.retain(|v| v.extfvk != extfvk);
-                    if let Err(err) = self.save() {
-                        self.sapling_viewing_keys = prev_viewing;
-                        return Err(err);
-                    }
-                    self.revision = self.revision.saturating_add(1);
-                }
+            let entry = &mut self.sapling_keys[existing_idx];
+            let recovered = entry.extsk.is_none();
+            if !recovered && viewed_until.is_none() {
                 return Ok(false);
             }
-            // Recover an orphaned Sapling key whose spending key was missing.
-            let prev_sapling_keys = self.sapling_keys.clone();
+            let previous = entry.clone();
             let prev_viewing = self.sapling_viewing_keys.clone();
-            let was_orphaned = self.orphaned_sapling_keys.remove(&extfvk);
-            self.sapling_keys[existing_idx].extsk = Some(*secret);
+            let was_orphaned = recovered && self.orphaned_sapling_keys.remove(&extfvk);
+            if recovered {
+                entry.extsk = Some(*secret);
+            }
+            if let Some(stop) = viewed_until {
+                let issued = DiversifierIndex::from(entry.next_diversifier_index);
+                entry.next_diversifier_index = *issued.max(stop).as_bytes();
+            }
             self.sapling_viewing_keys.retain(|v| v.extfvk != extfvk);
             if let Err(err) = self.save() {
-                self.sapling_keys = prev_sapling_keys;
+                self.sapling_keys[existing_idx] = previous;
                 self.sapling_viewing_keys = prev_viewing;
                 if was_orphaned {
                     self.orphaned_sapling_keys.insert(extfvk);
@@ -4060,7 +4066,7 @@ impl Wallet {
                 return Err(err);
             }
             self.revision = self.revision.saturating_add(1);
-            return Ok(true);
+            return Ok(recovered);
         }
 
         let prev_sapling_keys = self.sapling_keys.clone();
@@ -4102,7 +4108,7 @@ impl Wallet {
         let new_entry = SaplingKeyEntry {
             extfvk,
             extsk: Some(*secret),
-            next_diversifier_index: *next_index.as_bytes(),
+            next_diversifier_index: *next_index.max(viewed_until.unwrap_or_default()).as_bytes(),
         };
         if import_is_hd_account_zero {
             self.sapling_keys.insert(0, new_entry);
