@@ -818,16 +818,108 @@ fn seed_recovery_marks_exposure_when_history_exceeds_scan_bound() {
         .is_none());
 }
 
+fn exceed_address_history_budget(f: &Fixture, script: Vec<u8>) {
+    let height = f.height() + 1;
+    let mut coinbase = build_coinbase_tx(height, &f.params, script);
+    let mut output = coinbase.vout.remove(0);
+    let count = evidence::MAX_DELTAS + 1;
+    output.value /= count as i64;
+    coinbase.vout.extend(vec![output; count]);
+    connect_regtest_block(&f.chain, &f.params, height, vec![coinbase]);
+}
+
+#[test]
+fn limited_history_rotates_to_a_deferred_spend_and_retains_its_proof_hint() {
+    let f = Fixture::new(ChainStateOptions::full());
+    let mut vaults = [
+        rpc_createpqvault(&f.wallet, vec![], &f.params).unwrap(),
+        rpc_createpqvault(&f.wallet, vec![], &f.params).unwrap(),
+    ];
+    // The planner visits scripts in byte order. Make the earlier one exceed
+    // the budget so the later one must be reached on the second request.
+    vaults.sort_by_key(|v| bytes_from_hex(v["scriptPubKey"].as_str().unwrap()).unwrap());
+    let [busy, later] = vaults;
+    let address = later["address"].as_str().unwrap();
+    f.fund(&later);
+    let sidecar = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    let record = sidecar
+        .vaults
+        .iter()
+        .find(|v| v.address == address)
+        .unwrap();
+    let tx = f.sweep_record(record, 10_000);
+    let txid = tx.txid().unwrap();
+    let block = f.mine(vec![], vec![tx]);
+    let height = f.height();
+    let read = || {
+        let result =
+            rpc_listpqvaults(&f.chain, &f.mp, &f.wallet, vec![json!(true)], &f.params).unwrap();
+        result["vaults"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["address"] == address)
+            .unwrap()
+            .clone()
+    };
+    assert_confirmed(&read(), txid, height, block);
+    f.advance(65);
+    exceed_address_history_budget(
+        &f,
+        bytes_from_hex(busy["scriptPubKey"].as_str().unwrap()).unwrap(),
+    );
+    let mut sidecar = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    // A legacy attempt without input details must use address history.
+    sidecar
+        .spends
+        .entry(busy["address"].as_str().unwrap().into())
+        .or_default()
+        .attempted_txid = Some(hash256_to_hex(&[19; 32]));
+    sidecar.save(f.dir.path()).unwrap();
+
+    let deferred = read();
+    assert_unconfirmed(&deferred);
+    assert_eq!(deferred["spendVerificationPending"], true);
+    let saved = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    let spend = &saved.spends[address];
+    assert!(spend.scan_deferred);
+    assert!(spend.preimage_exposed);
+    let hint = spend.verification_hint.as_ref().unwrap();
+    assert_eq!(hint.height, height as u32);
+    assert_eq!(hint.txid, hash256_to_hex(&txid));
+    assert_eq!(hint.block_hash, hash256_to_hex(&block));
+
+    assert_confirmed(&read(), txid, height, block);
+    let saved = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+    assert!(!saved.spends[address].scan_deferred);
+    assert!(saved.spends[address].verification_hint.is_none());
+}
+
+#[test]
+fn limited_history_alarms_still_report_recent_openings() {
+    let f = Fixture::new(ChainStateOptions::full());
+    let tx = f.external_opening();
+    let txid = tx.txid().unwrap();
+    f.mine(vec![], vec![tx]);
+    let opened_at = f.height();
+    let sidecar = PqTimelockVaultStore::load(f.dir.path()).unwrap().unwrap();
+    let script = address_to_script_pubkey(&sidecar.vaults[0].address, f.params.network).unwrap();
+    exceed_address_history_budget(&f, script);
+    let result = rpc_checkpqvaultalarms(&f.chain, &f.mp, &f.wallet, vec![]).unwrap();
+    assert_eq!(result["historyLimited"], true);
+    assert_eq!(result["unreadableHeights"], 0);
+    assert_eq!(result["alertCount"], 1);
+    assert_eq!(result["alerts"][0]["txid"], hash256_to_hex(&txid));
+    assert_eq!(result["alerts"][0]["block_height"], opened_at);
+    assert_eq!(result["alerts"][0]["branch"], "hot_delayed");
+}
+
 #[test]
 fn seed_recovery_reports_unknown_when_even_the_disclosure_scan_is_exhausted() {
     let f = Fixture::new(ChainStateOptions::full());
     let vault = rpc_createpqvault(&f.wallet, vec![], &f.params).unwrap();
     let script = bytes_from_hex(vault["scriptPubKey"].as_str().unwrap()).unwrap();
-    let mut coinbase = build_coinbase_tx(1, &f.params, script);
-    let mut output = coinbase.vout.remove(0);
-    output.value /= evidence::MAX_DELTAS as i64 + 1;
-    coinbase.vout.extend(vec![output; evidence::MAX_DELTAS + 1]);
-    connect_regtest_block(&f.chain, &f.params, 1, vec![coinbase]);
+    exceed_address_history_budget(&f, script);
     let summary = rpc_recoverpqvaults(
         &f.chain,
         &f.mp,

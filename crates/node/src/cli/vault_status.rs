@@ -75,9 +75,14 @@ pub(super) fn alert_status(alert: &Value) -> &'static str {
 
 pub(super) fn scan_status(result: &Value) -> Option<String> {
     if result["historyLimited"] == true {
-        return Some(super::yellow(
-            "Incomplete scan. History limit reached. Repeat to check deferred vaults.",
-        ));
+        let mut status = String::from("Incomplete scan. History limit reached.");
+        match result["unreadableHeights"].as_u64() {
+            Some(0) => {}
+            Some(n) => status.push_str(&format!(" Block data unavailable at {n} height(s).")),
+            None => status.push_str(" Block scan coverage unknown."),
+        }
+        status.push_str(" Repeat to check deferred vaults.");
+        return Some(super::yellow(&status));
     }
     match result["unreadableHeights"].as_u64() {
         Some(0) if result["alerts"].as_array().is_some_and(Vec::is_empty) => {
@@ -144,6 +149,11 @@ mod tests {
         assert!(scan_status(&limited)
             .unwrap()
             .contains("History limit reached"));
+        let both = json!({"historyLimited":true,"unreadableHeights":17,"alerts":[]});
+        let warning = scan_status(&both).unwrap();
+        assert!(warning.contains("History limit reached"));
+        assert!(warning.contains("17"));
+        assert!(!warning.contains("No openings"));
         let row = json!({"unreadableHeights":17,"alerts":[]});
         let warning = scan_status(&row).unwrap();
         assert!(warning.contains("17"));
