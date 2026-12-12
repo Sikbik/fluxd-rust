@@ -137,6 +137,18 @@ mod tests {
         });
         assert_eq!(*provers[0], b'a');
         assert!(provers.iter().all(|key| Arc::ptr_eq(key, &provers[0])));
+        // A same-length rewrite at the selected path must also be verified.
+        // Set a distinct timestamp explicitly for filesystems with coarse clocks.
+        fs::write(&file, b"abd").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        assert!(matches!(load(&file), Err(ShieldedError::InvalidParams(_))));
+        fs::write(&file, b"abc").unwrap();
+        assert!(Arc::ptr_eq(&load(&file).unwrap(), &provers[0]));
         fs::write(&other, b"abd").unwrap();
         assert!(load(&other).is_err());
         fs::write(&other, b"abc").unwrap();

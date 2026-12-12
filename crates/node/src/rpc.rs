@@ -9367,8 +9367,8 @@ fn rpc_zcrawjoinsplit<S: fluxd_storage::KeyValueStore>(
         js_outputs.try_into().expect("length checked");
 
     let join_split_keypair = fluxd_shielded::JoinSplitKeypair::generate();
-    let params_path = sprout_param_path(params_dir, chain_params.network)
-        .map_err(|message| RpcError::new(RPC_WALLET_ERROR, message))?;
+    let params_path = fluxd_shielded::sprout_param_path(params_dir, chain_params.network)
+        .map_err(|err| RpcError::new(RPC_WALLET_ERROR, err.to_string()))?;
     let proving_key = fluxd_shielded::sprout_proving_key(&params_path)
         .map_err(|err| RpcError::new(RPC_WALLET_ERROR, err.to_string()))?;
 
@@ -9591,32 +9591,6 @@ impl Parameters for FluxZcashParams {
             _ => None,
         }
     }
-}
-
-fn sprout_param_path(params_dir: &Path, network: Network) -> Result<PathBuf, String> {
-    const SPROUT_GROTH16: &str = "sprout-groth16.params";
-    const SPROUT_GROTH16_TESTNET: &str = "sprout-groth16-testnet.params";
-
-    let (primary, fallback) = match network {
-        Network::Testnet => (SPROUT_GROTH16_TESTNET, Some(SPROUT_GROTH16)),
-        _ => (SPROUT_GROTH16, None),
-    };
-
-    let primary_path = params_dir.join(primary);
-    if primary_path.exists() {
-        return Ok(primary_path);
-    }
-    if let Some(fallback) = fallback {
-        let fallback_path = params_dir.join(fallback);
-        if fallback_path.exists() {
-            return Ok(fallback_path);
-        }
-    }
-
-    Err(format!(
-        "missing Sprout Groth16 parameters ({primary}) in {} (run with --fetch-params)",
-        params_dir.display()
-    ))
 }
 
 struct SaplingOutputRef<'a> {

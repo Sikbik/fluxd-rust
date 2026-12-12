@@ -28,6 +28,7 @@ const SHA256_IV: [u32; 8] = [
 pub enum SproutError {
     InvalidData(&'static str),
     Crypto(&'static str),
+    Parameters(String),
 }
 
 impl std::fmt::Display for SproutError {
@@ -35,6 +36,7 @@ impl std::fmt::Display for SproutError {
         match self {
             SproutError::InvalidData(msg) => write!(f, "{msg}"),
             SproutError::Crypto(msg) => write!(f, "{msg}"),
+            SproutError::Parameters(msg) => f.write_str(msg),
         }
     }
 }
@@ -45,7 +47,7 @@ pub fn sprout_proving_key(
     params_path: &Path,
 ) -> Result<Arc<bellman::groth16::Parameters<Bls12>>, SproutError> {
     crate::params::sprout_prover(params_path)
-        .map_err(|_| SproutError::Crypto("failed to load verified Sprout proving parameters"))
+        .map_err(|err| SproutError::Parameters(err.to_string()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -130,13 +130,19 @@ pub fn load_proving_params(
     let (spend, output) = sapling_paths(params_dir, network)?;
     SAPLING_SPEND.verify(&spend)?;
     SAPLING_OUTPUT.verify(&output)?;
-    let sprout = SPROUT_GROTH16.resolve(params_dir, network)?;
+    let sprout = sprout_param_path(params_dir, network)?;
     SPROUT_GROTH16.verify(&sprout)?;
     Ok(ParamPaths {
         spend,
         output,
         sprout,
     })
+}
+
+/// Resolve the same source for startup verification and local spending.
+/// Only an absent testnet file allows selection of the mainnet filename.
+pub fn sprout_param_path(dir: &Path, network: Network) -> Result<PathBuf, ShieldedError> {
+    SPROUT_GROTH16.resolve(dir, network)
 }
 
 fn sapling_paths(dir: &Path, network: Network) -> Result<(PathBuf, PathBuf), ShieldedError> {
@@ -325,6 +331,41 @@ fn hex_digit(value: u8) -> char {
 mod tests {
     use super::*;
     use bls12_381::{G1Affine, G2Affine};
+
+    #[test]
+    fn sprout_wallet_and_startup_select_the_same_file_and_report_the_same_errors() {
+        use rand_core::RngCore;
+        let dir = std::env::temp_dir().join(format!(
+            "fluxd-sprout-{}-{}",
+            std::process::id(),
+            rand_core::OsRng.next_u64()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let resolve = || sprout_param_path(&dir, Network::Testnet);
+        assert!(matches!(resolve(), Err(ShieldedError::MissingParams(_))));
+        let fallback = dir.join(SPROUT_GROTH16.name);
+        let primary = dir.join(SPROUT_GROTH16.testnet_name);
+        fs::write(&fallback, b"short").unwrap();
+        assert_eq!(resolve().unwrap(), fallback);
+        let compare = |path: &Path| {
+            let startup = SPROUT_GROTH16.verify(path).unwrap_err().to_string();
+            let wallet = crate::sprout_proving_key(path).err().unwrap().to_string();
+            assert_eq!(startup, wallet);
+        };
+        compare(&fallback);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("missing"), &primary).unwrap();
+            assert_eq!(resolve().unwrap(), primary);
+            compare(&primary);
+            fs::remove_file(&primary).unwrap();
+        }
+        fs::write(&primary, b"incomplete").unwrap();
+        assert_eq!(resolve().unwrap(), primary);
+        compare(&primary);
+        assert_eq!(sprout_param_path(&dir, Network::Regtest).unwrap(), fallback);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn read_verifying_key_reads_prefix_without_loading_proving_key_tail() {

@@ -144,6 +144,19 @@ mod tests {
         let mut config = config(dir.path(), &["--fetch-params", "--tor"]);
         config.params_dir = public_params();
         prepare(&config, no_download).unwrap();
+
+        // Retain the verified Sapling pair so startup reaches the Sprout check.
+        for file in ["sapling-spend.params", "sapling-output.params"] {
+            fs::copy(config.params_dir.join(file), dir.path().join(file)).unwrap();
+        }
+        config.params_dir = dir.path().to_owned();
+        let sprout = config.params_dir.join("sprout-groth16.params");
+        fs::write(&sprout, b"short").unwrap();
+        let startup = prepare(&config, no_download).unwrap_err();
+        let path = fluxd_shielded::sprout_param_path(&config.params_dir, config.network).unwrap();
+        let wallet = fluxd_shielded::sprout_proving_key(&path).err().unwrap();
+        assert!(startup.contains("parameter file size mismatch"));
+        assert!(startup.starts_with(&wallet.to_string()), "{startup}");
     }
 
     #[test]
