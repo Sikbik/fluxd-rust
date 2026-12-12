@@ -9085,12 +9085,15 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
                 None => break,
             },
         };
-        if generation != chainstate.header_rewind_generation() || headers.is_empty() {
-            continue;
-        }
-        if generation != pending_generation {
+        // A stale or empty reply may be the only wakeup after a rewind.
+        // Release orphan batches before deciding whether to skip that reply.
+        let current = chainstate.header_rewind_generation();
+        if current != pending_generation {
             pending.clear();
-            pending_generation = generation;
+            pending_generation = current;
+        }
+        if generation != current || headers.is_empty() {
+            continue;
         }
         // Coalesce contiguous queued header batches (up to 8x = 16,000 compact headers or
         // 1,280 full headers) into a single WriteBatch and parallel PoW sweep.

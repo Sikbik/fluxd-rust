@@ -265,3 +265,76 @@ async fn full_header_window_wakes_on_rejection_and_discards_queued_downloads() {
         honest.header.hash()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_header_commit_keeps_new_lookahead_and_drops_old_orphans() {
+    use crate::{CompactBlockHeader, DownloadedHeaders, HeaderBatch};
+    use fluxd_consensus::params::Checkpoint;
+    use std::time::Duration;
+    use tokio::sync::{mpsc, Notify};
+
+    let mut f = Fixture::new();
+    // Build the checkpoint sequence independently, using the normal retargets.
+    let reference = Fixture::new();
+    assert_eq!(reference.fork, f.fork);
+    let first = reference.side(reference.fork, Vec::new(), false).header;
+    let second = reference.side(first.hash(), Vec::new(), false).header;
+    let orphan = reference.side(second.hash(), Vec::new(), false).header;
+    let params = Arc::make_mut(&mut f.params);
+    for (height, header) in [(101, &first), (102, &second), (103, &orphan)] {
+        params.consensus.checkpoints.push(Checkpoint {
+            height,
+            hash: header.hash(),
+        });
+    }
+    let generation = f.cs.header_rewind_generation();
+    // The noncontiguous first two replies force the orphan into pending.
+    // The last one is the next generation's lookahead during the failing write.
+    let (tx, rx) = mpsc::channel(3);
+    for (generation, header) in [
+        (generation, &orphan),
+        (generation, &first),
+        (generation + 1, &second),
+    ] {
+        tx.try_send(DownloadedHeaders {
+            generation,
+            headers: HeaderBatch::Compact(vec![CompactBlockHeader::from_header(header.clone())]),
+        })
+        .unwrap();
+    }
+    drop(tx);
+    let (started_tx, started) = oneshot::channel();
+    let (resume, resume_rx) = oneshot::channel();
+    *f.store.pause.lock().unwrap() = Some((started_tx, resume_rx));
+    *f.store.fail_after.lock().unwrap() = Some(1);
+    let commits = tokio::spawn(crate::header_commit_loop(
+        rx,
+        f.cs.clone(),
+        f.params.clone(),
+        f.writer.clone(),
+        32,
+        1,
+        Arc::new(Mutex::new(
+            crate::init_header_cursor(&f.cs, &f.params).unwrap(),
+        )),
+        Arc::new(crate::HeaderMetrics::default()),
+        Arc::new(Notify::new()),
+    ));
+    // Advance the generation after the first write is visible but before
+    // the original writer reports its late error.
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(f.cs.reject_header_download(generation));
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), commits)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.cs.header_rewind_generation(), generation + 1);
+    assert_eq!(f.cs.best_header().unwrap().unwrap().hash, second.hash());
+    assert!(f.cs.header_entry(&orphan.hash()).unwrap().is_none());
+    assert!(f.store.fail_after.lock().unwrap().is_none());
+}
