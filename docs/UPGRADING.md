@@ -1,4 +1,15 @@
-# Upgrading to 0.5.0
+# Upgrading to 0.5.1
+
+## From 0.5.0
+
+No database migration, reindex or automatic identity rotation is required.
+
+- Leave the operator key unchanged when editing a deployed SSP node. The compatible identity remains available. For a new VPS, select a separate key in [Setup](TUI.md#wallet-modes-6wallet). Encrypt the wallet first and save a new [wallet recovery bundle](#wallet-backup-and-restore). A seed alone cannot recover a generated operator key.
+- To switch an existing compatible node to a separate key, schedule a maintenance window. Preserve a backup, generate and save the new identity, back up the updated wallet bundle, and update the operator key on the VPS before the next START. Changing the local key does not update the running VPS. Keep the paired phone backup as well.
+- Check scripts using [managed node setup and start](RPC.md#managed-fluxnodes). New SSP setups need an explicit key choice. With no locally saved delegates, omission now preserves current authorizations. An explicit empty array still clears them.
+- Update both daemon and CLI before claiming Fusion rewards. [Custom servers require URL confirmation](RPC.md#fusion-claims). Checks and history remain read-only.
+
+## From 0.4.0 or earlier
 
 Use a separate staging directory and test recovery first. This release changes the database writer, index coverage, the wallet backup format and peer capability negotiation.
 
@@ -66,7 +77,7 @@ fails to load. Shielded sends still expire 40 blocks after the target height.
 
 ### Single-use vaults
 
-The `pq` RPC names and derivation domains are retained for compatibility. A hash-locked P2SH output commits to its script via HASH160 and spends with ECDSA and the required preimage. Once a signed transaction leaves the wallet, assume disclosure even if the transaction is rejected or reorganized out. Sweep all outputs and retire the address. A deterministic 2-of-2 hash vault derives both keys and both preimages from the same seed. It provides no separation between devices. SSP 2-of-2 uses a separate phone cosigner.
+The `pq` RPC names and derivation domains are retained for compatibility. HASH160 hides the P2SH redeem script at rest. The required preimage adds a spending condition, while ECDSA still authorizes the spend. This gives no post-quantum protection during spending. Once a signed transaction leaves the wallet, assume disclosure even if the transaction is rejected or reorganized out. Sweep all outputs and retire the address. A deterministic 2-of-2 hash vault derives both keys and both preimages from the same seed. It provides no separation between devices. SSP 2-of-2 uses a separate phone cosigner.
 
 The CLI, TUI and offline transaction review use **Hash Vault** and **Time-Locked Vault**. Existing command names, offline JSON type tags, backups and redeem scripts still work. No transfer is needed for the label change.
 

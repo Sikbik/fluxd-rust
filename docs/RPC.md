@@ -224,6 +224,9 @@ Joinsplit helper RPCs are implemented for Sprout parity (deprecated on Flux main
 
 ### Fluxnode
 
+- [Managed FluxNodes](#managed-fluxnodes) for wallet-owned collateral, operator keys and delegate updates
+- [Fusion claims](#fusion-claims) for on-demand Parallel Asset rewards
+
 - `createfluxnodekey` / `createzelnodekey`
 - `createdelegatekeypair`
 - `createp2shstarttx <redeemscript_hex> <vpspubkey_hex> <txid> <index> [delegates]`
@@ -1141,6 +1144,39 @@ Requests disconnect of an active peer connection.
 - Params: `<node>`
 - Result: `null`
 - If the peer is not currently connected, returns `code=-29` (`RPC_CLIENT_NODE_NOT_CONNECTED` in C++).
+
+### Managed FluxNodes
+
+Use `listmanagedfluxnodes` for discovered collateral and `getmanagedfluxnodesetupinfo <name|txid:vout> [reveal]` to inspect the key source and optional `key_advice`. Leave `reveal` off for metadata only.
+
+`setupmanagedfluxnode [txid, vout, name, ip?, key_option?]` keeps a saved key when the fifth argument is omitted. A first SSP setup requires an explicit choice. Use `null` for a missing IP when specifying a key.
+
+| Key option | CLI option for `fluxd-rust nodes setup` | Effect |
+|---|---|---|
+| `{"source":"generate"}` | `--generate-key` | Save a new independent operator key as a custom key. Back up the complete wallet bundle. |
+| `{"source":"ssp-bip48"}` | `--use-ssp-key` | Use the compatible identity for SSP collateral. Treat the VPS as a wallet device. |
+| Network WIF string | Prefer the masked field in TUI Setup | Import an existing operator key. Avoid command-line secrets. |
+| `null` | `--clear-key` | Remove the saved custom key and return to the wallet-derived identity. |
+
+The first two options refuse to overwrite a saved custom key. Blank strings are rejected. To clear a key intentionally, use `null` or `--clear-key`. A setup response never contains the private key. Encrypt the wallet before saving a custom key. Changing an operator key requires [coordinating the VPS update](UPGRADING.md#from-050).
+
+`startmanagedfluxnode [name_or_txid_vout, delegates?]` and `startallmanagedfluxnodes [delegates?]` use the same delegate rules when the network supports delegate updates.
+
+| Delegates argument | CLI option | Effect on each started node |
+|---|---|---|
+| Omitted or `null` | Default or `--delegates all` | Use all saved delegates if any. Otherwise preserve the current on-chain list. |
+| Nonempty array | `--delegates Alice,Bob` | Replace the current list with the selected saved keys. |
+| `[]` | `--delegates none` | Revoke every delegate. |
+
+An empty name is invalid. The TUI also lets you keep all current on-chain assignments by unchecking every box, even with saved local keys.
+
+### Fusion claims
+
+`fusioncheckpa [address?]` checks one address or the discovered collateral addresses. It returns `fusion_api`, `custom_endpoint` and `signing_notice`. Use the integer `total_claim_zat`, `total_fee_zat` and `total_reward_zat` amounts for decisions. Numeric and decimal string amounts round to the nearest zatoshi, with halves rounded up. The corresponding FLUX numbers are for display.
+
+`fusionclaimpa [address, expected_api?]` signs a server message for a wallet-owned address. Use a dedicated address separate from your FluxOS login. For paired SSP claims, the wallet signs with its local key and includes the FluxID. A custom server requires the exact trusted base URL as the second argument. Verify it independently before signing. Trailing slashes are ignored. An unexpected URL stops the request before signing.
+
+Preview with `fluxd-rust fusion claim <address>`. Review the server, address, fee and reward. Add `--yes` to sign and `--expect-api URL` to approve a trusted custom server. Omitting the address targets all eligible collateral addresses. `fusionclaimhistory` queries prior claims.
 
 ### createfluxnodekey / createzelnodekey
 

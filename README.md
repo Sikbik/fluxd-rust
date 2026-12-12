@@ -92,7 +92,7 @@ The node reads compatible directives from `flux.conf`. By default data lives und
 
 `backupwallet` creates a [versioned recovery directory](docs/UPGRADING.md#wallet-backup-and-restore). Keep the whole directory private, including the history files. Restore to an empty location and check recovery before retiring the original.
 
-**Single-use hash-locked P2SH vaults** use ECDSA. The P2SH address commits to the script with a 160-bit hash. Broadcasting a spend reveals the redeem script, public keys and any required preimage, even if the transaction is never confirmed. Never reuse the address. Both keys of a deterministic 2-of-2 hash vault come from one seed. SSP mobile 2-of-2 instead has an independent cosigner and requires a separate phone backup. Legacy command and RPC names retain the `pq` prefix for compatibility.
+**Single-use hash-locked P2SH vaults** hide the redeem script at rest behind a 160-bit hash. Spending still relies on ECDSA and provides no post-quantum signature protection. Broadcasting a spend reveals the redeem script, public keys and any required preimage, even if the transaction is never confirmed. Never reuse the address. Both keys of a deterministic 2-of-2 hash vault come from one seed. SSP mobile 2-of-2 instead has an independent cosigner and requires a separate phone backup. Legacy command and RPC names retain the `pq` prefix for compatibility.
 
 This project is independent of InFlux Technologies Limited.
 
