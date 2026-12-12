@@ -23333,10 +23333,11 @@ fn rpc_gettxout<S: fluxd_storage::KeyValueStore>(
     let txid = parse_hash(&params[0])?;
     let index = params[1]
         .as_u64()
-        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "vout must be numeric"))?;
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "vout must be an unsigned 32-bit integer"))?;
     let outpoint = fluxd_primitives::outpoint::OutPoint {
         hash: txid,
-        index: index as u32,
+        index,
     };
     let include_mempool = if params.len() > 2 {
         parse_verbose_flag(&params[2])?
@@ -23370,41 +23371,17 @@ fn rpc_gettxout<S: fluxd_storage::KeyValueStore>(
             }));
         }
     }
-    let entry = match chainstate.utxo_entry(&outpoint).map_err(map_internal)? {
-        Some(entry) => entry,
-        None => return Ok(Value::Null),
+    let Some((best, entry)) = chainstate.confirmed_coin(&outpoint).map_err(map_internal)? else {
+        return Ok(Value::Null);
     };
-    let tx_version = {
-        let location = chainstate
-            .tx_location(&txid)
-            .map_err(map_internal)?
-            .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "transaction not found"))?;
-        let bytes = chainstate
-            .read_block(location.block)
-            .map_err(map_internal)?;
-        let block = Block::consensus_decode(&bytes).map_err(map_internal)?;
-        block
-            .transactions
-            .get(location.index as usize)
-            .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "transaction index out of range"))?
-            .version
-    };
-    let best = chainstate
-        .best_block()
-        .map_err(map_internal)?
-        .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "best block not found"))?;
-    let confirmations = if best.height >= entry.height as i32 {
-        (best.height - entry.height as i32 + 1).max(0)
-    } else {
-        0
-    };
+    let confirmations = i64::from(best.height) - i64::from(entry.height) + 1;
     let script = script_pubkey_json(&entry.script_pubkey, chain_params.network);
     Ok(json!({
         "bestblock": hash256_to_hex(&best.hash),
         "confirmations": confirmations,
         "value": amount_to_value(entry.value),
         "scriptPubKey": script,
-        "version": tx_version,
+        "version": entry.tx_version,
         "coinbase": entry.is_coinbase,
     }))
 }
@@ -23864,6 +23841,7 @@ fn rpc_loadtxoutset<S: fluxd_storage::KeyValueStore>(
         "base_height": summary.height,
         "path": resolved.display().to_string(),
         "file_sha256": fluxd_chainstate::snapshot::format_sha256_hex(&summary.file_sha256),
+        "state_commitment_version": state_opt.as_ref().map(|s| s.commitment_version.number()),
         "state_commitment": state_opt.as_ref().map(|s| {
             fluxd_chainstate::snapshot::format_sha256_hex(&s.snapshot_state_commitment)
         }),
@@ -30374,6 +30352,14 @@ mod tests {
         fluxd_consensus::params::ChainParams,
         PathBuf,
     ) {
+        regtest_chain_with_options(fluxd_chainstate::state::ChainStateOptions::full())
+    }
+
+    fn regtest_chain_with_options(options: fluxd_chainstate::state::ChainStateOptions) -> (
+        ChainState<MemoryStore>,
+        fluxd_consensus::params::ChainParams,
+        PathBuf,
+    ) {
         let data_dir = temp_data_dir("fluxd-rpc-test");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
         let blocks_dir = data_dir.join("blocks");
@@ -30381,7 +30367,7 @@ mod tests {
         let undo =
             FlatFileStore::new_with_prefix(&blocks_dir, "undo", 10_000_000).expect("flatfiles");
         let store = Arc::new(MemoryStore::new());
-        let chainstate = ChainState::new(Arc::clone(&store), blocks, undo);
+        let chainstate = ChainState::new_with_utxo_cache_capacity_and_options(store, blocks, undo, 128, options);
 
         let params = chain_params(Network::Regtest);
         let flags = ValidationFlags::default();
@@ -30592,7 +30578,18 @@ mod tests {
         Hash256,
         u32,
     ) {
-        let (chainstate, params, data_dir) = setup_regtest_chainstate();
+        funded_regtest_chain_with_options(fluxd_chainstate::state::ChainStateOptions::full())
+    }
+
+    fn funded_regtest_chain_with_options(options: fluxd_chainstate::state::ChainStateOptions) -> (
+        ChainState<MemoryStore>,
+        fluxd_consensus::params::ChainParams,
+        PathBuf,
+        String,
+        Hash256,
+        u32,
+    ) {
+        let (chainstate, params, data_dir) = regtest_chain_with_options(options);
 
         let tip = chainstate
             .best_block()
@@ -31991,6 +31988,54 @@ mod tests {
         }
         let bestblock = obj.get("bestblock").and_then(Value::as_str).unwrap();
         assert!(is_hex_64(bestblock));
+    }
+
+    #[test]
+    fn gettxout_works_in_all_modes_and_with_pruned_v1_coins() {
+        use fluxd_chainstate::utxo::outpoint_key_bytes;
+
+        for flag in ["", "--lite", "--fluxnode", "--explorer"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = vec!["start", "--regtest", "--data-dir", dir.path().to_str().unwrap()];
+            if !flag.is_empty() { args.push(flag); }
+            let crate::CliAction::Run(config) = crate::parse_args_from(args.into_iter().map(String::from), false).unwrap() else {
+                panic!("unexpected startup action");
+            };
+            let options = crate::chainstate_options_for(&config);
+            let (chain, params, _data, _address, txid, index) = funded_regtest_chain_with_options(options);
+            let pool = Mutex::new(Mempool::new(0));
+            let query = |hash, vout| rpc_gettxout(&chain, &pool, vec![json!(hash256_to_hex(&hash)), vout, json!(false)], &params);
+            let outpoint = OutPoint {hash: txid, index};
+            let mut entry = chain.utxo_entry(&outpoint).unwrap().unwrap();
+            assert_eq!(entry.tx_version, Some(1), "{flag}");
+            let result = query(txid, json!(index)).unwrap();
+            assert_eq!(result["version"], 1);
+            assert_eq!(result["confirmations"], 1);
+            assert_eq!(result["coinbase"], true);
+            assert!(query(txid, json!(1u64 << 32)).is_err());
+            assert!(query(txid, json!(-1)).is_err());
+            assert_eq!(query(fluxd_chainstate::state::GENESIS_COINBASE_TXID, json!(0)).unwrap(), Value::Null);
+            // A legacy coin can recover its version from an available block,
+            // independently of the optional transaction index.
+            let key = outpoint_key_bytes(&outpoint);
+            let mut batch = WriteBatch::new();
+            entry.tx_version = None;
+            batch.put(Column::Utxo, key.as_bytes(), entry.encode());
+            chain.commit_batch(batch).unwrap();
+            assert_eq!(query(txid, json!(index)).unwrap(), result);
+            let hash = chain.best_block().unwrap().unwrap().hash;
+            let mut batch = WriteBatch::new();
+            batch.delete(Column::BlockIndex, hash);
+            chain.commit_batch(batch).unwrap();
+            let legacy = query(txid, json!(index)).unwrap();
+            assert_eq!(legacy["version"], Value::Null);
+            assert_eq!(legacy["value"], result["value"]);
+            entry.tx_version = Some(1);
+            let mut batch = WriteBatch::new();
+            batch.put(Column::Utxo, key.as_bytes(), entry.encode());
+            chain.commit_batch(batch).unwrap();
+            assert_eq!(query(txid, json!(index)).unwrap(), result);
+        }
     }
 
     #[test]
@@ -46251,6 +46296,7 @@ mod hardening_tests {
         assert!(dispatch_method("getmempoolinfo", Vec::new(), &ctx).is_ok());
 
         let mut state = fluxd_chainstate::assumeutxo::AssumeUtxoState {
+            commitment_version: fluxd_chainstate::assumeutxo::CommitmentVersion::V4,
             snapshot_height: 4,
             snapshot_block_hash: [0x11; 32],
             snapshot_file_sha256: [0x22; 32],

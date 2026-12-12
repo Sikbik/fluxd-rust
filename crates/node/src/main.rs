@@ -218,7 +218,10 @@ const FEE_ESTIMATES_FILE_NAME: &str = "fee_estimates.dat";
 const REINDEX_REQUEST_FILE_NAME: &str = "reindex.flag";
 pub(crate) const DATA_DIR_LOCK_FILE_NAME: &str = ".lock";
 pub(crate) const DB_SCHEMA_VERSION_KEY: &[u8] = b"db_schema_version";
-pub(crate) const DB_SCHEMA_VERSION: u32 = 2;
+// V3 accepts v2 rows and undo records. Writes can include transaction version
+// suffixes, which pre-upgrade binaries must never silently misinterpret.
+pub(crate) const DB_SCHEMA_VERSION: u32 = 3;
+const LEGACY_DB_SCHEMA_VERSION: u32 = 2;
 pub(crate) const TXINDEX_VERSION_KEY: &[u8] = SecondaryIndex::Tx.version_key();
 pub(crate) const TXINDEX_VERSION: u32 = SecondaryIndex::Tx.version();
 pub(crate) const SPENTINDEX_VERSION_KEY: &[u8] = SecondaryIndex::Spent.version_key();
@@ -2783,22 +2786,9 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     );
     let store = Arc::new(store);
 
-    let chainstate_options = match config.node_mode {
-        NodeMode::Full => ChainStateOptions {
-            index_tx: config.index_tx
-                || config.reindex_txindex
-                || config.reindex_addressindex
-                || config.reindex_spentindex,
-            index_spent: config.index_spent || config.reindex_spentindex,
-            index_address: config.index_address || config.reindex_addressindex,
-            index_timestamp: config.index_timestamp || config.reindex_timestampindex,
-            block_filter_index: config.block_filter_index || config.reindex_blockfilterindex,
-            ..ChainStateOptions::standard()
-        },
-        NodeMode::Lite => ChainStateOptions::lite(),
-    };
+    let chainstate_options = chainstate_options_for(&config);
     let schema_start = Instant::now();
-    let _db_schema_version = ensure_db_schema_version(store.as_ref(), config.node_mode)?;
+    let db_schema_version = ensure_db_schema_version(store.as_ref(), config.node_mode)?;
     ensure_secondary_index_versions(store.as_ref(), chainstate_options)?;
     fluxd_chainstate::snapshot::check_snapshot_import_complete(store.as_ref())
         .map_err(|err| err.to_string())?;
@@ -2853,7 +2843,10 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
-    if !config.db_info && chainstate.migrate_genesis_utxo().map_err(|e| e.to_string())? {
+    if !config.db_info && !is_offline_tool && db_schema_version == LEGACY_DB_SCHEMA_VERSION {
+        upgrade_db_schema(store.as_ref())?;
+    }
+    if !config.db_info && !is_offline_tool && chainstate.migrate_genesis_utxo().map_err(|e| e.to_string())? {
         chainstate.sync().map_err(|e| e.to_string())?;
         log_info!("Removed legacy zero-value genesis coin from the UTXO set");
     }
@@ -5464,13 +5457,22 @@ fn ensure_db_schema_version(store: &Store, node_mode: NodeMode) -> Result<u32, S
         }
     };
 
-    if version != DB_SCHEMA_VERSION {
+    if !matches!(version, LEGACY_DB_SCHEMA_VERSION | DB_SCHEMA_VERSION) {
         return Err(format!(
             "database schema version mismatch (found {version}, expected {DB_SCHEMA_VERSION}); {rebuild_hint}",
         ));
     }
 
     Ok(version)
+}
+
+fn upgrade_db_schema(store: &Store) -> Result<(), String> {
+    // Fence downgrade before any new-format writes. If interrupted, every
+    // row remains readable and the idempotent genesis cleanup runs again.
+    set_meta_u32(store, DB_SCHEMA_VERSION_KEY, DB_SCHEMA_VERSION)?;
+    store.sync().map_err(|e| e.to_string())?;
+    log_info!("Upgraded the database to schema v{DB_SCHEMA_VERSION}. Restore a pre-upgrade backup before downgrading.");
+    Ok(())
 }
 
 const SCAN_EARLY_EXIT_SENTINEL: &str = "__fluxd_scan_early_exit__";
@@ -7927,6 +7929,23 @@ fn resolve_prevout_txout<S: KeyValueStore>(
         })?;
     tx_cache.insert(txid, outputs);
     Ok(out)
+}
+
+fn chainstate_options_for(config: &Config) -> ChainStateOptions {
+    match config.node_mode {
+        NodeMode::Full => ChainStateOptions {
+            index_tx: config.index_tx
+                || config.reindex_txindex
+                || config.reindex_addressindex
+                || config.reindex_spentindex,
+            index_spent: config.index_spent || config.reindex_spentindex,
+            index_address: config.index_address || config.reindex_addressindex,
+            index_timestamp: config.index_timestamp || config.reindex_timestampindex,
+            block_filter_index: config.block_filter_index || config.reindex_blockfilterindex,
+            ..ChainStateOptions::standard()
+        },
+        NodeMode::Lite => ChainStateOptions::lite(),
+    }
 }
 
 fn ensure_genesis<S: KeyValueStore>(
@@ -17519,13 +17538,27 @@ mod tests {
     }
 
     #[test]
+    fn db_schema_version_v2_upgrade_preserves_existing_data_without_resync() {
+        for mode in [NodeMode::Full, NodeMode::Lite] {
+            let store = Store::memory();
+            set_meta_u32(&store, DB_SCHEMA_VERSION_KEY, 2).unwrap();
+            store.put(fluxd_storage::Column::Utxo, b"key", b"old coin").unwrap();
+            assert_eq!(ensure_db_schema_version(&store, mode).unwrap(), 2);
+            assert_eq!(meta_u32(&store, DB_SCHEMA_VERSION_KEY).unwrap(), Some(2));
+            upgrade_db_schema(&store).unwrap();
+            assert_eq!(ensure_db_schema_version(&store, mode).unwrap(), 3);
+            assert_eq!(store.get(fluxd_storage::Column::Utxo, b"key").unwrap().unwrap(), b"old coin");
+        }
+    }
+
+    #[test]
     fn db_schema_version_missing_or_v1_on_nonempty_db_requires_rebuild() {
         let store = Store::memory();
         store
             .put(fluxd_storage::Column::HeaderIndex, b"header", b"entry")
             .expect("put header");
         let err = ensure_db_schema_version(&store, NodeMode::Full)
-            .expect_err("unversioned db must fail on v2");
+            .expect_err("unversioned db must fail on v3");
         assert!(err.contains("--reindex"), "got: {err}");
 
         let lite_err = ensure_db_schema_version(&store, NodeMode::Lite)
@@ -17540,7 +17573,7 @@ mod tests {
             )
             .expect("put v1");
         let v1_err = ensure_db_schema_version(&store, NodeMode::Full)
-            .expect_err("schema v1 must fail on v2");
+            .expect_err("schema v1 must fail on v3");
         assert!(v1_err.contains("mismatch"), "got: {v1_err}");
     }
 
@@ -20037,7 +20070,7 @@ mod tests {
             _ => panic!("expected Run"),
         }
 
-        // Existing DB with DB_SCHEMA_VERSION=2 and no blockfilterindex_version opens seamlessly
+        // Existing DB with the current schema and no blockfilterindex_version opens seamlessly
         // without schema error or version bump.
         let store = Store::Memory(WriteOverlayStore::new(MemoryStore::new()));
         set_meta_u32(&store, DB_SCHEMA_VERSION_KEY, DB_SCHEMA_VERSION).expect("set db schema");

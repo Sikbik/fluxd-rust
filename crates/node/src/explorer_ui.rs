@@ -919,9 +919,6 @@ fn resolve_prevout_for_search<S: KeyValueStore>(
             return Some((prev.script_pubkey, prev.value));
         }
     }
-    if !chainstate.index_ready(SecondaryIndex::Tx) {
-        return None;
-    }
     let loc = chainstate.tx_location(&outpoint.hash).ok()??;
     let key = loc.block.encode();
     if !block_cache.contains_key(&key) {

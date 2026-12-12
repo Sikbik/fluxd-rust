@@ -1,6 +1,6 @@
 //! Background-verified AssumeUTXO state activation and trustless historical validation.
 //!
-//! Enables fast startup from an authenticated `FLUXSNAP` v1 snapshot while an isolated
+//! Enables fast startup from an authenticated `FLUXSNAP` v1 or v2 snapshot while an isolated
 //! background chainstate replays and validates every block from genesis (`0..=snapshot_height`)
 //! with full consensus rules (PoW/PoN, scripts, FluxNode state, and shielded proofs).
 //!
@@ -8,7 +8,7 @@
 //! digest over all sorted consensus snapshot columns (`Utxo`, `Fluxnode`, live referenced
 //! `FluxnodeKey` entries, `FluxnodeDelegates`, `AnchorSprout`, `AnchorSapling`, `NullifierSprout`,
 //! `NullifierSapling`) and canonical consensus metadata keys (`sprout_tree`, `sapling_tree`,
-//! `utxo_stats_v1`, `value_pools_v1`), bound to `(height, best_block_hash)` under the V3 domain
+//! `utxo_stats_v1`, `value_pools_v1`), bound to `(height, best_block_hash)` under the V4 domain
 //! tag, and persists an [`AssumeUtxoState`] record under `Column::Meta` (`b"assumeutxo_state_v1"`).
 //! Because the live node continues advancing past `snapshot_height`, [`BackgroundChainValidator`]
 //! compares its freshly validated shadow store's state commitment at `snapshot_height` bit-for-bit
@@ -50,13 +50,36 @@ pub const META_ASSUMEUTXO_STATE_KEY: &[u8] = b"assumeutxo_state_v1";
 #[cfg(test)]
 const META_BEST_BLOCK_KEY: &[u8] = b"best_block";
 
-const STATE_COMMITMENT_DOMAIN: &[u8] = b"FLUXD-ASSUMEUTXO-STATE-COMMIT-V3";
+const STATE_COMMITMENT_DOMAIN: &[u8] = b"FLUXD-ASSUMEUTXO-STATE-COMMIT-V4";
 const STATE_ENCODING_MAGIC: [u8; 4] = *b"AUXO";
-const STATE_ENCODING_VERSION: u8 = 1;
+/// The state-record version fixes the digest domain for an in-flight replay.
+/// Never reinterpret an existing V3 digest as V4 after an upgrade.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommitmentVersion {
+    LegacyV3,
+    V4,
+}
+
+impl CommitmentVersion {
+    pub fn number(self) -> u8 {
+        match self {
+            Self::LegacyV3 => 3,
+            Self::V4 => 4,
+        }
+    }
+
+    fn domain(self) -> &'static [u8] {
+        match self {
+            Self::LegacyV3 => b"FLUXD-ASSUMEUTXO-STATE-COMMIT-V3",
+            Self::V4 => STATE_COMMITMENT_DOMAIN,
+        }
+    }
+}
+
 const MAX_MISMATCH_REASON_LEN: usize = 4096;
 const DEFAULT_PERSIST_INTERVAL: u32 = 100;
 
-/// Fixed prefix size of a `FLUXSNAP` v1 header:
+/// Fixed prefix size of a `FLUXSNAP` v1 or v2 header:
 /// magic (8) + version (4) + network (1) + height (4) + block_hash (32) + chainwork (32).
 const SNAPSHOT_HEADER_PREFIX_LEN: usize = 8 + 4 + 1 + 4 + 32 + 32;
 
@@ -132,6 +155,7 @@ impl AssumeUtxoStatus {
 /// Persistent AssumeUTXO metadata stored under `Column::Meta` (`b"assumeutxo_state_v1"`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssumeUtxoState {
+    pub commitment_version: CommitmentVersion,
     pub snapshot_height: i32,
     pub snapshot_block_hash: Hash256,
     pub snapshot_file_sha256: Hash256,
@@ -159,7 +183,10 @@ impl AssumeUtxoState {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(140);
         out.extend_from_slice(&STATE_ENCODING_MAGIC);
-        out.push(STATE_ENCODING_VERSION);
+        out.push(match self.commitment_version {
+            CommitmentVersion::LegacyV3 => 1,
+            CommitmentVersion::V4 => 2,
+        });
         out.extend_from_slice(&self.snapshot_height.to_le_bytes());
         out.extend_from_slice(&self.snapshot_block_hash);
         out.extend_from_slice(&self.snapshot_file_sha256);
@@ -220,11 +247,15 @@ impl AssumeUtxoState {
             ));
         }
         let version = read_exact(bytes, &mut cursor, 1)?[0];
-        if version != STATE_ENCODING_VERSION {
-            return Err(AssumeUtxoError::InvalidState(format!(
-                "unsupported assumeutxo state version {version}"
-            )));
-        }
+        let commitment_version = match version {
+            1 => CommitmentVersion::LegacyV3,
+            2 => CommitmentVersion::V4,
+            _ => {
+                return Err(AssumeUtxoError::InvalidState(format!(
+                    "unsupported assumeutxo state version {version}"
+                )))
+            }
+        };
 
         let snapshot_height =
             i32::from_le_bytes(read_exact(bytes, &mut cursor, 4)?.try_into().expect("i32"));
@@ -285,6 +316,7 @@ impl AssumeUtxoState {
         }
 
         Ok(Self {
+            commitment_version,
             snapshot_height,
             snapshot_block_hash,
             snapshot_file_sha256,
@@ -552,7 +584,7 @@ pub fn find_checkpoint<'a>(
         .find(|cp| cp.network == network && cp.height == height && cp.block_hash == *block_hash)
 }
 
-/// Computes a deterministic, reorg-independent streaming SHA-256 V3 state commitment over all
+/// Computes a deterministic, reorg-independent streaming SHA-256 V4 state commitment over all
 /// sorted consensus snapshot columns (`Utxo`, `Fluxnode`, live referenced `FluxnodeKey` entries,
 /// `FluxnodeDelegates`, `AnchorSprout`, `AnchorSapling`, `NullifierSprout`, `NullifierSapling`)
 /// and canonical consensus `Column::Meta` keys (`sprout_tree`, `sapling_tree`, `utxo_stats_v1`,
@@ -574,9 +606,40 @@ pub fn compute_state_commitment<S: KeyValueStore>(
     height: i32,
     best_block_hash: Hash256,
 ) -> Result<Hash256, AssumeUtxoError> {
+    compute_versioned_commitment(store, height, best_block_hash, CommitmentVersion::V4)
+}
+
+fn compute_versioned_commitment<S: KeyValueStore>(
+    store: &S,
+    height: i32,
+    best_block_hash: Hash256,
+    version: CommitmentVersion,
+) -> Result<Hash256, AssumeUtxoError> {
     let snap = store.snapshot();
+    // V3 hashed the zero-value genesis output and counted it in utxo_stats.
+    // For a resumed V3 check, project that exact row into the sorted stream
+    // without creating a spendable coin. This also handles an older shadow
+    // that has not yet been migrated.
+    let legacy_coin = if version == CommitmentVersion::LegacyV3 {
+        let (outpoint, coin) = crate::state::genesis::legacy_genesis();
+        let key = crate::utxo::outpoint_key(&outpoint);
+        let genesis = snap.get(Column::HeightIndex, &height_key(0))?;
+        let canonical = [Network::Mainnet, Network::Testnet, Network::Regtest]
+            .iter()
+            .any(|n| {
+                genesis.as_deref()
+                    == Some(&fluxd_consensus::consensus_params(*n).hash_genesis_block[..])
+            });
+        if canonical && snap.get(Column::Utxo, &key)?.is_none() {
+            Some((key, coin.encode()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut hasher = Sha256::new();
-    hasher.update(STATE_COMMITMENT_DOMAIN);
+    hasher.update(version.domain());
     hasher.update(height.to_le_bytes());
     hasher.update(best_block_hash);
 
@@ -610,6 +673,7 @@ pub fn compute_state_commitment<S: KeyValueStore>(
         let mut count: u64 = 0;
         let mut prev_key: Option<Vec<u8>> = None;
         let mut scan_err: Option<String> = None;
+        let mut pending_genesis = legacy_coin.as_ref().filter(|_| column == Column::Utxo);
 
         let mut visitor = |k: &[u8], v: &[u8]| -> Result<(), StoreError> {
             if scan_err.is_some() {
@@ -626,7 +690,7 @@ pub fn compute_state_commitment<S: KeyValueStore>(
             }
             // The empty Sprout and Sapling roots are implicitly valid consensus anchors whether or
             // not a historical reorg materialized them into the anchor columns; skip them so the
-            // V3 commitment is identical across clean replays and already-synced reorged DBs.
+            // V4 commitment is identical across clean replays and already-synced reorged DBs.
             if (column == Column::AnchorSprout && k == empty_sprout_root.as_slice())
                 || (column == Column::AnchorSapling && k == empty_sapling_root.as_slice())
             {
@@ -661,10 +725,23 @@ pub fn compute_state_commitment<S: KeyValueStore>(
                     }
                 }
             }
-            hasher.update((k.len() as u32).to_le_bytes());
-            hasher.update(k);
-            hasher.update((v.len() as u32).to_le_bytes());
-            hasher.update(v);
+            if let Some((key, val)) = pending_genesis {
+                if key.as_slice() < k {
+                    hash_record(&mut hasher, key, val);
+                    count += 1;
+                    pending_genesis = None;
+                }
+            }
+            // Transaction versions are optional origin metadata, not part
+            // of the spend rules. Commit the exact logical coin on both old
+            // and newly synchronized databases.
+            let v = if column == Column::Utxo {
+                crate::utxo::UtxoEntry::consensus_bytes(v)
+                    .map_err(|e| StoreError::Backend(e.to_string()))?
+            } else {
+                v
+            };
+            hash_record(&mut hasher, k, v);
             count = count.saturating_add(1);
             match prev_key.as_mut() {
                 Some(buf) => {
@@ -680,6 +757,10 @@ pub fn compute_state_commitment<S: KeyValueStore>(
         if let Some(msg) = scan_err {
             return Err(AssumeUtxoError::InvalidState(msg));
         }
+        if let Some((key, val)) = pending_genesis {
+            hash_record(&mut hasher, key, val);
+            count += 1;
+        }
         hasher.update(count.to_le_bytes());
     }
 
@@ -689,7 +770,16 @@ pub fn compute_state_commitment<S: KeyValueStore>(
         hasher.update((meta_key.len() as u32).to_le_bytes());
         hasher.update(meta_key);
         match snap.get(Column::Meta, meta_key)? {
-            Some(val) => {
+            Some(mut val) => {
+                if legacy_coin.is_some() && meta_key == b"utxo_stats_v1" {
+                    let mut stats = crate::state::UtxoStats::decode(&val).map_err(|_| {
+                        AssumeUtxoError::InvalidState("invalid legacy UTXO stats".to_owned())
+                    })?;
+                    stats.txouts = stats.txouts.checked_add(1).ok_or_else(|| {
+                        AssumeUtxoError::InvalidState("legacy UTXO count overflow".to_owned())
+                    })?;
+                    val = stats.encode();
+                }
                 hasher.update([1u8]);
                 hasher.update((val.len() as u32).to_le_bytes());
                 hasher.update(&val);
@@ -704,6 +794,13 @@ pub fn compute_state_commitment<S: KeyValueStore>(
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     Ok(out)
+}
+
+fn hash_record(hasher: &mut Sha256, key: &[u8], value: &[u8]) {
+    hasher.update((key.len() as u32).to_le_bytes());
+    hasher.update(key);
+    hasher.update((value.len() as u32).to_le_bytes());
+    hasher.update(value);
 }
 
 /// Loads the persisted [`AssumeUtxoState`] from `Column::Meta`, if present.
@@ -762,7 +859,7 @@ fn read_and_authenticate_snapshot_header<'a, R: Read>(
         .map(|raw| parse_exact_hex32(raw, "expected_checksum", false))
         .transpose()?;
 
-    // Read the fixed 81-byte FLUXSNAP v1 header prefix before touching the store so we can
+    // Read the fixed 81-byte FLUXSNAP header prefix before touching the store so we can
     // authenticate against pinned checkpoints and refuse unauthenticated imports without leaving
     // half-written database state.
     let mut header_prefix = [0u8; SNAPSHOT_HEADER_PREFIX_LEN];
@@ -776,10 +873,10 @@ fn read_and_authenticate_snapshot_header<'a, R: Read>(
         )));
     }
     let version = u32::from_le_bytes(header_prefix[8..12].try_into().expect("u32"));
-    if version != SNAPSHOT_FORMAT_VERSION {
+    if !(1..=SNAPSHOT_FORMAT_VERSION).contains(&version) {
         return Err(AssumeUtxoError::Snapshot(SnapshotError::InvalidFormat(
             format!(
-                "unsupported snapshot format version {version} (expected {SNAPSHOT_FORMAT_VERSION})"
+                "unsupported snapshot format version {version} (expected 1 through {SNAPSHOT_FORMAT_VERSION})"
             ),
         )));
     }
@@ -858,7 +955,31 @@ fn read_and_authenticate_snapshot_header<'a, R: Read>(
     })
 }
 
-/// Imports an authenticated `FLUXSNAP` v1 snapshot into an empty [`ChainState`] WITHOUT activating
+// A V3 pin is accepted solely for a legacy file that actually contained the
+// old genesis row. Its complete, authenticated file digest is still required.
+// New runs always persist V4 and validate the normalized state.
+fn matches_pin<S: KeyValueStore>(
+    store: &S,
+    summary: &SnapshotSummary,
+    current: &Hash256,
+    expected: &Hash256,
+) -> Result<bool, AssumeUtxoError> {
+    if constant_time_eq_32(current, expected) {
+        return Ok(true);
+    }
+    if !summary.migrated_genesis {
+        return Ok(false);
+    }
+    let old = compute_versioned_commitment(
+        store,
+        summary.height,
+        summary.block_hash,
+        CommitmentVersion::LegacyV3,
+    )?;
+    Ok(constant_time_eq_32(&old, expected))
+}
+
+/// Imports an authenticated `FLUXSNAP` v1 or v2 snapshot into an empty [`ChainState`] WITHOUT activating
 /// AssumeUTXO background verification, verifying either `expected_checksum` or a matching pinned
 /// checkpoint (including any pinned `state_commitment`) before atomically publishing tip pointers
 /// and clearing `IN_PROGRESS`.
@@ -884,7 +1005,12 @@ pub fn import_authenticated_snapshot<S: KeyValueStore, R: Read>(
         if let Some(expected_commitment) = cp.state_commitment {
             let snapshot_state_commitment =
                 compute_state_commitment(chainstate.store(), summary.height, summary.block_hash)?;
-            if !constant_time_eq_32(&snapshot_state_commitment, &expected_commitment) {
+            if !matches_pin(
+                chainstate.store(),
+                &summary,
+                &snapshot_state_commitment,
+                &expected_commitment,
+            )? {
                 return Err(AssumeUtxoError::CheckpointMismatch(format!(
                     "imported state commitment {} does not match pinned checkpoint commitment {} at height {}",
                     format_sha256_hex(&snapshot_state_commitment),
@@ -901,7 +1027,7 @@ pub fn import_authenticated_snapshot<S: KeyValueStore, R: Read>(
     Ok(summary)
 }
 
-/// Activates an authenticated `FLUXSNAP` v1 snapshot into an empty [`ChainState`] and persists an
+/// Activates an authenticated `FLUXSNAP` v1 or v2 snapshot into an empty [`ChainState`] and persists an
 /// initial [`AssumeUtxoState`] with [`AssumeUtxoStatus::ActiveValidating`].
 ///
 /// Refuses unauthenticated snapshots unless either `expected_checksum` is explicitly provided or a
@@ -937,7 +1063,12 @@ pub fn activate_assumeutxo_snapshot<S: KeyValueStore, R: Read>(
 
     if let Some(cp) = auth.matched_checkpoint {
         if let Some(expected_commitment) = cp.state_commitment {
-            if !constant_time_eq_32(&snapshot_state_commitment, &expected_commitment) {
+            if !matches_pin(
+                chainstate.store(),
+                &summary,
+                &snapshot_state_commitment,
+                &expected_commitment,
+            )? {
                 // Tip pointers were never published and IN_PROGRESS remains durably set so the
                 // node cannot boot on a snapshot that violated a pinned state commitment.
                 return Err(AssumeUtxoError::CheckpointMismatch(format!(
@@ -951,6 +1082,7 @@ pub fn activate_assumeutxo_snapshot<S: KeyValueStore, R: Read>(
     }
 
     let state = AssumeUtxoState {
+        commitment_version: CommitmentVersion::V4,
         snapshot_height: summary.height,
         snapshot_block_hash: summary.block_hash,
         snapshot_file_sha256: summary.file_sha256,
@@ -999,6 +1131,7 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
         if !state.status.is_validating() {
             return Err(AssumeUtxoError::AlreadyFinished(state.status));
         }
+        shadow.migrate_genesis_utxo()?;
         Ok(Self {
             primary,
             shadow,
@@ -1264,10 +1397,11 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
             return self.record_mismatch(reason);
         }
 
-        let actual_commitment = compute_state_commitment(
+        let actual_commitment = compute_versioned_commitment(
             self.shadow.store(),
             self.state.snapshot_height,
             actual_block_hash,
+            self.state.commitment_version,
         )
         .map_err(|err| match err {
             AssumeUtxoError::Store(store_err) => AssumeUtxoError::TransientIo {
@@ -1782,12 +1916,59 @@ mod tests {
     }
 
     #[test]
+    fn legacy_v3_projection_preserves_sorted_coin_stream_and_stats() {
+        use crate::state::{genesis::legacy_genesis, UtxoStats};
+        use crate::utxo::outpoint_key;
+        let store = MemoryStore::new();
+        let (outpoint, mut coin) = legacy_genesis();
+        let key = outpoint_key(&outpoint);
+        let genesis = fluxd_consensus::consensus_params(Network::Mainnet).hash_genesis_block;
+        for neighbors in [vec![], vec![0u8], vec![0u8, 0xff]] {
+            let mut batch = WriteBatch::new();
+            batch.put(Column::HeightIndex, height_key(0), genesis);
+            batch.put(Column::Utxo, key.as_slice(), coin.encode());
+            for byte in &neighbors {
+                batch.put(Column::Utxo, [*byte; 36], coin.encode());
+            }
+            let mut stats = UtxoStats {
+                txouts: 1 + neighbors.len() as u64,
+                total_amount: 0,
+            };
+            batch.put(Column::Meta, b"utxo_stats_v1", stats.encode());
+            store.write_batch(&batch).unwrap();
+            let v3 = || {
+                compute_versioned_commitment(&store, 0, genesis, CommitmentVersion::LegacyV3)
+                    .unwrap()
+            };
+            let original = v3();
+            let mut batch = WriteBatch::new();
+            batch.delete(Column::Utxo, key.as_slice());
+            stats.txouts -= 1;
+            batch.put(Column::Meta, b"utxo_stats_v1", stats.encode());
+            store.write_batch(&batch).unwrap();
+            assert_eq!(original, v3());
+            let v4 = compute_state_commitment(&store, 0, genesis).unwrap();
+            assert_ne!(original, v4);
+            let mut batch = WriteBatch::new();
+            coin.tx_version = Some(1);
+            for byte in &neighbors {
+                batch.put(Column::Utxo, [*byte; 36], coin.encode());
+            }
+            store.write_batch(&batch).unwrap();
+            assert_eq!(original, v3());
+            assert_eq!(v4, compute_state_commitment(&store, 0, genesis).unwrap());
+            coin.tx_version = None;
+        }
+    }
+
+    #[test]
     fn assumeutxo_state_encoding_and_store_persistence_roundtrip() {
         let store = MemoryStore::new();
         assert_eq!(load_assumeutxo_state(&store).expect("empty"), None);
 
         let states = [
             AssumeUtxoState {
+                commitment_version: CommitmentVersion::V4,
                 snapshot_height: 500,
                 snapshot_block_hash: [0x11; 32],
                 snapshot_file_sha256: [0x22; 32],
@@ -1798,6 +1979,7 @@ mod tests {
                 verified_at_unix: None,
             },
             AssumeUtxoState {
+                commitment_version: CommitmentVersion::V4,
                 snapshot_height: 500,
                 snapshot_block_hash: [0x11; 32],
                 snapshot_file_sha256: [0x22; 32],
@@ -1808,6 +1990,7 @@ mod tests {
                 verified_at_unix: Some(1_700_000_999),
             },
             AssumeUtxoState {
+                commitment_version: CommitmentVersion::V4,
                 snapshot_height: 500,
                 snapshot_block_hash: [0x11; 32],
                 snapshot_file_sha256: [0x22; 32],
@@ -1823,6 +2006,14 @@ mod tests {
             let encoded = state.encode();
             let decoded = AssumeUtxoState::decode(&encoded).expect("decode");
             assert_eq!(&decoded, state);
+            assert_eq!(encoded[4], 2);
+            let mut old = encoded.clone();
+            old[4] = 1;
+            let legacy = AssumeUtxoState::decode(&old).unwrap();
+            assert_eq!(legacy.commitment_version, CommitmentVersion::LegacyV3);
+            assert_eq!(legacy.encode(), old);
+            old[4] = 3;
+            assert!(AssumeUtxoState::decode(&old).is_err());
 
             save_assumeutxo_state(&store, state).expect("save");
             let loaded = load_assumeutxo_state(&store)
@@ -3259,7 +3450,7 @@ mod tests {
     }
 
     #[test]
-    fn assumeutxo_v3_commitment_is_reorg_independent_and_detects_live_fluxnode_key_tampering() {
+    fn assumeutxo_v4_commitment_is_reorg_independent_and_detects_live_fluxnode_key_tampering() {
         use fluxd_consensus::money::COIN;
         use fluxd_fluxnode::storage::{dedupe_key, FluxnodeRecord, FluxnodeStatus};
         use fluxd_primitives::hash::{hash160, sha256d};
@@ -3566,7 +3757,7 @@ mod tests {
         blocks.push(clean_block);
 
         // Export from the reorged node (with orphaned FluxnodeKey rows) and replay cleanly from
-        // genesis: V3 state commitment must match bit-for-bit and verify cleanly!
+        // genesis: V4 state commitment must match bit-for-bit and verify cleanly!
         let mut snap_bytes = Vec::new();
         let exported = src
             .export_snapshot(Network::Regtest, &mut snap_bytes)
@@ -3608,14 +3799,14 @@ mod tests {
                 block_hash: clean_hash,
                 state_commitment: state.snapshot_state_commitment,
             },
-            "orphaned FluxnodeKey rows from reorged START must NOT break V3 commitment"
+            "orphaned FluxnodeKey rows from reorged START must NOT break V4 commitment"
         );
 
-        // Verify V3 domain cannot collide with V2 domain.
-        assert_eq!(STATE_COMMITMENT_DOMAIN, b"FLUXD-ASSUMEUTXO-STATE-COMMIT-V3");
+        // Verify V4 domain cannot collide with V2 domain.
+        assert_eq!(STATE_COMMITMENT_DOMAIN, b"FLUXD-ASSUMEUTXO-STATE-COMMIT-V4");
 
         // Now verify tampering with or deleting ANY live Fluxnode's referenced FluxnodeKey
-        // (operator_pubkey, collateral_pubkey, p2sh_script, delegates) changes V3 commitment!
+        // (operator_pubkey, collateral_pubkey, p2sh_script, delegates) changes V4 commitment!
         let op_bytes = vec![0x02; 33];
         let col_bytes = vec![0x03; 33];
         let p2sh_bytes = vec![0x51, 0x21, 0x02];
@@ -3657,17 +3848,17 @@ mod tests {
         let base_live_commit =
             compute_state_commitment(src.store(), 207, clean_hash).expect("base live commitment");
 
-        // Adding another unreferenced orphan key must NOT change the live V3 commitment.
+        // Adding another unreferenced orphan key must NOT change the live V4 commitment.
         let mut orphan_batch = WriteBatch::new();
         orphan_batch.put(Column::FluxnodeKey, [0xee; 32], vec![0xaa; 33]);
         src.commit_batch(orphan_batch).expect("insert orphan key");
         assert_eq!(
             compute_state_commitment(src.store(), 207, clean_hash).expect("with orphan"),
             base_live_commit,
-            "unreferenced orphan FluxnodeKey must not affect V3 commitment"
+            "unreferenced orphan FluxnodeKey must not affect V4 commitment"
         );
 
-        // Tampering with or deleting EACH of the 4 referenced keys MUST change V3 commitment.
+        // Tampering with or deleting EACH of the 4 referenced keys MUST change V4 commitment.
         for (label, key_id, orig_val) in [
             ("operator_pubkey", op_id, op_bytes),
             ("collateral_pubkey", col_id, col_bytes),
@@ -3683,7 +3874,7 @@ mod tests {
                 compute_state_commitment(src.store(), 207, clean_hash).expect("tampered commit");
             assert_ne!(
                 tampered, base_live_commit,
-                "tampering live FluxnodeKey ({label}) must change V3 commitment"
+                "tampering live FluxnodeKey ({label}) must change V4 commitment"
             );
 
             let mut db = WriteBatch::new();
@@ -3693,7 +3884,7 @@ mod tests {
                 compute_state_commitment(src.store(), 207, clean_hash).expect("deleted commit");
             assert_ne!(
                 deleted, base_live_commit,
-                "deleting live FluxnodeKey ({label}) must change V3 commitment"
+                "deleting live FluxnodeKey ({label}) must change V4 commitment"
             );
 
             // Restore original value for next field check.

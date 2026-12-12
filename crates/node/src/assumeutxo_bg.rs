@@ -1548,6 +1548,7 @@ mod tests {
             ChainStateOptions::standard(),
         ));
         cs.save_assumeutxo_state(&AssumeUtxoState {
+            commitment_version: fluxd_chainstate::assumeutxo::CommitmentVersion::V4,
             snapshot_height: 10,
             snapshot_block_hash: [0x11; 32],
             snapshot_file_sha256: [0x22; 32],
@@ -1593,6 +1594,7 @@ mod tests {
         ));
         // ActiveValidating snapshot at height 5 with missing historical blocks/index -> pure stall.
         cs.save_assumeutxo_state(&AssumeUtxoState {
+            commitment_version: fluxd_chainstate::assumeutxo::CommitmentVersion::V4,
             snapshot_height: 5,
             snapshot_block_hash: [0xaa; 32],
             snapshot_file_sha256: [0xbb; 32],

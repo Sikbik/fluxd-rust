@@ -32,7 +32,7 @@ pub(super) fn open_for_rebuild(
     db_path: &PathBuf,
     selected: &[SecondaryIndex],
 ) -> Result<Store, String> {
-    if selected.is_empty() || matches!(config.backend, Backend::Memory) {
+    if selected.is_empty() {
         return open_store(config.backend, db_path, config, Vec::new());
     }
     if !matches!(config.node_mode, NodeMode::Full) {
@@ -40,6 +40,9 @@ pub(super) fn open_for_rebuild(
     }
     if config.snapshot_action.is_some() {
         return Err("Run selective reindex separately from snapshot operations".into());
+    }
+    if matches!(config.backend, Backend::Memory) {
+        return open_store(config.backend, db_path, config, Vec::new());
     }
     {
         // Fjall drops keyspaces during open. Flush the invalidation on a normal
@@ -72,6 +75,11 @@ pub(super) fn open_for_rebuild(
             {
                 return Err(NEED_TXINDEX.into());
             }
+            crate::validate_reindex_allowed(
+                config.node_mode,
+                &db_path.with_file_name("blocks"),
+                db_path,
+            )?;
             IndexCoverage::invalidate(store.as_ref(), &tip, selected).map_err(|e| e.to_string())?;
         } else if store
             .get(Column::Meta, b"best_block")

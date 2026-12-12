@@ -4,8 +4,15 @@
 
 Version 0.5.0 updates historical validation and recovery. Keep an independent backup before upgrading.
 
+### Changed
+
+- The database upgrades from schema 2 to 3 in place. Back up the data directory first. Older binaries cannot read schema 3.
+- New snapshots use format 2 and state commitment V4. Existing format 1 snapshots and in-progress V3 background checks remain supported.
+
 ### Fixed
 
+- The node only serves optional indexes that cover the active tip. Rebuild older indexes once to establish their coverage.
+- gettxout works without a transaction index. An older coin whose origin was already pruned reports a null transaction version.
 - The node checks the full sequence of compact mainnet headers before saving them and keeps recent rollback data even when headers are far ahead of blocks.
 - Historical shielded transactions keep their proof and signature checks during initial sync. The default checkpoint shortcut applies only to transparent scripts.
 - Minting stops if the node cannot read or save its slot record. Check the node log and getmininginfo before restarting the minter.

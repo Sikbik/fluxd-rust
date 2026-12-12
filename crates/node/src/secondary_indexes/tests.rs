@@ -201,6 +201,24 @@ fn fjall_reset_is_durable_before_replay_and_preserves_unselected_coverage() {
             .unwrap();
         full.sync().unwrap();
     }
+    // A pruned directory cannot be replayed. Preserve the complete indexes.
+    let pruned = blocks.join(".pruned");
+    std::fs::write(&pruned, []).unwrap();
+    assert!(open_for_rebuild(&config, &db, &selected)
+        .err()
+        .unwrap()
+        .contains("pruned"));
+    std::fs::remove_file(pruned).unwrap();
+    {
+        let store = open_for_rebuild(&config, &db, &[]).unwrap();
+        let full = chain(Arc::new(store), &blocks, explorer());
+        assert_all(&full, true);
+        assert!(full
+            .store()
+            .has_prefix(Column::AddressOutpoint, b"old")
+            .unwrap());
+    }
+
     // Simulate losing the process immediately after the keyspace reset.
     drop(open_for_rebuild(&config, &db, &selected).unwrap());
     {

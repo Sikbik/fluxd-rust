@@ -5688,7 +5688,9 @@ impl<S: KeyValueStore> ChainState<S> {
         if indexes.contains(SecondaryIndex::BlockFilter) {
             batch.delete(Column::BlockFilter, hash);
             batch.delete(Column::BlockFilterHeader, hash);
-            if self.block_filter_header(&entry.prev_hash)?.is_none() {
+            if self.block_filter_header(hash)?.is_none()
+                || self.block_filter_header(&entry.prev_hash)?.is_none()
+            {
                 indexes.remove(SecondaryIndex::BlockFilter);
             }
         }

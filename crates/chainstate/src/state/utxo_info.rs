@@ -22,6 +22,76 @@ fn snapshot_tip(snapshot: &dyn ReadSnapshot) -> Result<Option<(i32, Hash256)>, C
 }
 
 impl<S: KeyValueStore> ChainState<S> {
+    /// Read a coin and its confirmation tip together without cloning the
+    /// entire IBD overlay for a point lookup. The writer guard is released
+    /// before optional legacy block I/O.
+    pub fn confirmed_coin(
+        &self,
+        outpoint: &OutPoint,
+    ) -> Result<Option<(ChainTip, UtxoEntry)>, ChainStateError> {
+        let (tip, mut entry, origin) = {
+            let _lock = consensus_lock(&self.commit_lock);
+            let Some(entry) = self.utxo_entry(outpoint)? else {
+                return Ok(None);
+            };
+            let tip = self.best_block()?.ok_or(ChainStateError::MissingHeader)?;
+            let height =
+                i32::try_from(entry.height).map_err(|_| ChainStateError::ValueOutOfRange)?;
+            if height > tip.height {
+                return Err(ChainStateError::CorruptIndex(
+                    "coin height exceeds active tip",
+                ));
+            }
+            let origin = if entry.tx_version.is_none() {
+                match self.height_hash(height)? {
+                    Some(hash) => self.block_location(&hash)?.map(|location| (hash, location)),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            (tip, entry, origin)
+        };
+        if let Some((hash, location)) = origin {
+            let raw = match self.read_block(location) {
+                Ok(bytes) => bytes,
+                // The fallback is optional if pruning removed the body.
+                Err(_) if self.block_location(&hash)?.is_none() => return Ok(Some((tip, entry))),
+                Err(err) => return Err(err),
+            };
+            let block = Block::consensus_decode(&raw)
+                .map_err(|_| ChainStateError::CorruptIndex("invalid coin origin block"))?;
+            if block.header.hash() != hash {
+                return Err(ChainStateError::CorruptIndex(
+                    "coin origin block hash mismatch",
+                ));
+            }
+            for (position, tx) in block.transactions.iter().enumerate() {
+                if tx.txid()? != outpoint.hash {
+                    continue;
+                }
+                let output = tx
+                    .vout
+                    .get(outpoint.index as usize)
+                    .ok_or(ChainStateError::CorruptIndex("coin origin output missing"))?;
+                if entry.is_coinbase != (position == 0)
+                    || output.value != entry.value
+                    || output.script_pubkey != entry.script_pubkey
+                {
+                    return Err(ChainStateError::CorruptIndex("coin origin mismatch"));
+                }
+                entry.tx_version = Some(tx.version);
+                break;
+            }
+            if entry.tx_version.is_none() {
+                return Err(ChainStateError::CorruptIndex(
+                    "coin origin transaction missing",
+                ));
+            }
+        }
+        Ok(Some((tip, entry)))
+    }
+
     /// V1 is a single SHA-256 over the domain, i32 LE height, raw tip hash,
     /// all coins ordered by the 36-byte outpoint key, then u64 LE coin count.
     /// Each coin is raw txid, u32 LE vout, i64 LE value, CompactSize-prefixed

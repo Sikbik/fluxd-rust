@@ -3576,9 +3576,6 @@ fn resolve_input_prevout<S: KeyValueStore>(
             return Some((prev.script_pubkey, prev.value));
         }
     }
-    if !ctx.chainstate.index_ready(SecondaryIndex::Tx) {
-        return None;
-    }
     let location = ctx.chainstate.tx_location(&outpoint.hash).ok()??;
     let cache_key = location.block.encode();
     if let std::collections::hash_map::Entry::Vacant(slot) = block_cache.entry(cache_key) {
