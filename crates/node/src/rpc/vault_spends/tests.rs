@@ -224,6 +224,11 @@ fn assert_unconfirmed(row: &Value) {
     assert!(row["spentHeight"].is_null());
     assert!(row["spentBlockHash"].is_null());
     assert_eq!(row["preimageExposed"], true);
+    assert!(row["spendVerificationPending"].is_boolean());
+    assert!(row["reuseWarning"]
+        .as_str()
+        .unwrap()
+        .contains("Do not reuse"));
 }
 
 fn assert_confirmed(row: &Value, txid: Hash256, height: i32, block: Hash256) {
@@ -884,6 +889,29 @@ fn legacy_timelock_rechecks_branch_and_external_alarm_exposure_survives_eviction
     assert_eq!(row["spentBranch"], "hot");
     f.chain.store().delete(Column::BlockIndex, &block).unwrap();
     assert_unconfirmed(&f.timelock_row());
+}
+
+#[test]
+fn clean_unindexed_recovery_without_a_count_warns_and_retains_no_unused_addresses() {
+    for options in [ChainStateOptions::standard(), ChainStateOptions::lite()] {
+        let f = Fixture::new(options);
+        let summary = rpc_recoverpqvaults(
+            &f.chain,
+            &f.mp,
+            &f.wallet,
+            vec![Value::Null, json!(2), json!(0)],
+            &f.params,
+        )
+        .unwrap();
+        assert_eq!(summary["addressIndexEnabled"], false);
+        assert_eq!(summary["recoveredCount"], 0);
+        assert_eq!(summary["vaults"], json!([]));
+        let warning = summary["warning"].as_str().unwrap();
+        assert!(warning.contains("addressindex") && warning.contains("force_count"));
+        let disk = PqVaultStore::load(f.dir.path()).unwrap().unwrap();
+        assert_eq!((disk.next_single_index, disk.next_multisig_index), (0, 0));
+        assert!(disk.vaults.is_empty() && disk.spends.is_empty());
+    }
 }
 
 #[test]

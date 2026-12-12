@@ -3486,6 +3486,9 @@ fn run_pq_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Result<()
                 println!("  Confirmed:    {} FLUX", green(&format!("{confirmed:.8}")));
                 println!("  Unconfirmed:  {unconfirmed:.8} FLUX");
                 println!("  Vaults:       {active} active · {archived} archived");
+                if let Some(message) = vault_status::balance_warning(&val) {
+                    println!("  {}", red(message));
+                }
                 return Ok(());
             }
             println!(

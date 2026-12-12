@@ -22,6 +22,20 @@ pub(super) fn warnings(row: &Value) -> Vec<String> {
     lines
 }
 
+pub(super) fn balance_warning(result: &Value) -> Option<&'static str> {
+    let rows = result["vaults"].as_array()?;
+    if rows
+        .iter()
+        .any(|row| row["spendVerificationPending"] == true)
+    {
+        Some("Spend verification pending. The balance may be incomplete. Check pq list before using these vaults.")
+    } else if rows.iter().any(|row| !warnings(row).is_empty()) {
+        Some("Some vaults have reuse warnings. Check pq list before depositing.")
+    } else {
+        None
+    }
+}
+
 pub(super) fn print_warnings(row: &Value) {
     for message in warnings(row) {
         println!("    {}", super::red(&message));
@@ -31,6 +45,8 @@ pub(super) fn print_warnings(row: &Value) {
 pub(super) fn timelock_status(row: &Value) -> String {
     if row["spendVerificationPending"] == true {
         super::yellow("[CHECK PENDING]")
+    } else if row["status"] == "pending_spend" {
+        super::yellow("[SPEND PENDING]")
     } else if row["status"] == "spent" {
         super::dim("[SPENT]")
     } else if row["preimageExposed"] == true {
@@ -91,6 +107,17 @@ mod tests {
         assert!(warnings(&json!({})).is_empty());
         assert!(timelock_status(&json!({"status":"locked"})).contains("[LOCKED]"));
         assert!(timelock_status(&json!({})).contains("[UNKNOWN]"));
+    }
+
+    #[test]
+    fn balance_checks_every_row_and_prioritizes_incomplete_totals() {
+        let mut result = json!({"vaults":[{},{}]});
+        assert_eq!(balance_warning(&result), None);
+        result["vaults"][1]["exposureUnknown"] = json!(true);
+        assert!(balance_warning(&result).unwrap().contains("reuse"));
+        result["vaults"][0]["spendVerificationPending"] = json!(true);
+        assert!(balance_warning(&result).unwrap().contains("incomplete"));
+        assert!(timelock_status(&json!({"status":"pending_spend"})).contains("[SPEND PENDING]"));
     }
 
     #[test]

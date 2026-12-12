@@ -377,6 +377,8 @@ Notes:
 
 Both lists include `attemptHeight`, `reuseWarning` and `spendVerificationPending`. When a previous confirmation cannot be verified locally, the node keeps a locator for a later retry and clears the current confirmation fields. A pending verification does not establish that the funds are still spendable. `recoverpqvaults` and `listpqvaults` report `exposureUnknown` when recovery lacks a complete address index or reaches the scan limit. The wallet saves this warning for each recovered address, even when the balance is zero. A known exposure stays recorded. Retire addresses with a reuse warning.
 
+On a clean standard or lite node without a complete address index, recovery can return zero addresses if no live coins are found. Both next indexes then remain zero. Before deriving more addresses, rebuild the address index or pass `pq recover --count N` (RPC `force_count`) to cover all previously derived indexes. A gap limit alone does not retain unused addresses. A saved unknown-history warning can remain after a later scan. `pq balance` flags reuse and incomplete spend verification in the displayed set.
+
 `checkpqvaultalarms` reports the count of unavailable blocks in `unreadableHeights`. The text output of `pq alarms` distinguishes confirmed spends, pending spends, unverified openings and incomplete scans. Each alert includes `prevoutVerified`. A script opening can disclose a preimage even when the referenced output cannot be verified. Such an alert alone does not prove that the vault was spent.
 
 ### dumpwallet

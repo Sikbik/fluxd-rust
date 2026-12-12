@@ -119,7 +119,12 @@ fn assert_commitments(pq: &PqVaultStore, tl: &PqTimelockVaultStore) {
                 assert!(v.immediate_privkey_wif.is_none() && v.immediate_preimage_hex.is_none());
             }
         }
-        assert!(v.delayed_privkey_wif.is_some());
+        let mut key =
+            pq_timelock::decode_secret_key_wif(v.delayed_privkey_wif.as_deref().unwrap(), NETWORK)
+                .unwrap();
+        let derived = secp256k1::PublicKey::from_secret_key(&secp256k1::Secp256k1::new(), &key);
+        key.non_secure_erase();
+        assert_eq!(derived.serialize(), parsed.delayed_pubkey);
     }
 }
 
@@ -310,6 +315,34 @@ fn clean_machine_restores_locked_wallet_all_sidecars_and_rotation_history() {
         assert!(a == b, "restored payload differs");
     }
     drop(export);
+    // Check the restored bytes before an unlock or migration can rewrite them.
+    let sealed_pq = PqVaultStore::load(&dest).unwrap().unwrap();
+    let sealed_tl = PqTimelockVaultStore::load(&dest).unwrap().unwrap();
+    assert!(sealed_pq.is_sealed() && !sealed_pq.has_unsealed_secrets());
+    assert!(sealed_tl.is_sealed() && !sealed_tl.has_unsealed_secrets());
+    let pq_bytes = Zeroizing::new(fs::read_to_string(dest.join(PQ_VAULT_FILE_NAME)).unwrap());
+    let tl_bytes =
+        Zeroizing::new(fs::read_to_string(dest.join(PQ_TIMELOCK_VAULTS_FILE_NAME)).unwrap());
+    let seed_hex = Zeroizing::new(hex_encode(&*pq_seed));
+    assert!(!pq_bytes.contains(seed_hex.as_str()));
+    for opening in openings.iter() {
+        assert!(!pq_bytes.contains(opening));
+    }
+    let expected_tl: Vec<PqTimelockVaultRecord> = serde_json::from_slice(&tl_secrets).unwrap();
+    for record in &expected_tl {
+        for secret in [
+            record.immediate_privkey_wif.as_deref(),
+            record.delayed_privkey_wif.as_deref(),
+            record.immediate_preimage_hex.as_deref(),
+            record.delayed_preimage_hex.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(!tl_bytes.contains(secret));
+        }
+    }
+    drop(expected_tl);
     let mut w = Wallet::load_or_create(&dest, NETWORK).unwrap();
     assert!(w.is_encrypted() && !w.is_unlocked_in_memory());
     assert!(w.dump_wif_for_address(&taddr).is_err());
