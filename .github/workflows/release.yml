@@ -77,10 +77,18 @@ jobs:
             dist/${{ matrix.artifact }}.tar.gz
             dist/${{ matrix.artifact }}.tar.gz.sha256
 
-  publish:
-    name: Publish GitHub Release
+  # Run against the candidate archive before attesting or attaching any files.
+  parity:
     needs: build
-    if: inputs.release_tag != ''
+    if: inputs.release_tag != '' && inputs.draft
+    uses: ./.github/workflows/parity.yml
+    with:
+      use_release_artifact: true
+
+  publish:
+    name: Attach verified archives to the draft
+    needs: [build, parity]
+    if: inputs.release_tag != '' && inputs.draft
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

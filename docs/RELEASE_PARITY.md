@@ -7,6 +7,11 @@ Flux v9.1.0, run Clippy and tests without default features, sync a
 validator and spend a Sapling note. Manual **Release parity** runs and independent `v*` tag pushes
 exercise the same checks with a locally built operator.
 
+The draft workflow waits for this check before attesting or attaching the archives.
+Rerunning it for an already published version skips the builds and uploads. The public
+inputs use a separate cache keyed on the input script. Each run verifies the checksums
+even on a cache hit.
+
 ## Offline reproduction
 
 Use x86-64 Linux with the pinned Rust toolchain and Clippy, cached Cargo dependencies,

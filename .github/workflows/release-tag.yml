@@ -51,7 +51,7 @@ jobs:
   attach-binaries:
     name: Build and attach release binaries
     needs: tag-release
-    if: needs.tag-release.outputs.tag != ''
+    if: needs.tag-release.outputs.draft == 'true' && needs.tag-release.outputs.tag != '' && needs.tag-release.outputs.release_id != ''
     uses: ./.github/workflows/release.yml
     with:
       release_tag: ${{ needs.tag-release.outputs.tag }}
@@ -61,18 +61,9 @@ jobs:
       id-token: write
       attestations: write
 
-  # The publisher creates its tag with github.token. Check the candidate
-  # directly, without depending on another workflow starting from that tag.
-  parity:
-    needs: [tag-release, attach-binaries]
-    if: needs.tag-release.outputs.draft == 'true'
-    uses: ./.github/workflows/parity.yml
-    with:
-      use_release_artifact: true
-
   publish-release:
     name: Publish verified GitHub Release
-    needs: [tag-release, attach-binaries, parity]
+    needs: [tag-release, attach-binaries]
     if: needs.tag-release.outputs.draft == 'true' && needs.tag-release.outputs.release_id != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
