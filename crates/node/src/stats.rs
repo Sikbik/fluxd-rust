@@ -7,7 +7,6 @@ use fluxd_chainstate::metrics::ConnectMetrics;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationMetrics;
 use fluxd_consensus::params::Network;
-use fluxd_consensus::Hash256;
 use fluxd_storage::KeyValueStore;
 use serde::{Deserialize, Serialize};
 
@@ -1177,21 +1176,7 @@ pub fn process_rss_bytes() -> Option<u64> {
     None
 }
 
-pub fn hash256_to_hex(hash: &Hash256) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in hash.iter().rev() {
-        out.push(hex_digit(byte >> 4));
-        out.push(hex_digit(byte & 0x0f));
-    }
-    out
-}
-
-fn hex_digit(value: u8) -> char {
-    match value {
-        0..=9 => (b'0' + value) as char,
-        _ => (b'a' + (value - 10)) as char,
-    }
-}
+pub use fluxd_primitives::hash::hash256_to_hex;
 
 fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);

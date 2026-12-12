@@ -817,13 +817,13 @@ impl Mempool {
     fn index_entry_scripthashes(&mut self, entry: &MempoolEntry) {
         let mut touched: HashSet<[u8; 32]> = HashSet::new();
         for output in &entry.tx.vout {
-            touched.insert(crate::electrum::scripthash_from_script_pubkey(
+            touched.insert(fluxd_primitives::hash::scripthash_from_script_pubkey(
                 &output.script_pubkey,
             ));
         }
         for input in &entry.tx.vin {
             if let Some(prev) = self.prevout(&input.prevout) {
-                touched.insert(crate::electrum::scripthash_from_script_pubkey(
+                touched.insert(fluxd_primitives::hash::scripthash_from_script_pubkey(
                     &prev.script_pubkey,
                 ));
             }
@@ -4760,8 +4760,8 @@ mod security_tests {
             0x76, 0xa9, 0x14, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
             0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x88, 0xac,
         ];
-        let sh_a = crate::electrum::scripthash_from_script_pubkey(&script_a);
-        let sh_b = crate::electrum::scripthash_from_script_pubkey(&script_b);
+        let sh_a = fluxd_primitives::hash::scripthash_from_script_pubkey(&script_a);
+        let sh_b = fluxd_primitives::hash::scripthash_from_script_pubkey(&script_b);
 
         let parent_tx = Transaction {
             f_overwintered: false,

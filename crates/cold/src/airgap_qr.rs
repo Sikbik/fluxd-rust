@@ -35,13 +35,13 @@ use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use crate::p2p::sanitize_terminal_text;
-use crate::pq_vault::{
+use fluxd_log::sanitize_terminal_text;
+use fluxd_primitives::hash::hash256_to_hex;
+use fluxd_vaults::pq_vault::{
     parse_pq_multisig_redeem_script, parse_pq_vault_redeem_script, sign_pq_vault_input,
     PQ_VAULT_PREIMAGE_LEN,
 };
-use crate::ssp::{assemble_ssp_flux_2of2_input, parse_2of2_redeem_script};
-use crate::stats::hash256_to_hex;
+use fluxd_vaults::ssp::{assemble_ssp_flux_2of2_input, parse_2of2_redeem_script};
 
 pub const FXPS_VERSION: u32 = 1;
 pub const FXQR_PREFIX: &str = "FXQR:";
@@ -135,7 +135,7 @@ impl ZeroizingSecretKey {
 
     /// Public key bytes honoring the WIF compression flag (33 bytes compressed, 65 uncompressed).
     pub fn pubkey_bytes(&self) -> Result<Vec<u8>, String> {
-        let secp = crate::crypto_rng::randomized_secp();
+        let secp = fluxd_crypto::crypto_rng::randomized_secp();
         let sk = self.secret_key()?;
         let pk = PublicKey::from_secret_key(secp, &sk);
         if self.compressed {
@@ -147,7 +147,7 @@ impl ZeroizingSecretKey {
 
     /// Compressed 33-byte secp256k1 public key.
     pub fn compressed_pubkey(&self) -> Result<[u8; 33], String> {
-        let secp = crate::crypto_rng::randomized_secp();
+        let secp = fluxd_crypto::crypto_rng::randomized_secp();
         let sk = self.secret_key()?;
         Ok(PublicKey::from_secret_key(secp, &sk).serialize())
     }
@@ -2308,7 +2308,7 @@ fn is_p2sh(script: &[u8]) -> bool {
 
 fn sign_low_s_der_all(sighash: &Hash256, secret_key: &SecretKey) -> Result<Vec<u8>, String> {
     let msg = Message::from_digest(*sighash);
-    let mut sig = crate::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
+    let mut sig = fluxd_crypto::crypto_rng::sign_ecdsa_hedged(&msg, secret_key)?;
     sig.normalize_s();
     let mut sig_bytes = sig.serialize_der().to_vec();
     sig_bytes.push(SIGHASH_ALL as u8);
@@ -2474,8 +2474,8 @@ mod tests {
     use fluxd_primitives::outpoint::OutPoint;
     use fluxd_primitives::transaction::{TxIn, TxOut, SAPLING_VERSION_GROUP_ID};
 
-    use crate::pq_vault::generate_pq_vault_with_preimage;
-    use crate::ssp::build_sorted_2of2_script;
+    use fluxd_vaults::pq_vault::generate_pq_vault_with_preimage;
+    use fluxd_vaults::ssp::build_sorted_2of2_script;
 
     fn sapling_branch_id() -> u32 {
         local_consensus_branch_id(Network::Mainnet)

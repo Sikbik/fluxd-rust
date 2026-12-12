@@ -497,7 +497,7 @@ pub fn validate_zmq_config_for_privacy(
     for (&topic, raw_endpoint) in &config.endpoints {
         let addr = parse_zmq_tcp_endpoint_with_privacy(raw_endpoint, privacy_mode)?;
         let service = format!("--zmq{}", topic.rpc_type_name());
-        if let Some(warn) = crate::electrum::validate_tor_service_bind(
+        if let Some(warn) = fluxd_p2p::service::validate_tor_service_bind(
             &service,
             addr,
             privacy_mode,

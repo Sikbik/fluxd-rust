@@ -1,9 +1,11 @@
 [workspace]
 members = [
   "crates/chainstate",
+  "crates/cold",
   "crates/consensus",
   "crates/crypto",
   "crates/fluxnode",
+  "crates/lightserver",
   "crates/log",
   "crates/node",
   "crates/p2p",
@@ -15,6 +17,8 @@ members = [
   "crates/shielded",
   "crates/storage",
   "crates/tui",
+  "crates/vaults",
+  "crates/wallet",
 ]
 resolver = "2"
 

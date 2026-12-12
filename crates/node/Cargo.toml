@@ -23,9 +23,11 @@ path = "src/fluxd_cli.rs"
 
 [dependencies]
 fluxd-chainstate = { path = "../chainstate" }
+fluxd-cold = { path = "../cold" }
 fluxd-consensus = { path = "../consensus" }
 fluxd-crypto = { path = "../crypto" }
 fluxd-fluxnode = { path = "../fluxnode" }
+fluxd-lightserver = { path = "../lightserver" }
 fluxd-log = { path = "../log" }
 fluxd-p2p = { path = "../p2p" }
 fluxd-pon = { path = "../pon" }
@@ -36,6 +38,8 @@ fluxd-script = { path = "../script" }
 fluxd-shielded = { path = "../shielded" }
 fluxd-storage = { path = "../storage", features = ["fjall"] }
 fluxd-tui = { path = "../tui" }
+fluxd-vaults = { path = "../vaults" }
+fluxd-wallet = { path = "../wallet" }
 rand.workspace = true
 rayon.workspace = true
 argon2.workspace = true

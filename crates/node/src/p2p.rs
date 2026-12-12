@@ -691,31 +691,7 @@ fn synthetic_onion_socket_addr(onion_host: &str, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port)
 }
 
-/// Strips C0/C1 control characters and Unicode BiDi override/embedding characters so untrusted
-/// peer/network text (user agents, log lines, relay messages) cannot inject terminal escape
-/// sequences or spoof displayed ordering.
-pub fn sanitize_terminal_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if is_unsafe_terminal_char(ch) {
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-pub(crate) fn is_unsafe_terminal_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{061C}'
-        )
-}
+pub use fluxd_log::{is_unsafe_terminal_char, sanitize_terminal_text};
 
 fn socks5_isolation_mode() -> crate::socks5::StreamIsolationMode {
     if crate::configured_p2p_proxy_is_tor() {

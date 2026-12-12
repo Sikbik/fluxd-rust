@@ -41,7 +41,7 @@ macro_rules! log_trace {
 }
 
 mod active_fluxnode;
-pub mod airgap_qr;
+pub use fluxd_cold::airgap_qr;
 mod assumeutxo_bg;
 mod cli;
 pub mod coin_control;
@@ -3829,7 +3829,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         ("--esplora-addr", config.esplora_addr),
     ] {
         if let Some(addr) = addr_opt {
-            if let Some(warn) = electrum::validate_tor_service_bind(
+            if let Some(warn) = fluxd_p2p::service::validate_tor_service_bind(
                 flag,
                 addr,
                 privacy_mode,
@@ -16199,7 +16199,7 @@ where
         ("--esplora-addr", esplora_addr),
     ] {
         if let Some(addr) = addr_opt {
-            let _ = electrum::validate_tor_service_bind(
+            let _ = fluxd_p2p::service::validate_tor_service_bind(
                 flag,
                 addr,
                 privacy_mode,
