@@ -2,6 +2,7 @@
 //! has the height, display hash and block hex. Keep the original PoW and Merkle
 //! checks on the positive cases and isolate each shielded check on the negatives.
 use super::*;
+use fluxd_chainstate::validation::validate_block_with_txids_and_size;
 use fluxd_primitives::transaction::SproutProof;
 
 fn validate(
@@ -18,6 +19,7 @@ fn validate(
     let hash = block.header.hash();
     let (event_tx, rx) = unbounded();
     pool.submit(VerifyJob {
+        tx_schedule: TxSchedule::Sequential,
         // Altered transactions change the Merkle root. Only real blocks
         // have valid header solutions. In both cases check the new root.
         compact_pow: valid,

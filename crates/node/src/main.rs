@@ -137,7 +137,7 @@ use fluxd_chainstate::state::{
     BlockFailureClass, ChainState, ChainStateError, ChainStateOptions, HeaderValidationCache,
 };
 use fluxd_chainstate::validation::{
-    validate_block_with_txids_and_size, ValidationError, ValidationFlags, ValidationMetrics,
+    validate_block_with_schedule, TxSchedule, ValidationError, ValidationFlags, ValidationMetrics,
 };
 use fluxd_consensus::money::{money_range, COIN, MAX_MONEY};
 use fluxd_consensus::params::{chain_params, hash256_from_hex, ChainParams, Network};
@@ -893,6 +893,18 @@ struct VerifySettings {
     verify_queue: usize,
     shielded_workers: usize,
     ibd_batch_bytes: usize,
+}
+
+impl VerifySettings {
+    fn tx_schedule(&self, batch_len: usize) -> TxSchedule {
+        // Keep Rayon available to the connecting thread during bulk verification.
+        // Small near-tip batches and single-worker pools can still split a block.
+        if self.verify_workers > 1 && batch_len >= IBD_BATCH_MIN_BLOCKS {
+            TxSchedule::Sequential
+        } else {
+            TxSchedule::Auto
+        }
+    }
 }
 
 const HEADER_DOWNLOAD_PENDING_CAP: usize = 8_192;
@@ -1762,6 +1774,7 @@ impl HeaderCursor {
 }
 
 struct VerifyJob {
+    tx_schedule: TxSchedule,
     compact_pow: bool,
     hash: fluxd_consensus::Hash256,
     height: i32,
@@ -1900,12 +1913,13 @@ impl VerifyPool {
                                     .map_err(ValidationError::from)?,
                                 );
                             }
-                            validate_block_with_txids_and_size(
+                            validate_block_with_schedule(
                                 block.as_ref(),
                                 job.height,
                                 &job.consensus,
                                 &job.pre_flags,
                                 Some(block_size),
+                                job.tx_schedule,
                             )
                         })();
                         let (txids, error) = match checks {
@@ -12785,10 +12799,12 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                 .unwrap_or(false)
         };
 
+    let tx_schedule = verify_settings.tx_schedule(batch_blocks.len());
     let mut received_heights = HashMap::with_capacity(batch_blocks.len());
     for (hash, height, received_block, compact_pow) in batch_blocks {
         let bytes = Arc::new(received_block.bytes);
         let job = VerifyJob {
+            tx_schedule,
             compact_pow,
             hash,
             height,
@@ -18131,6 +18147,90 @@ mod tests {
                 assert_eq!(config.db_fsync_ms, expected, "{profile} {argument:?}");
             }
         }
+    }
+
+    #[test]
+    fn verify_pool_splits_only_bulk_batches_across_workers() {
+        let mut settings = VerifySettings {
+            verify_workers: 2,
+            verify_queue: 32,
+            shielded_workers: 1,
+            ibd_batch_bytes: 0,
+        };
+        assert_eq!(settings.tx_schedule(1), TxSchedule::Auto);
+        assert_eq!(
+            settings.tx_schedule(IBD_BATCH_MIN_BLOCKS - 1),
+            TxSchedule::Auto
+        );
+        assert_eq!(
+            settings.tx_schedule(IBD_BATCH_MIN_BLOCKS),
+            TxSchedule::Sequential
+        );
+        settings.verify_workers = 1;
+        assert_eq!(settings.tx_schedule(IBD_BATCH_MIN_BLOCKS), TxSchedule::Auto);
+    }
+
+    #[test]
+    fn verify_pool_preserves_tx_order_merkle_precedence_and_sigop_limit() {
+        let params = chain_params(Network::Regtest);
+        let mut block = build_genesis_block(&params).unwrap();
+        for index in 1..=16 {
+            let mut tx = block.transactions[0].clone();
+            tx.vin[0].prevout = OutPoint {
+                hash: [1; 32],
+                index,
+            };
+            tx.vin[0].script_sig.clear();
+            block.transactions.push(tx);
+        }
+        let commit = |block: &mut Block| {
+            let ids: Vec<_> = block
+                .transactions
+                .iter()
+                .map(|tx| tx.txid().unwrap())
+                .collect();
+            block.header.merkle_root = merkle_root(&ids);
+            ids
+        };
+        let check = |block: &Block, schedule| {
+            validate_block_with_schedule(
+                block,
+                1,
+                &params.consensus,
+                &ValidationFlags::default(),
+                None,
+                schedule,
+            )
+        };
+        let expected = commit(&mut block);
+        for schedule in [TxSchedule::Auto, TxSchedule::Sequential] {
+            assert_eq!(check(&block, schedule).unwrap(), expected);
+        }
+
+        block.transactions[16].vout[0].script_pubkey =
+            vec![0xac; fluxd_consensus::constants::MAX_BLOCK_SIGOPS as usize + 1];
+        commit(&mut block);
+        for schedule in [TxSchedule::Auto, TxSchedule::Sequential] {
+            assert!(matches!(
+                check(&block, schedule),
+                Err(ValidationError::InvalidBlock("block sigops limit exceeded"))
+            ));
+        }
+
+        block.transactions[1].lock_time = 2;
+        block.transactions[1].vin[0].sequence = 0;
+        block.transactions[2].vout[0].value = -1;
+        assert!(matches!(
+            check(&block, TxSchedule::Sequential),
+            Err(ValidationError::MerkleMismatch)
+        ));
+        commit(&mut block);
+        assert!(matches!(
+            check(&block, TxSchedule::Sequential),
+            Err(ValidationError::InvalidTransaction(
+                "transaction is not final"
+            ))
+        ));
     }
 
     #[test]
