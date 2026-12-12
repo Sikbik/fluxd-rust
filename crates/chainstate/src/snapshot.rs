@@ -1275,10 +1275,16 @@ impl<S: KeyValueStore> ChainState<S> {
                 hr.read_hashed(&mut val_buf)?;
 
                 if column == Column::Utxo {
-                    let canonical = crate::utxo::UtxoEntry::consensus_bytes(&val_buf)
-                        .map_err(|e| SnapshotError::Corrupt(format!("invalid snapshot coin: {e}")))?;
-                    if key_len != crate::utxo::OUTPOINT_KEY_LEN || (version == 1 && canonical.len() != val_len) {
-                        return Err(SnapshotError::Corrupt("invalid outpoint or v1 coin encoding".into()));
+                    let canonical =
+                        crate::utxo::UtxoEntry::consensus_bytes(&val_buf).map_err(|e| {
+                            SnapshotError::Corrupt(format!("invalid snapshot coin: {e}"))
+                        })?;
+                    if key_len != crate::utxo::OUTPOINT_KEY_LEN
+                        || (version == 1 && canonical.len() != val_len)
+                    {
+                        return Err(SnapshotError::Corrupt(
+                            "invalid outpoint or v1 coin encoding".into(),
+                        ));
                     }
                 }
 
@@ -1376,7 +1382,8 @@ impl<S: KeyValueStore> ChainState<S> {
         // the old genesis row while the import is durably marked incomplete.
         let migrated_genesis = self.migrate_genesis_utxo()?;
         if migrated_genesis {
-            utxo_records = utxo_records.checked_sub(1)
+            utxo_records = utxo_records
+                .checked_sub(1)
                 .ok_or_else(|| SnapshotError::Corrupt("invalid genesis coin count".to_string()))?;
         }
 
@@ -1660,7 +1667,9 @@ mod tests {
             FlatFileStore::new(dir.path(), 1024 * 1024).unwrap(),
             FlatFileStore::new_with_prefix(dir.path(), "undo", 1024 * 1024).unwrap(),
         );
-        let summary = dst.import_snapshot_unverified(&params, bytes.as_slice()).unwrap();
+        let summary = dst
+            .import_snapshot_unverified(&params, bytes.as_slice())
+            .unwrap();
         assert_eq!(summary.utxo_records, 2);
         assert_eq!(dst.utxo_set_info().unwrap().txouts, 2);
     }
@@ -3051,7 +3060,8 @@ mod tests {
             is_coinbase: false,
             tx_version: Some(1),
             script_pubkey: vec![0xab; 8 * 1024 * 1024],
-        }.encode();
+        }
+        .encode();
         let mut sections: Vec<(u8, Vec<(Vec<u8>, Vec<u8>)>)> = SNAPSHOT_COLUMNS
             .iter()
             .map(|&(tag, col)| {

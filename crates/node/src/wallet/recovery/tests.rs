@@ -45,7 +45,20 @@ fn clean_machine_restores_locked_wallet_all_sidecars_and_rotation_history() {
         index: 1,
     };
     let mut expected: BTreeSet<_> = PAYLOADS.into_iter().map(str::to_owned).collect();
-    let (bundle, fingerprint, taddr, zaddr, tkey, zkey, vault, pairing, ssp_seed) = {
+    let (
+        bundle,
+        fingerprint,
+        taddr,
+        zaddr,
+        tkey,
+        zkey,
+        vault,
+        pq_seed,
+        openings,
+        tl_secrets,
+        pairing,
+        ssp_seed,
+    ) = {
         let source = tempdir().unwrap();
         let dir = source.path();
         let mut w = Wallet::load_or_create(dir, NETWORK).unwrap();
@@ -77,9 +90,11 @@ fn clean_machine_restores_locked_wallet_all_sidecars_and_rotation_history() {
         pq.allocate_deterministic_single(NETWORK, 1).unwrap();
         pq.save_with_wallet(dir, &w).unwrap();
         let vault = pq.vaults[0].address.clone();
-        PqTimelockVaultStore::new()
-            .save_with_wallet(dir, &w)
-            .unwrap();
+        let pq_seed = Zeroizing::new(pq.master_seed_bytes().unwrap());
+        let openings = Zeroizing::new(pq.vaults[0].preimages_hex.clone());
+        let tl = crate::wallet::tests::populated_timelock_store();
+        tl.save_with_wallet(dir, &w).unwrap();
+        let tl_secrets = Zeroizing::new(serde_json::to_vec(&tl.vaults).unwrap());
         let mut ssp = SspVaultState::load_or_create_with_wallet(dir, None, &w).unwrap();
         let phone = SspVaultState::generate_new(None).unwrap();
         let pairing = phone.wallet_flux_xpub.clone();
@@ -139,6 +154,9 @@ fn clean_machine_restores_locked_wallet_all_sidecars_and_rotation_history() {
             tkey,
             zkey,
             vault,
+            pq_seed,
+            openings,
+            tl_secrets,
             pairing,
             ssp_seed,
         )
@@ -187,7 +205,13 @@ fn clean_machine_restores_locked_wallet_all_sidecars_and_rotation_history() {
     assert!(nodes.nodes[0].custom_node_wif.as_deref() == Some(custom_wif.as_str()));
     let pq = PqVaultStore::load_or_create_with_wallet(&dest, &w).unwrap();
     assert_eq!(pq.vaults[0].address, vault);
-    assert!(!pq.vaults[0].preimages_hex.is_empty());
+    assert!(Zeroizing::new(pq.master_seed_bytes().unwrap()) == pq_seed);
+    assert!(!openings.is_empty() && pq.vaults[0].preimages_hex == *openings);
+    let tl = PqTimelockVaultStore::load_or_create_with_wallet(&dest, &w).unwrap();
+    assert_eq!(tl.vaults.len(), 1);
+    assert!(tl.vaults[0].immediate_privkey_wif.is_some());
+    assert!(tl.vaults[0].delayed_privkey_wif.is_some());
+    assert!(Zeroizing::new(serde_json::to_vec(&tl.vaults).unwrap()) == tl_secrets);
     let ssp = SspVaultState::load_unsealed_with_wallet(&dest, &w)
         .unwrap()
         .unwrap();

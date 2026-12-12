@@ -14,12 +14,12 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 ### Fixed
 
 - Hash and timelock vaults check which transaction spent the funds before showing a confirmation. A reorganization can reverse a confirmation. It cannot hide a preimage already disclosed.
-- The Sapling prover retries initialization after parameter files are corrected. Proxy startup checks local parameter integrity when parameter fetching is enabled.
+- The Sapling and Sprout provers verify parameter files and retry initialization after a correction. Proxy startup checks local parameter integrity when parameter fetching is enabled.
 - PoN header requests resume as blocks arrive. Sparse undo files no longer cause a scan of millions of unrelated block heights at rollover.
 - Rebuild timestamp coverage independently with --reindex-timestampindex. The upgrade guide describes index dependencies, minting recovery and the new backup format.
 
 - After a chain reorganization, the node rechecks transactions and restores eligible parents before their children. Block recovery and peer reads run outside the network event loop.
-- The node only serves optional indexes that cover the active tip. Rebuild older indexes once to establish their coverage.
+- The node serves optional indexes only when they cover the active tip. A selective rebuild updates the database version before clearing old rows. Rebuild older indexes once to establish their coverage.
 - gettxout works without a transaction index. An older coin whose origin was already pruned reports a null transaction version.
 - The node checks the full sequence of compact mainnet headers before saving them and keeps recent rollback data even when headers are far ahead of blocks.
 - Historical shielded transactions keep their proof and signature checks during initial sync. The default checkpoint shortcut applies only to transparent scripts.

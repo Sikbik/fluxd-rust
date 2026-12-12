@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{ShieldedError, ShieldedParams};
 
+mod prover;
 mod sapling;
+pub(crate) use prover::sprout_prover;
 pub use sapling::{sapling_prover, SaplingProver};
 
 const PARAMS_BASE_URL: &str = "https://images.runonflux.io/fluxd/chain-params";

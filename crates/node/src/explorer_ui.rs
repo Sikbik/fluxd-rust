@@ -39,7 +39,7 @@ use crate::stats::hash256_to_hex;
 /// Strict Content-Security-Policy for the built-in local explorer UI.
 /// Blocks all external scripts, stylesheets, fonts, frames, form submissions, and outbound fetches,
 /// allowing only the single hashed inline script block verified by unit tests.
-pub const EXPLORER_CSP_HEADER: &str = "default-src 'self'; script-src 'sha256-JwwSiPf2YjgQW9Ju7evBh1GT7MXNUFWBNH5pn+7y2kw='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+pub const EXPLORER_CSP_HEADER: &str = "default-src 'self'; script-src 'sha256-uTwoOwrTkDe3tAabrvWLkawggQO7ERpbHppLNFOm//Q='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 pub const DEFAULT_RECENT_BLOCKS_LIMIT: usize = 20;
 pub const MAX_RECENT_BLOCKS_LIMIT: usize = 50;

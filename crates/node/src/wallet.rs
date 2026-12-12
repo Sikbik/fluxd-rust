@@ -8957,6 +8957,55 @@ mod tests {
         let _ = fs::remove_dir_all(&dir3);
     }
 
+    pub(super) fn populated_timelock_store() -> crate::pq_timelock::PqTimelockVaultStore {
+        let mut tl = crate::pq_timelock::PqTimelockVaultStore::new();
+        let (owner_sk, owner_pk) = crate::pq_timelock::generate_fresh_keypair().unwrap();
+        let (heir_sk, heir_pk) = crate::pq_timelock::generate_fresh_keypair().unwrap();
+        let owner_pre = *crate::pq_timelock::generate_fresh_preimage().unwrap();
+        let heir_pre = *crate::pq_timelock::generate_fresh_preimage().unwrap();
+        let spec = crate::pq_timelock::build_pq_inheritance_vault_with_secrets(
+            &owner_pk,
+            owner_pre,
+            &heir_pk,
+            sha256(&heir_pre),
+            Some(heir_pre),
+            10,
+            Network::Regtest,
+        )
+        .unwrap();
+        tl.vaults.push(crate::pq_timelock::PqTimelockVaultRecord {
+            kind: crate::pq_timelock::PqTimelockVaultKind::Inheritance,
+            address: spec.address.clone(),
+            label: None,
+            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
+            locktime: spec.locktime,
+            locktime_kind: spec.locktime_kind,
+            creation_height: None,
+            delay_blocks: None,
+            immediate_pubkey_hex: crate::ssp::hex_encode(&spec.owner_pubkey),
+            immediate_commit_hex: crate::ssp::hex_encode(&spec.owner_commit),
+            immediate_privkey_wif: Some(crate::pq_timelock::encode_secret_key_wif(
+                &owner_sk,
+                Network::Regtest,
+            )),
+            immediate_preimage_hex: Some(crate::ssp::hex_encode(&owner_pre)),
+            delayed_pubkey_hex: crate::ssp::hex_encode(&spec.heir_pubkey),
+            delayed_commit_hex: crate::ssp::hex_encode(&spec.heir_commit),
+            delayed_privkey_wif: Some(crate::pq_timelock::encode_secret_key_wif(
+                &heir_sk,
+                Network::Regtest,
+            )),
+            delayed_preimage_hex: Some(crate::ssp::hex_encode(&heir_pre)),
+            created_at: 1,
+            archived: false,
+            spent_txid: None,
+            spent_branch: None,
+            pending_spend_txid: None,
+            pending_spend_branch: None,
+        });
+        tl
+    }
+
     #[test]
     fn round2_audit_secrets_cap_sapling_order_and_sidecar_pre_restore_backups() {
         // Finding 2: `encode_secrets_blob` never reallocates with many issued keys + HD + Sapling.
@@ -9042,48 +9091,7 @@ mod tests {
             crate::ssp::SspVaultState::load_or_create_with_wallet(&dir2, None, &w2).unwrap();
         ssp.key_flux_xpub = Some(ssp.wallet_flux_xpub.clone());
         ssp.save_with_wallet(&dir2, &w2).unwrap();
-        let mut tl = crate::pq_timelock::PqTimelockVaultStore::new();
-        let (owner_sk, owner_pk) = crate::pq_timelock::generate_fresh_keypair().unwrap();
-        let (_heir_sk, heir_pk) = crate::pq_timelock::generate_fresh_keypair().unwrap();
-        let owner_pre = *crate::pq_timelock::generate_fresh_preimage().unwrap();
-        let heir_pre = *crate::pq_timelock::generate_fresh_preimage().unwrap();
-        let spec = crate::pq_timelock::build_pq_inheritance_vault_with_secrets(
-            &owner_pk,
-            owner_pre,
-            &heir_pk,
-            sha256(&heir_pre),
-            Some(heir_pre),
-            10,
-            Network::Regtest,
-        )
-        .unwrap();
-        tl.vaults.push(crate::pq_timelock::PqTimelockVaultRecord {
-            kind: crate::pq_timelock::PqTimelockVaultKind::Inheritance,
-            address: spec.address.clone(),
-            label: None,
-            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
-            locktime: spec.locktime,
-            locktime_kind: spec.locktime_kind,
-            creation_height: None,
-            delay_blocks: None,
-            immediate_pubkey_hex: crate::ssp::hex_encode(&spec.owner_pubkey),
-            immediate_commit_hex: crate::ssp::hex_encode(&spec.owner_commit),
-            immediate_privkey_wif: Some(crate::pq_timelock::encode_secret_key_wif(
-                &owner_sk,
-                Network::Regtest,
-            )),
-            immediate_preimage_hex: Some(crate::ssp::hex_encode(&owner_pre)),
-            delayed_pubkey_hex: crate::ssp::hex_encode(&spec.heir_pubkey),
-            delayed_commit_hex: crate::ssp::hex_encode(&spec.heir_commit),
-            delayed_privkey_wif: None,
-            delayed_preimage_hex: None,
-            created_at: 1,
-            archived: false,
-            spent_txid: None,
-            spent_branch: None,
-            pending_spend_txid: None,
-            pending_spend_branch: None,
-        });
+        let tl = populated_timelock_store();
         tl.save_with_wallet(&dir2, &w2).unwrap();
 
         const ABANDON_ART: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
@@ -9175,6 +9183,27 @@ mod tests {
             .backup_path
             .as_deref()
             .is_some_and(|p| p.contains("wallet-pre-hd-upgrade-")));
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("before-upgrade");
+        let bundle = Path::new(summary.backup_path.as_deref().unwrap());
+        recovery::restore(bundle, &dest, Network::Regtest).expect("restore pre-upgrade backup");
+        let mut recovered = Wallet::load_or_create(&dest, Network::Regtest).unwrap();
+        assert!(recovered.is_encrypted() && !recovered.is_unlocked_in_memory());
+        recovered
+            .walletpassphrase("strong-legacy-up-1", 60)
+            .unwrap();
+        assert!(recovered.integrity_alert().is_none());
+        assert!(!recovered.has_hd_seed());
+        for (address, key) in [(&legacy_t1, &legacy_t1_wif), (&legacy_t2, &legacy_t2_wif)] {
+            assert!(recovered.dump_wif_for_address(address).unwrap().as_ref() == Some(key));
+        }
+        assert!(
+            recovered
+                .sapling_extsk_for_address(&legacy_z)
+                .unwrap()
+                .as_ref()
+                == Some(&legacy_z_extsk)
+        );
         assert_eq!(summary.legacy_transparent_keys_preserved, 2);
         assert!(summary.legacy_sapling_keys_preserved >= 1);
         assert!(summary.keypool_keys_derived >= DEFAULT_KEYPOOL_SIZE);
