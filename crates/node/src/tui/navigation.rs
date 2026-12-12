@@ -235,12 +235,12 @@ fn hints(state: &TuiState) -> &'static [&'static str] {
             }
             WalletMode::PqVault => &["k timelocks", "c copy"],
             WalletMode::FluxNodes if state.managed_nodes_origin.is_some() => {
-                &["Esc back", "F check PA", "c copy outpoint"]
+                &["Esc back", "N addresses", "F check PA"]
             }
             WalletMode::FluxNodes if state.managed_fluxnodes.nodes.is_empty() => {
-                &["r refresh", "D delegates"]
+                &["N addresses", "F check PA", "r refresh"]
             }
-            WalletMode::FluxNodes => &["F check PA", "c copy outpoint"],
+            WalletMode::FluxNodes => &["N addresses", "F check PA", "c copy outpoint"],
         },
     }
 }

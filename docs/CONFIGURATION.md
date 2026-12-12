@@ -13,7 +13,9 @@ and how they affect behavior.
     `--spentindex`, `--addressindex`, `--timestampindex`) and BIP 157/158 compact block filters
     (`--blockfilterindex`) are opt-in and off by default.
   - `lite` enables aggressive pruning of on-disk flatfiles (blocks + undo) and disables
-    disk-heavy secondary indexes (txindex/spentindex/address/timestamp/blockfilter + stored headers).
+    disk-heavy secondary indexes (txindex/spentindex/address/timestamp/blockfilter).
+    Headers are retained. Older lite databases can recover headers from remaining blocks.
+    Headers already discarded with pruned blocks require a fresh sync to recover.
   - `lite` mode is intended for transaction relay and tip-focused operation; historical RPCs will
     be limited and peers may receive `notfound` for pruned blocks.
 - `--data-dir PATH`
@@ -34,7 +36,9 @@ and how they affect behavior.
   - Config file path (default: `<data-dir>/flux.conf`).
 - `--db-info`, `--db-info-keys`, `--db-integrity`
   - Print JSON diagnostics and exit.
-  - `--db-integrity` runs `verifychain(checklevel=5, numblocks=288)` (includes spent-index + address index checks).
+  - `--db-integrity` checks up to 288 recent local blocks and enabled transaction, spent and address indexes.
+    Read `verifychain.checked_blocks`, `skipped_indexes` and `history_boundary` in the JSON output to see what was covered.
+    Use the same index flags as the running node.
   - `--db-info-keys` scans every key in the DB and can be slow on mainnet.
 
 ## Logging
@@ -220,6 +224,7 @@ RPC defaults:
 - `--v2-only` - require v2 encrypted P2P transport for all peers and refuse v1 cleartext fallback.
 - `--proxy IP:PORT` - explicit SOCKS5 proxy for all outbound P2P (fail-closed).
 - `--addnode HOST[:PORT]` - add a manual peer (repeatable; can also be set via `flux.conf` `addnode=...`).
+  On regtest without a proxy, an explicit loopback socket such as `127.0.0.1:29100` is a local connection only. It stays out of the public address book and address gossip.
 - `--maxconnections N` - maximum total peer connections (inbound + outbound) (default: 125).
 - `--getdata-batch N` - max blocks per getdata request (default: 128).
 - `--block-peers N` - parallel peers for block download (default: 3).
@@ -281,6 +286,8 @@ block connect/DB work.
 - `--rpc-user USER` and `--rpc-pass PASS` - explicit RPC credentials.
 
 If you do not specify user/pass, the daemon writes `rpc.cookie` into `--data-dir`.
+With default cookie paths it also writes `rpc.regtest.cookie` or `rpc.testnet.cookie` on those networks.
+Use the matching `-regtest` or `-testnet` flag and `-datadir` with `fluxd-cli`. For a custom cookie location, supply `-rpccookiefile=/absolute/path/to/cookie`.
 
 ## Mining
 
@@ -300,15 +307,16 @@ Endpoints:
 - `/stats` - JSON stats (intentionally omits `local_onion` so an unauthenticated endpoint cannot link a clearnet IP to the node's `.onion` hidden service; use authenticated `getnetworkinfo` RPC or the in-process TUI to inspect `local_onion`).
 - `/metrics` - Prometheus-style plaintext metrics (derived from `/stats`).
 - `/healthz` - simple liveness probe.
-- `/esplora/...` - Esplora-compatible REST API mounted alongside the dashboard (see below).
+- `/esplora/...` is available only when `--esplora` is also enabled.
 
 ## Light-wallet servers (Electrum & Esplora)
 
 - `--electrum-addr IP:PORT` (`flux.conf`: `electrumaddr=IP:PORT`)
   - Opt-in built-in Electrum Protocol 1.4 JSON-RPC TCP server (for example `127.0.0.1:50001`).
   - Supports single and batch JSON-RPC 2.0 requests (capped at 64 items per batch, 256 KiB max line length), header & scripthash subscriptions, transaction lookup/merkle proof/broadcast, fee estimation, and mempool fee histograms.
+- `--esplora` enables the dashboard's `/esplora/...` routes. They are off by default.
 - `--esplora-addr IP:PORT` (`flux.conf`: `esploraaddr=IP:PORT`)
-  - Optional standalone Esplora-compatible HTTP REST server (also mounted under `/esplora/...` whenever `--dashboard-addr` is enabled).
+  - Starts a separate HTTP server with the same API at its root. This listener is independent of dashboard routing.
   - Endpoints:
     - `GET /blocks/tip/height`, `GET /blocks/tip/hash`, `GET /block/:hash`, `GET /block-height/:height`
     - `GET /tx/:txid`, `GET /tx/:txid/hex`, `GET /tx/:txid/status`, `POST /tx`
@@ -369,9 +377,9 @@ RPC methods:
   - Repeatable operator-pinned AssumeUTXO checkpoint (also configurable via `assumeutxocheckpoint=` in `flux.conf`).
 - RPCs:
   - `getchainstates` - inspect active chainstate status, `snapshot_blockhash`, `background_validation_height`, `background_validation_progress`, and verification status (`active_validating`, `verified`, or `mismatch`).
-  - `loadtxoutset <path> <expected_sha256> [background_verify=true]` - activate an authenticated snapshot over JSON-RPC into an empty database.
+  - `loadtxoutset <path> <expected_sha256> [background_verify=true]` imports an authenticated snapshot over local JSON-RPC. Start [snapshot serve](OPERATIONS.md#local-snapshot-import-over-rpc) on an empty data directory first.
 
 ## Build and cryptographic backend notes
 
-- `.cargo/config.toml` sets `rustflags = ["--cfg", "curve25519_dalek_backend=\"serial\""]` so `curve25519-dalek` always uses the constant-time serial 64-bit backend and disables the AVX-512 SIMD backend (mitigating `RUSTSEC-2026-0620`).
-- Cargo replaces (rather than merges) `.cargo/config.toml` `rustflags` whenever the `RUSTFLAGS` environment variable is set. If you build from source or package binaries with custom `RUSTFLAGS`, include `--cfg curve25519_dalek_backend="serial"` explicitly.
+- The workspace sets `curve25519_dalek_backend="serial"` as a target flag so it combines with target-specific linker settings. The daemon build checks this flag. Release packaging also checks for stable Rust and verifies the backend selected by the dependency.
+- Custom `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` can replace the workspace flags. Include `--cfg curve25519_dalek_backend="serial"` explicitly when setting them.

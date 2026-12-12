@@ -86,6 +86,24 @@ Import a snapshot into an empty chain DB, verifying its SHA-256 digest in a sing
 fluxd-rust snapshot import /path/to/flux-snapshot.bin --expected-checksum <sha256>
 ```
 
+### Local snapshot import over RPC
+
+Start the import listener on an empty persistent data directory before the node's first normal startup.
+
+```bash
+fluxd-rust snapshot serve --data-dir /path/to/new-node
+```
+
+In another terminal, use the same network, data directory and RPC port. Obtain the expected SHA-256 digest from a trusted source independent of the snapshot download.
+
+```bash
+fluxd-cli -datadir=/path/to/new-node loadtxoutset /path/to/flux-snapshot.bin "$EXPECTED_SHA256"
+```
+
+The listener accepts only authenticated `loadtxoutset` requests on loopback and exits after a successful import. It refuses a populated database. Start the node normally with the same data directory, then use `getchainstates` to monitor background verification, which is enabled by default for this RPC.
+
+Snapshot nodes retain the imported headers and state. Historical block bodies through the snapshot height are unavailable. The node checks the imported base on startup and refuses reorgs that would disconnect it. A full historical replay requires a separate sync from genesis.
+
 ## Reindex & resync
 
 If `blocks/` is intact and only `db/` or secondary indexes need rebuilding (e.g., after a schema version bump), reindex from local flatfiles without redownloading the chain:

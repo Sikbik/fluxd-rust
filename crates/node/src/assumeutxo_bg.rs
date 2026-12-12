@@ -1415,6 +1415,7 @@ mod tests {
             peer_ctx: PeerContext {
                 net_totals: Arc::new(NetTotals::default()),
                 registry: Arc::new(PeerRegistry::default()),
+                manual_loopback: Arc::from([]),
                 kind: PeerKind::Block,
             },
             shutdown_tx,

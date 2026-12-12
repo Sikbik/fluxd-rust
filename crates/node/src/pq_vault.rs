@@ -1303,7 +1303,10 @@ impl PqVaultStore {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Option<Self>, String> {
-        if !path.exists() {
+        if !path
+            .try_exists()
+            .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?
+        {
             return Ok(None);
         }
         let raw = zeroize::Zeroizing::new(

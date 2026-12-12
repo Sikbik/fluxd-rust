@@ -23,18 +23,44 @@ fn p2sh_script_pubkey(script_hash: &[u8; 20]) -> Vec<u8> {
     out
 }
 
+pub(crate) fn unavailable_indexes(
+    options: fluxd_chainstate::state::ChainStateOptions,
+    level: u32,
+) -> Vec<&'static str> {
+    [
+        (3, options.index_tx, "txindex"),
+        (4, options.index_spent, "spentindex"),
+        (5, options.index_address, "addressindex"),
+    ]
+    .into_iter()
+    .filter_map(|(minimum, enabled, name)| (level >= minimum && !enabled).then_some(name))
+    .collect()
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub(crate) struct Verification {
+    pub checked_blocks: u32,
+    pub skipped_indexes: Vec<&'static str>,
+    pub history_boundary: Option<&'static str>,
+}
+
 pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     checklevel: u32,
     numblocks: u32,
-) -> Result<(), String> {
+) -> Result<Verification, String> {
+    let options = chainstate.options();
+    let mut report = Verification {
+        skipped_indexes: unavailable_indexes(options, checklevel),
+        ..Default::default()
+    };
     if checklevel == 0 {
-        return Ok(());
+        return Ok(report);
     }
 
     let best = chainstate.best_block().map_err(|err| err.to_string())?;
     let Some(best) = best else {
-        return Ok(());
+        return Ok(report);
     };
     let best_height = best.height.max(0) as u32;
     let mut remaining = if numblocks == 0 {
@@ -43,30 +69,43 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
         numblocks.min(best_height.saturating_add(1))
     };
 
+    let base = chainstate.snapshot_base().map_err(|e| e.to_string())?;
     let mut current_hash = best.hash;
     while remaining > 0 {
         let entry = chainstate
             .header_entry(&current_hash)
             .map_err(|err| err.to_string())?
             .ok_or_else(|| format!("missing header entry {}", hash256_to_hex(&current_hash)))?;
-        if !entry.has_block() {
-            return Err(format!(
-                "missing block data at height {}",
-                entry.height.max(0)
-            ));
-        }
         let main_hash = chainstate
             .height_hash(entry.height)
             .map_err(|err| err.to_string())?;
         if main_hash.as_ref() != Some(&current_hash) {
             return Err(format!("height index mismatch at {}", entry.height.max(0)));
         }
+        if base == Some((entry.height, current_hash)) {
+            report.history_boundary = Some("snapshot");
+            break;
+        }
+        if !entry.has_block() {
+            return Err(format!("missing block data at height {}", entry.height));
+        }
 
         if checklevel >= 1 {
-            let block_location = chainstate
-                .block_location(&current_hash)
+            let index = chainstate
+                .block_index_entry(&current_hash)
                 .map_err(|err| err.to_string())?
                 .ok_or_else(|| format!("missing block index {}", hash256_to_hex(&current_hash)))?;
+            if index.status & fluxd_chainstate::blockindex::STATUS_HAVE_DATA == 0 {
+                if chainstate
+                    .is_pruned_block(&index, entry.height)
+                    .map_err(|e| e.to_string())?
+                {
+                    report.history_boundary = Some("pruned");
+                    break;
+                }
+                return Err(format!("missing retained block at height {}", entry.height));
+            }
+            let block_location = index.block;
             let bytes = chainstate
                 .read_block(block_location)
                 .map_err(|err| err.to_string())?;
@@ -97,7 +136,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                     ));
                 }
 
-                if checklevel >= 3 {
+                if checklevel >= 3 && options.index_tx {
                     for (index, txid) in txids.iter().enumerate() {
                         let tx_location = chainstate
                             .tx_location(txid)
@@ -120,7 +159,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                     }
                 }
 
-                if checklevel >= 4 {
+                if checklevel >= 4 && options.index_spent {
                     let height_u32 = entry.height.max(0) as u32;
                     for (tx_index, tx) in block.transactions.iter().enumerate() {
                         let txid = txids
@@ -206,7 +245,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                     }
                 }
 
-                if checklevel >= 5 {
+                if checklevel >= 5 && options.index_address {
                     let height_u32 = entry.height.max(0) as u32;
                     for (tx_index, tx) in block.transactions.iter().enumerate() {
                         let txid = txids
@@ -274,7 +313,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
                             }
                         }
 
-                        if tx_index == 0 {
+                        if tx_index == 0 || !options.index_spent {
                             continue;
                         }
 
@@ -361,6 +400,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
             }
         }
 
+        report.checked_blocks += 1;
         remaining = remaining.saturating_sub(1);
         if entry.height == 0 {
             break;
@@ -368,7 +408,7 @@ pub(crate) fn verify_chain<S: fluxd_storage::KeyValueStore>(
         current_hash = entry.prev_hash;
     }
 
-    Ok(())
+    Ok(report)
 }
 
 pub(crate) fn compute_merkle_root(txids: &[Hash256]) -> Hash256 {

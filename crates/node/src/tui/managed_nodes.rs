@@ -52,12 +52,8 @@ fn rewards_panel(frame: Frame<'_, '_>, state: &mut TuiState, pa_area: Rect) {
         let w = pa_inner.width as usize;
         let mut stack = RowStack::new(pa_inner);
         let active_pa = state.active_fusion_pa_address();
-        let addr_count = state.managed_fluxnodes.claimable_addresses.len();
-        let quote = state.fusion_pa_quote.as_ref().filter(|q| {
-            active_pa
-                .as_ref()
-                .is_some_and(|(addr, _, _)| q.address == *addr)
-        });
+        let addr_count = state.fusion_addresses.rows.len();
+        let paired = state.ssp_vault.as_ref().is_some_and(|v| v.is_paired_flux());
         let addr_line = match active_pa.as_ref() {
             Some((addr, label, _is_ssp)) => {
                 let shown_addr = if state.privacy_mode {
@@ -65,29 +61,20 @@ fn rewards_panel(frame: Frame<'_, '_>, state: &mut TuiState, pa_area: Rect) {
                 } else {
                     addr.clone()
                 };
-                let label = if state.privacy_mode {
-                    String::new()
-                } else {
-                    format!(" [{}]", sanitize_terminal_text(label))
-                };
-                let idx_suffix = if addr_count > 1 {
-                    format!(
-                        " ({}/{})",
-                        (state.fusion_pa_addr_index % addr_count) + 1,
-                        addr_count
-                    )
-                } else {
-                    String::new()
-                };
+                let index = state.fusion_addresses.selected + 1;
+                let prefix = format!("Address {index}/{addr_count} ▾  ");
+                let mut style = style_key();
+                if let Some(rect) = stack.next_row() {
+                    state.register_button(rect, FusionOpenAddresses);
+                    if state.is_hovered(rect, FusionOpenAddresses) {
+                        style = style.add_modifier(Modifier::UNDERLINED);
+                    }
+                }
+                let available = w.saturating_sub(text_width(&prefix) + text_width(label) + 2);
                 Line::from(vec![
-                    Span::styled("Address  ", style_muted()),
-                    Span::styled(
-                        shorten(
-                            &format!("{shown_addr}{label}{idx_suffix}"),
-                            w.saturating_sub(9),
-                        ),
-                        style_text(),
-                    ),
+                    Span::styled(prefix, style),
+                    Span::styled(format!("{label}  "), style_muted()),
+                    Span::styled(shorten_middle(&shown_addr, available), style_text()),
                 ])
             }
             None => Line::from(Span::styled(
@@ -97,6 +84,11 @@ fn rewards_panel(frame: Frame<'_, '_>, state: &mut TuiState, pa_area: Rect) {
         };
         stack.push(addr_line);
 
+        let quote = state.fusion_pa_quote.as_ref().filter(|q| {
+            active_pa
+                .as_ref()
+                .is_some_and(|(addr, _, _)| q.address == *addr)
+        });
         let status_line = if state.fusion_pa_inflight {
             Line::from(Span::styled("◐ Contacting Fusion API...", style_warn()))
         } else if let Some(err) = state.fusion_pa_error.as_ref() {
@@ -141,10 +133,14 @@ fn rewards_panel(frame: Frame<'_, '_>, state: &mut TuiState, pa_area: Rect) {
         } else {
             Line::from(Span::styled(
                 shorten(
-                    if active_pa.is_some() {
-                        "Press F to check this address for rewards. Checks run only on request."
-                    } else {
+                    if active_pa.is_none() {
                         "Create a transparent address in Standard or pair an SSP wallet."
+                    } else if addr_count == 1 && !paired {
+                        "F checks this address. Pair SSP to include its t3 addresses."
+                    } else if paired && addr_count > 1 {
+                        "N lists wallet addresses, including SSP (t3). F checks this address."
+                    } else {
+                        "Click the address or press N to choose. F checks only this address."
                     },
                     w,
                 ),
@@ -156,9 +152,18 @@ fn rewards_panel(frame: Frame<'_, '_>, state: &mut TuiState, pa_area: Rect) {
         if let Some(rect) = stack.next_row() {
             let mut row = PillRow::new(rect);
             let can_claim = quote.is_some_and(crate::fusion::FusionPaQuote::is_claimable);
-            if active_pa.is_some() && !state.fusion_pa_inflight {
-                row.pill(state, "Check PA (F)", FluxnodeCheckPa, PillTone::Active);
-                if can_claim
+            if active_pa.is_some() {
+                if !state.fusion_pa_inflight {
+                    row.pill(state, "Check PA (F)", FluxnodeCheckPa, PillTone::Active);
+                }
+                row.pill(
+                    state,
+                    "Choose address (N)",
+                    FusionOpenAddresses,
+                    PillTone::Normal,
+                );
+                if !state.fusion_pa_inflight
+                    && can_claim
                     && state.fusion_pa_error.is_none()
                     && state.fusion_last_claim_txid.is_none()
                 {
@@ -169,20 +174,20 @@ fn rewards_panel(frame: Frame<'_, '_>, state: &mut TuiState, pa_area: Rect) {
                         PillTone::Success,
                     );
                 }
-                if addr_count > 1 {
-                    row.pill(
-                        state,
-                        "Next address (n)",
-                        FluxnodeNextPaAddr,
-                        PillTone::Normal,
-                    );
-                }
-            } else if active_pa.is_none() {
+            } else {
                 row.pill(
                     state,
                     "Standard wallet",
                     WalletSetMode(WalletMode::Standard),
                     PillTone::Active,
+                );
+            }
+            if !paired {
+                row.pill(
+                    state,
+                    "SSP wallet (t3)",
+                    WalletSetMode(WalletMode::SspMultisig),
+                    PillTone::Normal,
                 );
             }
             stack.push(row.line());
@@ -281,7 +286,7 @@ fn inventory(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 style_key(),
             )),
             Line::raw(""),
-            muted_line("Select a row and press e to name the node and set it up here."),
+            muted_line("You can check rewards below even without a listed node."),
         ];
         render_wrapped(frame, list_area, lines, style_panel());
     } else {

@@ -1,5 +1,6 @@
 # Enforce the serial 64-bit backend for curve25519-dalek 4.1.3, completely disabling
 # the AVX-512 SIMD path affected by RUSTSEC-2026-0620 until zcash_primitives upgrades
 # off digest 0.11.0-pre.9 (unblocking curve25519-dalek 5.1.0+).
-[build]
+# Merge with target-specific linker settings, which override build.rustflags.
+[target.'cfg(all())']
 rustflags = ["--cfg", "curve25519_dalek_backend=\"serial\""]

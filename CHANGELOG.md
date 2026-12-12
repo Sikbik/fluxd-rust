@@ -16,6 +16,14 @@ Version 0.4.0 makes the terminal easier to navigate on laptops and wide displays
 
 ### Fixed
 
+- Nodes can restart from an imported snapshot and continue syncing. Use `snapshot serve` to accept a local authenticated import before the first normal start.
+- Lite nodes keep block headers when they prune old blocks. Status and header queries also work with blocks retained by older lite nodes.
+- Default database checks skip disabled indexes. The integrity report lists skipped checks and the number of local blocks verified.
+- The CLI finds the correct regtest and testnet cookie. Local regtest nodes can connect to explicitly configured loopback peers.
+- Shutdown sends the RPC reply before exiting. Mobile multisig status shows registered and archived hash vaults even before pairing.
+- Wallet writes report directory sync failures. A failed key rotation restores the previous files or retains recovery information.
+- Release builds check the selected cryptographic backend. The chain comparison tool reports an incomplete check if either node changes tips.
+- In FluxNodes & PA, click the address or press `N` to choose a Standard or paired SSP address even when no nodes are listed. Selecting a node also selects its collateral address. Press `F` to check rewards for that address.
 - Selecting a visible wallet row keeps it under the pointer. Resizing the terminal avoids a second clear.
 - The Send form shows the public memo warning and byte count together. Privacy Mode also masks the source balance.
 - The command palette keeps an unmatched search open for corrections. In the local node, `/quit` asks for confirmation before shutdown.

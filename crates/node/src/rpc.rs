@@ -389,7 +389,6 @@ pub struct RpcAllowList {
     rules: Vec<IpNet>,
 }
 
-#[derive(Clone)]
 struct RpcContext<S> {
     chainstate: Arc<ChainState<S>>,
     store: Arc<Store>,
@@ -417,6 +416,18 @@ struct RpcContext<S> {
     assumeutxo_mismatch: Arc<AtomicBool>,
     assumeutxo_bg_health: Arc<crate::assumeutxo_bg::AssumeUtxoBgHealth>,
     shutdown_tx: watch::Sender<bool>,
+    shutdown_after_reply: AtomicBool,
+}
+
+// One context lives for the entire HTTP request, including a JSON-RPC batch.
+// Keep the listener runtime alive through the bounded response write. Dropping
+// the request also delivers the signal on timeout, cancellation or a broken pipe.
+impl<S> Drop for RpcContext<S> {
+    fn drop(&mut self) {
+        if self.shutdown_after_reply.load(Ordering::Acquire) {
+            let _ = self.shutdown_tx.send(true);
+        }
+    }
 }
 
 const ASSUMEUTXO_MISMATCH_RPC_ERROR: &str =
@@ -839,6 +850,7 @@ pub fn load_or_create_auth(
     pass: Option<String>,
     data_dir: &Path,
     cookie_file_override: Option<&Path>,
+    network: Network,
 ) -> Result<(RpcAuth, Option<RpcCookieGuard>), String> {
     if user.is_some() || pass.is_some() {
         let user =
@@ -889,19 +901,22 @@ pub fn load_or_create_auth(
 
     let cookie_path = data_dir.join(RPC_COOKIE_FILE);
     let standard_cookie_path = data_dir.join(STANDARD_RPC_COOKIE_FILE);
-    write_cookie(&cookie_path, &user, &pass)?;
-    write_cookie(&standard_cookie_path, &user, &pass)?;
-    log_info!(
-        "RPC auth cookie: {} (and {})",
-        cookie_path.display(),
-        standard_cookie_path.display()
-    );
-    Ok((
-        RpcAuth { user, pass },
-        Some(RpcCookieGuard {
-            paths: vec![cookie_path, standard_cookie_path],
-        }),
-    ))
+    let mut guard = RpcCookieGuard { paths: Vec::new() };
+    // Preserve compatibility with local clients reading the root cookies.
+    // The standalone CLI uses only a network-specific alias off mainnet.
+    for path in [cookie_path, standard_cookie_path]
+        .into_iter()
+        .chain(match network {
+            Network::Mainnet => None,
+            Network::Regtest => Some(data_dir.join("rpc.regtest.cookie")),
+            Network::Testnet => Some(data_dir.join("rpc.testnet.cookie")),
+        })
+    {
+        write_cookie(&path, &user, &pass)?;
+        log_info!("RPC auth cookie: {}", path.display());
+        guard.paths.push(path);
+    }
+    Ok((RpcAuth { user, pass }, Some(guard)))
 }
 
 #[derive(Clone, Debug)]
@@ -1330,6 +1345,7 @@ async fn handle_connection<S: fluxd_storage::KeyValueStore + Send + Sync + 'stat
         assumeutxo_mismatch,
         assumeutxo_bg_health,
         shutdown_tx,
+        shutdown_after_reply: AtomicBool::new(false),
     });
 
     if is_daemon {
@@ -1929,7 +1945,7 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
     let tx_announce = &ctx.tx_announce;
     let wallet = ctx.wallet.as_ref();
     let watchtower = ctx.watchtower.as_ref();
-    let shutdown_tx = &ctx.shutdown_tx;
+    let shutdown_after_reply = &ctx.shutdown_after_reply;
 
     match method {
         "help" => rpc_help(params),
@@ -1945,9 +1961,9 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             mempool_policy,
         ),
         "ping" => rpc_ping(params),
-        "stop" => rpc_stop(params, shutdown_tx),
-        "restart" => rpc_restart(params, shutdown_tx),
-        "reindex" => rpc_reindex(params, data_dir, shutdown_tx),
+        "stop" => rpc_stop(params, shutdown_after_reply),
+        "restart" => rpc_restart(params, shutdown_after_reply),
+        "reindex" => rpc_reindex(params, data_dir, shutdown_after_reply),
         "rescanblockchain" => rpc_rescanblockchain(chainstate, wallet, params),
         "importaddress" => rpc_importaddress(chainstate, wallet, params, chain_params),
         "importwallet" => rpc_importwallet(chainstate, wallet, params),
@@ -2615,19 +2631,15 @@ fn rpc_shielded_wallet_not_implemented(
     ))
 }
 
-fn rpc_stop(params: Vec<Value>, shutdown_tx: &watch::Sender<bool>) -> Result<Value, RpcError> {
+fn rpc_stop(params: Vec<Value>, shutdown_after_reply: &AtomicBool) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
-    shutdown_tx
-        .send(true)
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "shutdown channel closed"))?;
+    shutdown_after_reply.store(true, Ordering::Release);
     Ok(Value::String("fluxd stopping".to_string()))
 }
 
-fn rpc_restart(params: Vec<Value>, shutdown_tx: &watch::Sender<bool>) -> Result<Value, RpcError> {
+fn rpc_restart(params: Vec<Value>, shutdown_after_reply: &AtomicBool) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
-    shutdown_tx
-        .send(true)
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "shutdown channel closed"))?;
+    shutdown_after_reply.store(true, Ordering::Release);
     Ok(Value::String(
         "fluxd restarting (exit requested; restart requires a supervisor)".to_string(),
     ))
@@ -2636,7 +2648,7 @@ fn rpc_restart(params: Vec<Value>, shutdown_tx: &watch::Sender<bool>) -> Result<
 fn rpc_reindex(
     params: Vec<Value>,
     data_dir: &Path,
-    shutdown_tx: &watch::Sender<bool>,
+    shutdown_after_reply: &AtomicBool,
 ) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
     let flag_path = data_dir.join(crate::REINDEX_REQUEST_FILE_NAME);
@@ -2646,9 +2658,7 @@ fn rpc_reindex(
             format!("failed to write {}: {err}", flag_path.display()),
         )
     })?;
-    shutdown_tx
-        .send(true)
-        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "shutdown channel closed"))?;
+    shutdown_after_reply.store(true, Ordering::Release);
     Ok(Value::String(
         "fluxd reindex requested (exit requested; restart required)".to_string(),
     ))
@@ -8685,7 +8695,7 @@ fn rpc_getblockchaininfo<S: fluxd_storage::KeyValueStore>(
         "difficulty": difficulty,
         "verificationprogress": verificationprogress,
         "chainwork": chainwork,
-        "pruned": chainstate.options().prune_blocks,
+        "pruned": chainstate.options().prune_blocks || chainstate.snapshot_base().map_err(map_internal)?.is_some(),
         "blockfilterindex": chainstate.options().block_filter_index,
         "size_on_disk": size_on_disk,
         "commitments": commitments,
@@ -18188,15 +18198,47 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
             "sspstatus takes no parameters",
         ));
     }
-    let data_dir = {
-        let guard = wallet
+    // Read both stores in the same lock order as passphrase rotation. PQ
+    // metadata exists independently of pairing or initializing the SSP wallet.
+    let (vault, pq_vaults, pq_present, archived, wallet_locked) = {
+        let _pq = crate::pq_vault::pq_vault_lock()
             .lock()
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        guard.data_dir()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
+        let _ssp = crate::ssp::ssp_vault_lock()
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "ssp vault lock poisoned"))?;
+        let (dir, locked) = {
+            let guard = wallet
+                .lock()
+                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+            (guard.data_dir(), guard.require_unlocked_ref().is_err())
+        };
+        let vault = crate::ssp::SspVaultState::load(&dir).map_err(map_internal)?;
+        let store = crate::pq_vault::PqVaultStore::load_readonly(&dir).map_err(map_internal)?;
+        let records = store
+            .as_ref()
+            .map(|s| s.vaults.as_slice())
+            .unwrap_or_default();
+        let archived = records
+            .iter()
+            .filter(|v| v.archived || v.spent_txid.is_some())
+            .count();
+        let rows = records
+            .iter()
+            .map(|v| {
+                json!({
+                    "kind": v.kind,
+                    "address": v.address,
+                    "commits": v.commits_hex,
+                    "pubkeys": v.pubkeys_hex,
+                    "createdAt": v.created_at,
+                    "archived": v.archived || v.spent_txid.is_some(),
+                })
+            })
+            .collect::<Vec<_>>();
+        (vault, rows, store.is_some(), archived, locked)
     };
-    let Some(vault) = crate::ssp::SspVaultState::load(&data_dir)
-        .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?
-    else {
+    let Some(vault) = vault else {
         return Ok(json!({
             "initialized": false,
             "relayUrl": crate::configured_ssp_relay_url(),
@@ -18204,27 +18246,24 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
             "pairedIdentity": false,
             "pairedFlux": false,
             "balance": 0.0,
-            "pqVaultCount": 0
+            "walletLocked": wallet_locked,
+            "pqStorePresent": pq_present,
+            "pqArchivedCount": archived,
+            "pqVaultCount": pq_vaults.len(),
+            "pqVaults": pq_vaults
         }));
     };
 
     let derived = vault
         .derive_flux_receive_addresses(chain_params.network)
-        .unwrap_or_default();
-    let balance_zat =
-        ssp_spendable_balance(chainstate, mempool, &vault, chain_params.network).unwrap_or(0);
-
-    let pq_vaults = crate::pq_vault::PqVaultStore::load_readonly(&data_dir)
-        .ok()
-        .flatten()
-        .map(|mut s| std::mem::take(&mut s.vaults))
-        .unwrap_or_default();
+        .map_err(map_internal)?;
+    let balance_zat = ssp_spendable_balance(chainstate, mempool, &vault, chain_params.network)
+        .map_err(map_internal)?;
 
     let pending_flux_addr0 = if vault.is_awaiting_flux_confirmation() {
         vault
             .pending_flux_address_0(chain_params.network)
-            .ok()
-            .flatten()
+            .map_err(map_internal)?
             .map(|a| a.address)
     } else {
         None
@@ -18251,14 +18290,11 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
             "address": a.address,
             "redeemScript": hex_bytes(&a.redeem_script),
         })).collect::<Vec<_>>(),
+        "walletLocked": wallet_locked,
+        "pqStorePresent": pq_present,
+        "pqArchivedCount": archived,
         "pqVaultCount": pq_vaults.len(),
-        "pqVaults": pq_vaults.iter().map(|v| json!({
-            "kind": v.kind,
-            "address": v.address,
-            "commits": v.commits_hex,
-            "pubkeys": v.pubkeys_hex,
-            "createdAt": v.created_at,
-        })).collect::<Vec<_>>()
+        "pqVaults": pq_vaults
     }))
 }
 
@@ -23674,6 +23710,9 @@ fn rpc_getchainstates_with_health<S: fluxd_storage::KeyValueStore>(
     }))
 }
 
+mod snapshot_server;
+pub(crate) use snapshot_server::serve_snapshot_import;
+
 fn rpc_loadtxoutset<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     write_lock: &Mutex<()>,
@@ -23789,18 +23828,18 @@ fn rpc_loadtxoutset<S: fluxd_storage::KeyValueStore>(
         .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err.to_string()))?;
         (summary, Some(state))
     } else {
-        let summary = chainstate
-            .import_snapshot_with_checksum(chain_params, file, Some(expected_sha256))
-            .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err.to_string()))?;
+        let summary = fluxd_chainstate::assumeutxo::import_authenticated_snapshot(
+            chainstate,
+            chain_params,
+            file,
+            Some(expected_sha256),
+            crate::configured_assumeutxo_checkpoints(),
+        )
+        .map_err(|err| RpcError::new(RPC_INVALID_PARAMETER, err.to_string()))?;
         (summary, None)
     };
 
-    let blocks_dir = data_dir.join("blocks");
-    let _ = fs::create_dir_all(&blocks_dir);
-    let _ = fs::write(
-        blocks_dir.join(".pruned"),
-        format!("snapshot_height={}\n", summary.height),
-    );
+    crate::mark_snapshot_pruned(data_dir, summary.height).map_err(map_internal)?;
 
     if state_opt.is_some() {
         crate::notify_assumeutxo_activated();
@@ -23852,7 +23891,21 @@ fn rpc_verifychain<S: fluxd_storage::KeyValueStore>(
         288
     };
 
+    if !params.is_empty() {
+        let missing = crate::verify_chain::unavailable_indexes(chainstate.options(), checklevel);
+        if !missing.is_empty() {
+            return Err(RpcError::new(RPC_INVALID_PARAMETER,
+                format!("checklevel {checklevel} requires disabled indexes ({}). Use level 2 to check blocks and merkle roots.", missing.join(", "))));
+        }
+    }
     let result = crate::verify_chain::verify_chain(chainstate, checklevel, numblocks);
+    if matches!(&result, Ok(report) if report.checked_blocks == 0 && report.history_boundary.is_some())
+    {
+        return Err(RpcError::new(
+            RPC_MISC_ERROR,
+            "no local blocks to verify above the snapshot base",
+        ));
+    }
     if let Err(reason) = result.as_ref() {
         log_warn!("verifychain failed: {reason}");
     }
@@ -42263,32 +42316,32 @@ mod tests {
 
     #[test]
     fn stop_requests_shutdown() {
-        let (tx, rx) = watch::channel(false);
-        let value = rpc_stop(Vec::new(), &tx).expect("rpc");
+        let requested = AtomicBool::new(false);
+        let value = rpc_stop(Vec::new(), &requested).expect("rpc");
         assert!(value.as_str().unwrap_or_default().contains("stopping"));
-        assert!(*rx.borrow());
+        assert!(requested.load(Ordering::Acquire));
     }
 
     #[test]
     fn restart_requests_shutdown() {
-        let (tx, rx) = watch::channel(false);
-        let value = rpc_restart(Vec::new(), &tx).expect("rpc");
+        let requested = AtomicBool::new(false);
+        let value = rpc_restart(Vec::new(), &requested).expect("rpc");
         assert!(value.as_str().unwrap_or_default().contains("restarting"));
-        assert!(*rx.borrow());
+        assert!(requested.load(Ordering::Acquire));
     }
 
     #[test]
     fn reindex_writes_flag_and_requests_shutdown() {
         let data_dir = temp_data_dir("fluxd-reindex-test");
         std::fs::create_dir_all(&data_dir).expect("create data dir");
-        let (tx, rx) = watch::channel(false);
+        let requested = AtomicBool::new(false);
 
-        let value = rpc_reindex(Vec::new(), &data_dir, &tx).expect("rpc");
+        let value = rpc_reindex(Vec::new(), &data_dir, &requested).expect("rpc");
         assert!(value
             .as_str()
             .unwrap_or_default()
             .contains("reindex requested"));
-        assert!(*rx.borrow());
+        assert!(requested.load(Ordering::Acquire));
 
         let flag_path = data_dir.join(crate::REINDEX_REQUEST_FILE_NAME);
         let contents = std::fs::read_to_string(&flag_path).expect("flag contents");
@@ -43187,10 +43240,24 @@ fn build_softfork_info<S: fluxd_storage::KeyValueStore>(
             .header_entry(&hash)
             .map_err(map_internal)?
             .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "missing header entry"))?;
-        let bytes = chainstate
-            .block_header_bytes(&hash)
-            .map_err(map_internal)?
-            .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "missing block header bytes"))?;
+        let Some(bytes) = chainstate.block_header_bytes(&hash).map_err(map_internal)? else {
+            if chainstate
+                .block_index_entry(&hash)
+                .map_err(map_internal)?
+                .map(|idx| chainstate.is_pruned_block(&idx, entry.height))
+                .transpose()
+                .map_err(map_internal)?
+                .unwrap_or(false)
+            {
+                // Old lite nodes may have already discarded part of the voting window.
+                // An incomplete tally must not be presented as a negative vote.
+                return Ok(Value::Array(Vec::new()));
+            }
+            return Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                "missing block header bytes",
+            ));
+        };
         let version = block_header_version(&bytes)?;
         if version >= 2 {
             found_v2 = found_v2.saturating_add(1);
@@ -44831,6 +44898,7 @@ mod hardening_tests {
             assumeutxo_mismatch: Arc::new(AtomicBool::new(false)),
             assumeutxo_bg_health: Arc::new(crate::assumeutxo_bg::AssumeUtxoBgHealth::default()),
             shutdown_tx,
+            shutdown_after_reply: AtomicBool::new(false),
         };
 
         // Exact FluxOS waitForFluxd() self-reporting batch sequence.
@@ -44973,16 +45041,21 @@ mod hardening_tests {
         // Default mode writes both rpc.cookie and .cookie with identical fresh credentials and
         // removes them on guard drop.
         {
-            let (auth, guard) = load_or_create_auth(None, None, &dir, None).expect("default auth");
+            let (auth, guard) = load_or_create_auth(None, None, &dir, None, Network::Regtest)
+                .expect("default auth");
             assert!(guard.is_some());
             let primary = fs::read_to_string(dir.join(RPC_COOKIE_FILE)).expect("rpc.cookie");
             let standard = fs::read_to_string(dir.join(STANDARD_RPC_COOKIE_FILE)).expect(".cookie");
             assert_eq!(primary, standard);
+            assert_eq!(
+                primary,
+                fs::read_to_string(dir.join("rpc.regtest.cookie")).unwrap()
+            );
             assert_eq!(primary, format!("{}:{}", auth.user, auth.pass));
 
             // Subsequent startup MUST rotate and never reuse the prior cookie.
-            let (auth2, guard2) =
-                load_or_create_auth(None, None, &dir, None).expect("second startup auth");
+            let (auth2, guard2) = load_or_create_auth(None, None, &dir, None, Network::Regtest)
+                .expect("second startup auth");
             assert_ne!(
                 auth.pass, auth2.pass,
                 "startup must mint a fresh random cookie"
@@ -44990,6 +45063,7 @@ mod hardening_tests {
             let primary2 = fs::read_to_string(dir.join(RPC_COOKIE_FILE)).expect("rpc.cookie 2");
             assert_eq!(primary2, format!("{}:{}", auth2.user, auth2.pass));
             drop(guard2);
+            assert!(!dir.join("rpc.regtest.cookie").exists());
             drop(guard);
         }
         assert!(
@@ -44999,9 +45073,14 @@ mod hardening_tests {
 
         // Override path (relative) resolves inside data_dir and cleans up on drop.
         {
-            let (custom_auth, custom_guard) =
-                load_or_create_auth(None, None, &dir, Some(Path::new("run/custom.cookie")))
-                    .expect("override auth");
+            let (custom_auth, custom_guard) = load_or_create_auth(
+                None,
+                None,
+                &dir,
+                Some(Path::new("run/custom.cookie")),
+                Network::Regtest,
+            )
+            .expect("override auth");
             assert!(custom_guard.is_some());
             let custom_contents =
                 fs::read_to_string(dir.join("run/custom.cookie")).expect("custom");
@@ -45592,6 +45671,7 @@ mod hardening_tests {
             assumeutxo_mismatch: Arc::new(AtomicBool::new(false)),
             assumeutxo_bg_health: Arc::new(crate::assumeutxo_bg::AssumeUtxoBgHealth::default()),
             shutdown_tx,
+            shutdown_after_reply: AtomicBool::new(false),
         };
 
         let outpoint2 = format!("{}:0", hash256_to_hex(&rec2.collateral.hash));
@@ -45994,6 +46074,7 @@ mod hardening_tests {
             assumeutxo_mismatch: Arc::clone(&assumeutxo_mismatch),
             assumeutxo_bg_health: Arc::new(crate::assumeutxo_bg::AssumeUtxoBgHealth::default()),
             shutdown_tx,
+            shutdown_after_reply: AtomicBool::new(false),
         };
 
         // Normal RPCs succeed while AssumeUTXO is inactive or validating.
@@ -46064,6 +46145,8 @@ mod hardening_tests {
         assert!(!*shutdown_rx.borrow());
         let stopped = dispatch_method("stop", Vec::new(), &ctx).expect("stop allowed");
         assert_eq!(stopped, json!("fluxd stopping"));
+        assert!(!*shutdown_rx.borrow(), "the reply is still pending");
+        drop(ctx);
         assert!(*shutdown_rx.borrow());
 
         let _ = fs::remove_dir_all(&data_dir);
@@ -48557,6 +48640,48 @@ mod hardening_tests {
     }
 
     #[test]
+    fn standard_verification_checks_blocks_and_identifies_disabled_indexes() {
+        let (chain, _, dir) = setup_regtest_chainstate_standard();
+        assert_eq!(rpc_verifychain(&chain, vec![]).unwrap(), json!(true));
+        let error = rpc_verifychain(&chain, vec![json!(3)]).unwrap_err();
+        assert_eq!(error.code, RPC_INVALID_PARAMETER);
+        assert!(error.message.contains("txindex"));
+        assert!(crate::verify_chain::verify_chain(&chain, 5, 288).is_ok());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn ssp_status_reports_independent_pq_vaults_and_metadata_errors() {
+        let (chain, params, dir) = setup_regtest_chainstate_standard();
+        let wallet = Mutex::new(Wallet::load_or_create(&dir, params.network).unwrap());
+        let mempool = Mutex::new(Mempool::new(4 * 1024 * 1024));
+        let status = || rpc_sspstatus(&chain, &mempool, &wallet, vec![], &params);
+        assert_eq!(status().unwrap()["pqStorePresent"], false);
+        rpc_createpqvault(&wallet, vec![], &params).unwrap();
+        let result = status().unwrap();
+        assert_eq!(result["initialized"], false);
+        assert_eq!(result["pqVaultCount"], 1);
+        assert_eq!(result["pqVaults"].as_array().unwrap().len(), 1);
+        assert_eq!(result["pqStorePresent"], true);
+        assert_eq!(result["pqArchivedCount"], 0);
+        {
+            let _pq = crate::pq_vault::pq_vault_lock().lock().unwrap();
+            let guard = wallet.lock().unwrap();
+            let mut store =
+                crate::pq_vault::PqVaultStore::load_or_create_with_wallet(&dir, &guard).unwrap();
+            store.vaults[0].archived = true;
+            store.save_with_wallet(&dir, &guard).unwrap();
+        }
+        let result = status().unwrap();
+        assert_eq!(result["pqVaultCount"], 1);
+        assert_eq!(result["pqArchivedCount"], 1);
+        assert_eq!(result["pqVaults"][0]["archived"], true);
+        fs::write(dir.join("pq_vault.json"), b"unreadable").unwrap();
+        assert_eq!(status().unwrap_err().code, RPC_INTERNAL_ERROR);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn m12_c_l8_c_l14_confirmed_only_sweeps_pending_reconcile_partial_guard_and_confirmed_alarms() {
         let (chainstate, params, data_dir) = setup_regtest_chainstate_standard();
         let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
@@ -49712,8 +49837,8 @@ mod hardening_tests {
         fs::create_dir_all(&cookie_dir).unwrap();
         let dot_cookie = cookie_dir.join(STANDARD_RPC_COOKIE_FILE);
         fs::write(&dot_cookie, "__cookie__:stale-preexisting-cookie\n").unwrap();
-        let (auth1, guard1) =
-            load_or_create_auth(None, None, &cookie_dir, None).expect("first auth");
+        let (auth1, guard1) = load_or_create_auth(None, None, &cookie_dir, None, Network::Mainnet)
+            .expect("first auth");
         let fresh1 = fs::read_to_string(&dot_cookie).expect("read rotated cookie");
         assert_ne!(
             fresh1.trim(),
