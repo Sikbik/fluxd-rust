@@ -29,10 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationFlags;
-use fluxd_consensus::constants::{
-    FLUXNODE_DOS_REMOVE_AMOUNT, FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_START_TX_EXPIRATION_HEIGHT,
-    FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2,
-};
+use fluxd_consensus::constants::{FLUXNODE_DOS_REMOVE_AMOUNT, FLUXNODE_DOS_REMOVE_AMOUNT_V2};
 use fluxd_consensus::params::{hash256_from_hex, ChainParams, Network};
 use fluxd_consensus::upgrades::{network_upgrade_active, UpgradeIndex};
 use fluxd_consensus::Hash256;
@@ -71,6 +68,18 @@ pub const STARTING_WINDOW_SECS: u64 = 20 * 60;
 
 const FLUXNODE_STORE_SEAL_AAD: &[u8] = b"fluxd-fluxnode-store-v1";
 const FLUXNODE_STORE_MAC_DOMAIN: &[u8] = b"fluxd-fluxnode-store-mac-v1";
+
+/// The C++ getstartlist and getdoslist countdowns follow IsPONActive.
+/// Actual DoS removal in chainstate follows the network upgrade instead.
+pub(crate) fn status_windows(params: &ChainParams, height: i32) -> (i32, i32) {
+    let expiration = params.consensus.fluxnode_start_expiration(height);
+    let eligible = if params.consensus.pon_blocks_active(height) {
+        FLUXNODE_DOS_REMOVE_AMOUNT_V2
+    } else {
+        FLUXNODE_DOS_REMOVE_AMOUNT
+    };
+    (expiration, eligible)
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -1100,16 +1109,7 @@ pub fn discover_managed_fluxnodes<S: KeyValueStore>(
         &chain_params.consensus.upgrades,
         UpgradeIndex::P2ShNodes,
     );
-    let expiration = if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    };
-    let dos_remove = if pon_active {
-        FLUXNODE_DOS_REMOVE_AMOUNT_V2
-    } else {
-        FLUXNODE_DOS_REMOVE_AMOUNT
-    };
+    let (expiration, dos_remove) = status_windows(chain_params, next_height);
 
     // Strict global lock order: ssp_vault_lock -> wallet, then drop BOTH before chainstate UTXO scans.
     let (

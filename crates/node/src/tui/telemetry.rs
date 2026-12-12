@@ -104,7 +104,7 @@ pub(super) fn draw(
             let filter = if s.block_filter_index_enabled {
                 s.block_filter_index_height
                     .map(|n| format!("#{}", fmt_int(i64::from(n))))
-                    .unwrap_or_else(|| "Starting".into())
+                    .unwrap_or_else(|| "Unavailable".into())
             } else {
                 "Off".into()
             };
@@ -249,7 +249,7 @@ pub(super) fn draw(
             format!("{} out · {} in", summary.outbound, summary.inbound),
             style_text(),
         );
-        section.metric("BIP324 v2", summary.v2.to_string(), style_text());
+        section.metric("Flux v2", summary.v2.to_string(), style_text());
         section.metric("Received", bytes(summary.bytes_recv), style_accent());
         section.metric("Sent", bytes(summary.bytes_sent), fg(th().cyan));
         section.finish(frame);
@@ -331,8 +331,20 @@ fn draw_operator(frame: Frame<'_, '_>, state: &mut TuiState, fn_rect: Rect) {
             label_w,
             vec![
                 Span::styled(
-                    if running { "RUNNING" } else { "STANDBY" },
-                    if running { style_ok() } else { style_warn() },
+                    if active.is_pon_minter_halted() {
+                        "HALTED"
+                    } else if running {
+                        "RUNNING"
+                    } else {
+                        "STANDBY"
+                    },
+                    if active.is_pon_minter_halted() {
+                        style_error()
+                    } else if running {
+                        style_ok()
+                    } else {
+                        style_warn()
+                    },
                 ),
                 Span::styled(
                     format!(" · {} minted", active.pon_blocks_minted()),
@@ -441,7 +453,7 @@ fn draw_operator(frame: Frame<'_, '_>, state: &mut TuiState, fn_rect: Rect) {
             if snap.esplora_enabled {
                 svc_parts.push("Esplora");
             }
-            if snap.block_filter_index_enabled {
+            if snap.block_filter_index_height.is_some() {
                 svc_parts.push("BIP157");
             }
             let svc_text = if svc_parts.is_empty() {

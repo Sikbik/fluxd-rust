@@ -1,0 +1,21 @@
+[package]
+name = "fluxd-cold"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64.workspace = true
+fluxd-consensus = { path = "../consensus" }
+fluxd-crypto = { path = "../crypto" }
+fluxd-log = { path = "../log" }
+fluxd-primitives = { path = "../primitives" }
+fluxd-script = { path = "../script" }
+fluxd-vaults = { path = "../vaults" }
+qrcode.workspace = true
+secp256k1.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true

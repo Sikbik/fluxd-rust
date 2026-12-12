@@ -1,0 +1,12 @@
+[package]
+name = "fluxd-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+crossterm.workspace = true
+fluxd-consensus = { path = "../consensus" }
+ratatui.workspace = true

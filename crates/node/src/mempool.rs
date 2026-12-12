@@ -28,6 +28,8 @@ use fluxd_shielded::verify_transaction;
 
 use crate::stats::hash256_to_hex;
 
+pub(crate) mod reorg;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MempoolErrorKind {
     AlreadyInMempool,
@@ -393,6 +395,31 @@ pub struct MempoolEntry {
     pub sigops: u32,
 }
 
+/// Validation runs outside the pool lock. A completed reorg invalidates any
+/// admission that was still checking inputs against the old chain.
+pub struct ValidatedEntry {
+    entry: MempoolEntry,
+    started: Instant,
+}
+
+impl std::ops::Deref for ValidatedEntry {
+    type Target = MempoolEntry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entry
+    }
+}
+
+#[cfg(test)]
+impl From<MempoolEntry> for ValidatedEntry {
+    fn from(entry: MempoolEntry) -> Self {
+        Self {
+            entry,
+            started: Instant::now(),
+        }
+    }
+}
+
 impl MempoolEntry {
     pub fn size(&self) -> usize {
         self.raw.len()
@@ -464,6 +491,8 @@ pub struct Mempool {
     total_bytes: usize,
     max_bytes: usize,
     revision: u64,
+    reconciling: bool,
+    last_reorg: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -498,6 +527,8 @@ impl Mempool {
             total_bytes: 0,
             max_bytes,
             revision: 0,
+            reconciling: false,
+            last_reorg: None,
         }
     }
 
@@ -629,6 +660,10 @@ impl Mempool {
     /// (tie-broken by `(entry_time, txid)`), ensuring persisted mempools reload unconfirmed
     /// chains cleanly without dropping children whose txid sorts ahead of their parent.
     pub fn snapshot_topological(&self) -> Vec<(Hash256, Vec<u8>)> {
+        self.map_topological(|entry| (entry.txid, entry.raw.clone()))
+    }
+
+    fn map_topological<T>(&self, mut map: impl FnMut(&MempoolEntry) -> T) -> Vec<T> {
         let mut in_degree: HashMap<Hash256, usize> = HashMap::with_capacity(self.entries.len());
         let mut ready: BinaryHeap<Reverse<(u64, Hash256)>> = BinaryHeap::new();
 
@@ -651,7 +686,7 @@ impl Mempool {
                 continue;
             }
             if let Some(entry) = self.entries.get(&txid) {
-                out.push((txid, entry.raw.clone()));
+                out.push(map(entry));
             }
             if let Some(children) = self.children.get(&txid) {
                 for &child in children {
@@ -677,7 +712,7 @@ impl Mempool {
             remaining.sort_unstable();
             for (_, txid) in remaining {
                 if let Some(entry) = self.entries.get(&txid) {
-                    out.push((txid, entry.raw.clone()));
+                    out.push(map(entry));
                 }
             }
         }
@@ -688,6 +723,10 @@ impl Mempool {
     #[allow(dead_code)]
     pub fn fluxnode_tx_for_collateral(&self, collateral: &OutPoint) -> Option<Hash256> {
         self.fluxnode_by_collateral.get(collateral).copied()
+    }
+
+    pub fn is_reconciling(&self) -> bool {
+        self.reconciling
     }
 
     pub fn revision(&self) -> u64 {
@@ -702,14 +741,17 @@ impl Mempool {
         self.spent.contains_key(outpoint)
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn spender(&self, outpoint: &OutPoint) -> Option<Hash256> {
         self.spent.get(outpoint).copied()
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn sprout_nullifier_spender(&self, nullifier: &Hash256) -> Option<Hash256> {
         self.sprout_nullifiers.get(nullifier).copied()
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn sapling_nullifier_spender(&self, nullifier: &Hash256) -> Option<Hash256> {
         self.sapling_nullifiers.get(nullifier).copied()
     }
@@ -722,10 +764,12 @@ impl Mempool {
         self.total_bytes
     }
 
+    #[cfg(feature = "operator")]
     pub fn usage(&self) -> usize {
         self.total_bytes
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn txids(&self) -> Vec<Hash256> {
         let mut out: Vec<_> = self.entries.keys().copied().collect();
         out.sort();
@@ -765,12 +809,14 @@ impl Mempool {
 
     /// Returns the set of mempool txids touching `scripthash` in outputs or unconfirmed
     /// parent prevouts in O(1), avoiding full mempool scans under the global mutex.
+    #[cfg(any(feature = "operator", test))]
     pub fn txids_for_scripthash(&self, scripthash: &[u8; 32]) -> Option<&HashSet<Hash256>> {
         self.scripthash_txs.get(scripthash)
     }
 
     /// Returns the indexed Electrum scripthashes touched by `txid` (outputs and unconfirmed
     /// mempool parent prevouts).
+    #[cfg(any(feature = "operator", test))]
     pub fn scripthashes_for_tx(&self, txid: &Hash256) -> Option<&[[u8; 32]]> {
         self.tx_scripthashes.get(txid).map(Vec::as_slice)
     }
@@ -778,13 +824,13 @@ impl Mempool {
     fn index_entry_scripthashes(&mut self, entry: &MempoolEntry) {
         let mut touched: HashSet<[u8; 32]> = HashSet::new();
         for output in &entry.tx.vout {
-            touched.insert(crate::electrum::scripthash_from_script_pubkey(
+            touched.insert(fluxd_primitives::hash::scripthash_from_script_pubkey(
                 &output.script_pubkey,
             ));
         }
         for input in &entry.tx.vin {
             if let Some(prev) = self.prevout(&input.prevout) {
-                touched.insert(crate::electrum::scripthash_from_script_pubkey(
+                touched.insert(fluxd_primitives::hash::scripthash_from_script_pubkey(
                     &prev.script_pubkey,
                 ));
             }
@@ -821,10 +867,12 @@ impl Mempool {
         }
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn orphan_count(&self) -> usize {
         self.orphans.len()
     }
 
+    #[cfg(feature = "operator")]
     pub fn orphan_bytes(&self) -> usize {
         self.orphan_bytes
     }
@@ -1056,8 +1104,33 @@ impl Mempool {
         Ok(())
     }
 
-    pub fn insert(&mut self, entry: MempoolEntry) -> Result<MempoolInsertOutcome, MempoolError> {
-        let mut entry = entry;
+    fn checked_entry(&self, validated: ValidatedEntry) -> Result<MempoolEntry, MempoolError> {
+        if self.reconciling
+            || self.last_reorg.is_some_and(|end| {
+                validated.started <= end || validated.parents.iter().any(|id| !self.contains(id))
+            })
+        {
+            return Err(MempoolError::new(
+                MempoolErrorKind::Internal,
+                "chain reorganized during transaction validation, retry",
+            ));
+        }
+        Ok(validated.entry)
+    }
+
+    pub fn insert(
+        &mut self,
+        entry: impl Into<ValidatedEntry>,
+    ) -> Result<MempoolInsertOutcome, MempoolError> {
+        let entry = self.checked_entry(entry.into())?;
+        self.insert_inner(entry, true)
+    }
+
+    fn insert_inner(
+        &mut self,
+        mut entry: MempoolEntry,
+        notify: bool,
+    ) -> Result<MempoolInsertOutcome, MempoolError> {
         if let Some(priority) = self.prioritisations.get(&entry.txid) {
             entry.priority_delta += priority.priority_delta;
             entry.fee_delta = entry.fee_delta.saturating_add(priority.fee_delta);
@@ -1197,9 +1270,11 @@ impl Mempool {
             ));
         }
 
-        if let Some(zmq) = crate::zmq_publisher() {
-            if let Some(inserted) = self.entries.get(&inserted_txid) {
-                zmq.notify_tx(&inserted_txid, Some(inserted.raw.as_slice()));
+        if notify {
+            if let Some(zmq) = crate::zmq_publisher() {
+                if let Some(inserted) = self.entries.get(&inserted_txid) {
+                    zmq.notify_tx(&inserted_txid, Some(inserted.raw.as_slice()));
+                }
             }
         }
 
@@ -1263,11 +1338,13 @@ impl Mempool {
 
     /// Returns `true` iff `tx` has at least one mempool conflict AND every direct conflict
     /// signals BIP 125 opt-in RBF (directly or via an unconfirmed ancestor).
+    #[cfg(any(feature = "operator", test))]
     pub fn can_replace_conflicts(&self, tx: &Transaction) -> bool {
         let conflicts = self.collect_conflicts(tx);
         !conflicts.is_empty() && conflicts.iter().all(|cid| self.is_replaceable(cid))
     }
 
+    #[cfg(any(feature = "operator", test))]
     fn restore_entry_directly(&mut self, entry: MempoolEntry) {
         let txid = entry.txid;
         for outpoint in &entry.spent_outpoints {
@@ -1387,11 +1464,13 @@ impl Mempool {
 
     /// Inserts `entry`, performing BIP 125 opt-in Replace-By-Fee if all conflicting
     /// mempool transactions signal replaceability and the fee/feerate/eviction rules pass.
+    #[cfg(any(feature = "operator", test))]
     pub fn insert_with_rbf(
         &mut self,
-        entry: MempoolEntry,
+        entry: impl Into<ValidatedEntry>,
         min_incremental_fee: i64,
     ) -> Result<MempoolInsertOutcome, MempoolError> {
+        let entry = self.checked_entry(entry.into())?;
         if self.entries.contains_key(&entry.txid) {
             return Err(MempoolError::new(
                 MempoolErrorKind::AlreadyInMempool,
@@ -1408,7 +1487,7 @@ impl Mempool {
 
         let direct_conflicts = self.collect_conflicts(&entry.tx);
         if direct_conflicts.is_empty() {
-            return self.insert(entry);
+            return self.insert_inner(entry, true);
         }
 
         // Rule 1 (BIP 125): every direct conflict must signal opt-in RBF (or inherit it).
@@ -1521,7 +1600,7 @@ impl Mempool {
 
         // Commit replacement: remove all conflicting entries + descendants, then insert `entry`.
         // Keep the removed entries so we can restore them directly without re-applying
-        // prioritisation deltas or re-emitting ZMQ notifications if `self.insert(entry)` fails.
+        // prioritisation deltas or re-emitting ZMQ notifications if `self.insert_inner(entry, true)` fails.
         let orig_revision = self.revision;
         let mut removed_entries: Vec<MempoolEntry> = Vec::with_capacity(eviction_set.len());
         let mut replaced_txids: Vec<Hash256> = Vec::with_capacity(eviction_set.len());
@@ -1537,7 +1616,7 @@ impl Mempool {
             }
         }
 
-        let mut outcome = match self.insert(entry) {
+        let mut outcome = match self.insert_inner(entry, true) {
             Ok(outcome) => outcome,
             Err(err) => {
                 // `remove_with_descendants` collects in post-order (children first, parents last),
@@ -1918,7 +1997,8 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
     tx: Transaction,
     raw: Vec<u8>,
     limit_free: bool,
-) -> Result<MempoolEntry, MempoolError> {
+) -> Result<ValidatedEntry, MempoolError> {
+    let started = Instant::now();
     let txid = tx
         .txid()
         .map_err(|err| MempoolError::new(MempoolErrorKind::InvalidTransaction, err.to_string()))?;
@@ -2247,7 +2327,7 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
     parents.sort();
     let was_clear_at_entry = parents.is_empty();
 
-    Ok(MempoolEntry {
+    let entry = MempoolEntry {
         txid,
         tx,
         raw,
@@ -2263,7 +2343,8 @@ pub fn build_mempool_entry<S: fluxd_storage::KeyValueStore>(
         spent_outpoints,
         parents,
         sigops,
-    })
+    };
+    Ok(ValidatedEntry { entry, started })
 }
 
 /// Consensus-revalidates a mempool transaction for inclusion in a candidate block at
@@ -3749,6 +3830,7 @@ mod security_tests {
             value,
             script_pubkey,
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         let mut batch = WriteBatch::new();
@@ -4690,8 +4772,8 @@ mod security_tests {
             0x76, 0xa9, 0x14, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
             0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x88, 0xac,
         ];
-        let sh_a = crate::electrum::scripthash_from_script_pubkey(&script_a);
-        let sh_b = crate::electrum::scripthash_from_script_pubkey(&script_b);
+        let sh_a = fluxd_primitives::hash::scripthash_from_script_pubkey(&script_a);
+        let sh_b = fluxd_primitives::hash::scripthash_from_script_pubkey(&script_b);
 
         let parent_tx = Transaction {
             f_overwintered: false,

@@ -20,7 +20,7 @@ Mitigations:
 - Increase `--inflight-per-peer` if requests are underutilized.
 - Pin known-good header peers with `--header-peer`.
 - Temporarily set `--header-lead 0` to remove the cap during initial bootstrap.
-- Consider `--profile high` on large hosts (applies a throughput-oriented preset).
+- Consider `--profile fast` on large hosts to increase the cache and worker budgets.
 
 ## Blocks are far behind headers
 
@@ -35,7 +35,7 @@ Mitigations:
 - Increase `--block-peers` and `--getdata-batch`.
 - Increase `--verify-workers` or `--verify-queue`.
 - Ensure storage is not I/O bound (monitor disk and CPU).
-- Consider `--profile high` on large hosts (applies a throughput-oriented preset).
+- Consider `--profile fast` on large hosts to increase the cache and worker budgets.
 
 ## Sync stalls at a specific height
 
@@ -175,8 +175,10 @@ Fix:
 - Prefer running with no explicit `--db-*` flags first (the daemon auto-tunes/clamps the most dangerous
   combinations), then only override if needed.
 - If you do override:
-  - `--db-write-buffer-mb` should be at least `partitions × --db-memtable-mb`.
-  - `--db-journal-mb` should be at least `2 × partitions × --db-memtable-mb`.
+  - Use the [memtable budgets](CONFIGURATION.md#fjall-tuning) for the selected profile. The
+    minimum write buffer is the sum across seven full-sized, seven capped at 8 MiB
+    and nine capped at 2 MiB memtables.
+  - The minimum journal is twice that budget or 64 MiB, whichever is larger.
   - If you see sustained journal pressure, increase `--db-journal-mb`, reduce `--db-memtable-mb`, and/or
     increase `--db-flush-workers`.
 
@@ -184,7 +186,7 @@ A known-good mainnet sync configuration is:
 
 ```bash
 ./target/release/fluxd --network mainnet --backend fjall --data-dir ./data --fetch-params \
-  --profile high
+  --profile fast
 ```
 
 ## Sync stalls with peers connected (no network progress)
@@ -216,12 +218,12 @@ Mitigations:
 - Reduce Fjall memory usage via `--db-cache-mb`, `--db-write-buffer-mb`,
   and `--db-memtable-mb`.
 - Reduce worker counts for validation.
-- Use `--profile low` as a baseline for constrained hosts.
+- Use `--profile low-ram` as a baseline for constrained hosts.
 
 ## Dashboard not reachable
 
 Symptoms:
-- Cannot load `http://host:8080/`.
+- Cannot load `http://host:18080/`.
 
 Fix:
 - Ensure `--dashboard-addr` is set and bound to an accessible interface.

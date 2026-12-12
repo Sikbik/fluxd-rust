@@ -35,10 +35,9 @@ pub struct ValidationFlags {
     pub check_pon: bool,
     pub check_script: bool,
     pub check_shielded: bool,
-    /// When `true`, skips expensive transparent ECDSA script checks and
-    /// Groth16/Ed25519 shielded proof checks for blocks that are verified
-    /// ancestors of a hardcoded consensus checkpoint, matching C++ `fluxd`
-    /// `ConnectBlock`'s `fExpensiveChecks` gate (`src/main.cpp:3796-3816`).
+    /// Skip only transparent scripts on authenticated checkpoint ancestors.
+    /// The reference Groth16 visitor still verifies proofs with a disabled verifier.
+    /// JoinSplit signatures and Sapling validation are also unconditional in this mode.
     pub assume_valid_checkpoints: bool,
     pub shielded_params: Option<Arc<ShieldedParams>>,
     pub metrics: Option<Arc<ValidationMetrics>>,
@@ -181,6 +180,26 @@ pub fn validate_block_with_txids_and_size(
     flags: &ValidationFlags,
     block_size: Option<u32>,
 ) -> Result<Vec<Hash256>, ValidationError> {
+    validate_block_with_schedule(block, height, params, flags, block_size, TxSchedule::Auto)
+}
+
+/// Scheduling for txid and context-free transaction checks only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TxSchedule {
+    /// Use Rayon for sufficiently large blocks.
+    Auto,
+    /// Stay on the caller's thread when workers already split a batch by block.
+    Sequential,
+}
+
+pub fn validate_block_with_schedule(
+    block: &Block,
+    height: i32,
+    params: &ConsensusParams,
+    flags: &ValidationFlags,
+    block_size: Option<u32>,
+    schedule: TxSchedule,
+) -> Result<Vec<Hash256>, ValidationError> {
     if block.transactions.len() as u32 > MAX_BLOCK_SIZE {
         return Err(ValidationError::InvalidBlock(
             "block transaction count too large",
@@ -198,7 +217,9 @@ pub fn validate_block_with_txids_and_size(
     let validate_start = Instant::now();
     validate_header(block, height, params, flags)?;
     const PARALLEL_TX_THRESHOLD: usize = 16;
-    let txids: Vec<Hash256> = if block.transactions.len() >= PARALLEL_TX_THRESHOLD {
+    let parallel =
+        schedule == TxSchedule::Auto && block.transactions.len() >= PARALLEL_TX_THRESHOLD;
+    let txids: Vec<Hash256> = if parallel {
         block
             .transactions
             .par_iter()
@@ -227,7 +248,7 @@ pub fn validate_block_with_txids_and_size(
     if flags.check_shielded {
         tx_flags.check_shielded = false;
     }
-    let sigops: u32 = if block.transactions.len() >= PARALLEL_TX_THRESHOLD {
+    let sigops: u32 = if parallel {
         let per_tx_sigops: Vec<u32> = block
             .transactions
             .par_iter()
@@ -340,7 +361,7 @@ fn validate_header(
     params: &ConsensusParams,
     flags: &ValidationFlags,
 ) -> Result<(), ValidationError> {
-    let pon_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon);
+    let pon_active = params.pon_blocks_active(height);
     if block.header.version < MIN_BLOCK_VERSION {
         return Err(ValidationError::InvalidHeader("block version too low"));
     }

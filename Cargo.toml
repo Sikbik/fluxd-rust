@@ -1,21 +1,29 @@
 [workspace]
 members = [
   "crates/chainstate",
+  "crates/cold",
   "crates/consensus",
+  "crates/crypto",
   "crates/fluxnode",
+  "crates/lightserver",
   "crates/log",
   "crates/node",
+  "crates/p2p",
   "crates/pon",
   "crates/pow",
   "crates/primitives",
-  "crates/shielded",
+  "crates/rpc",
   "crates/script",
+  "crates/shielded",
   "crates/storage",
+  "crates/tui",
+  "crates/vaults",
+  "crates/wallet",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -23,11 +31,13 @@ rust-version = "1.90"
 
 [workspace.dependencies]
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 bech32 = "0.11"
 bellman = { version = "0.14", default-features = false, features = ["groth16"] }
 blake2b_simd = "1.0"
 bls12_381 = "0.8"
+bs58 = { version = "0.5", default-features = false, features = ["alloc", "check"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 crossbeam-channel = "0.5"
 crossterm = { version = "0.29", default-features = false, features = ["events"] }
@@ -74,3 +84,30 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Fail closed on poisoned state in release daemons. Keep third-party arithmetic unchanged.
+panic = "abort"
+
+[profile.release.package.fluxd-chainstate]
+overflow-checks = true
+
+[profile.release.package.fluxd-consensus]
+overflow-checks = true
+
+[profile.release.package.fluxd-fluxnode]
+overflow-checks = true
+
+[profile.release.package.fluxd-pon]
+overflow-checks = true
+
+[profile.release.package.fluxd-pow]
+overflow-checks = true
+
+[profile.release.package.fluxd-primitives]
+overflow-checks = true
+
+[profile.release.package.fluxd-script]
+overflow-checks = true
+
+[profile.release.package.fluxd-shielded]
+overflow-checks = true

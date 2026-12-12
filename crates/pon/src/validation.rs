@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use fluxd_consensus::params::{hash256_from_hex, ConsensusParams, Network};
-use fluxd_consensus::upgrades::UpgradeIndex;
 use fluxd_primitives::block::BlockHeader;
 use fluxd_primitives::encoding::Decoder;
 use fluxd_primitives::outpoint::OutPoint;
@@ -134,7 +133,7 @@ pub fn check_proof_of_node(
         return Err(PonError::InvalidHeader("pon target is zero"));
     }
 
-    let activation_height = params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height;
+    let activation_height = params.pon_schedule_origin();
     let max_target = if height > 0 {
         if height >= activation_height + params.pon_difficulty_window as i32 {
             U256::from_little_endian(&params.pon_limit)
@@ -186,7 +185,7 @@ pub fn is_pon_signature_bypass(header: &BlockHeader, params: &ConsensusParams) -
 }
 
 fn is_emergency_allowed(height: i32, params: &ConsensusParams) -> bool {
-    height >= params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height
+    params.pon_blocks_active(height)
 }
 
 fn validate_emergency_signatures(
@@ -348,6 +347,7 @@ fn hex_to_bytes(input: &str) -> Result<Vec<u8>, PonError> {
 mod tests {
     use super::*;
     use fluxd_consensus::params::{consensus_params, ConsensusParams, EmergencyParams, Network};
+    use fluxd_consensus::upgrades::UpgradeIndex;
     use fluxd_primitives::block::{BlockHeader, PON_VERSION};
     use fluxd_primitives::encoding::Encoder;
     use secp256k1::SecretKey;
@@ -388,6 +388,15 @@ mod tests {
             encoder.write_var_bytes(sig);
         }
         encoder.into_inner()
+    }
+
+    #[test]
+    fn regtest_emergency_rules_require_an_active_pon_block() {
+        let mut params = consensus_params(Network::Regtest);
+        assert!(!is_emergency_allowed(1, &params));
+        params.regtest_pon = true;
+        assert!(!is_emergency_allowed(0, &params));
+        assert!(is_emergency_allowed(1, &params));
     }
 
     #[test]

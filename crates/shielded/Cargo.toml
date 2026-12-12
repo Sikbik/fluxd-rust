@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["fetch-params"]
+fetch-params = ["dep:minreq"]
+
 [dependencies]
 fluxd-consensus = { path = "../consensus" }
 fluxd-primitives = { path = "../primitives" }
@@ -16,7 +20,7 @@ bls12_381.workspace = true
 chacha20poly1305.workspace = true
 ed25519-dalek.workspace = true
 jubjub.workspace = true
-minreq.workspace = true
+minreq = { workspace = true, optional = true }
 rand_core.workspace = true
 rayon.workspace = true
 redjubjub.workspace = true

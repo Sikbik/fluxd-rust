@@ -2,15 +2,19 @@
 
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 
 def check(messages):
     release = subprocess.check_output([os.environ.get("RUSTC", "rustc"), "--version"],
                                       text=True).split()[1]
-    if "-" in release:
-        raise SystemExit("Release packaging requires a stable Rust compiler")
+    with (Path(__file__).resolve().parents[1] / "rust-toolchain.toml").open("rb") as config:
+        pinned = tomllib.load(config)["toolchain"]["channel"]
+    if "-" in release or release != pinned:
+        raise SystemExit(f"Release packaging requires stable Rust {pinned}, found {release}")
     selected = []
     for line in messages:
         message = json.loads(line)

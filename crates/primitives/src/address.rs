@@ -1,9 +1,7 @@
 //! Base58 address decoding and script construction.
 
 use fluxd_consensus::Network;
-use zeroize::{Zeroize, Zeroizing};
-
-use crate::hash::sha256d;
+use zeroize::Zeroizing;
 
 #[derive(Debug)]
 pub enum AddressError {
@@ -71,7 +69,7 @@ pub fn secret_key_to_wif(secret: &[u8; 32], network: Network, compressed: bool) 
 }
 
 pub fn wif_to_secret_key(wif: &str, network: Network) -> Result<([u8; 32], bool), AddressError> {
-    let payload = Zeroizing::new(base58check_decode(wif)?);
+    let payload = base58check_decode(wif)?;
     if payload.is_empty() {
         return Err(AddressError::InvalidLength);
     }
@@ -147,86 +145,87 @@ fn is_p2sh(script: &[u8]) -> bool {
     script.len() == 23 && script[0] == 0xa9 && script[1] == 0x14 && script[22] == 0x87
 }
 
-fn base58check_decode(input: &str) -> Result<Vec<u8>, AddressError> {
-    let bytes = Zeroizing::new(base58_decode(input)?);
-    if bytes.len() < 4 {
-        return Err(AddressError::InvalidLength);
-    }
-    let (payload, checksum) = bytes.split_at(bytes.len() - 4);
-    let digest = sha256d(payload);
-    if checksum != &digest[..4] {
-        return Err(AddressError::InvalidChecksum);
-    }
-    Ok(payload.to_vec())
+/// Decode the entire payload, including its prefix. Callers validate their own network and length.
+pub fn base58check_decode(input: &str) -> Result<Zeroizing<Vec<u8>>, AddressError> {
+    use bs58::decode::Error;
+
+    // WIF and Sprout keys can leave partial bytes even when decoding fails.
+    let mut payload = Zeroizing::new(Vec::new());
+    bs58::decode(input)
+        .with_check(None)
+        .onto(&mut *payload)
+        .map_err(|err| match err {
+            Error::InvalidCharacter { .. } | Error::NonAsciiCharacter { .. } => {
+                AddressError::InvalidCharacter
+            }
+            Error::InvalidChecksum { .. } => AddressError::InvalidChecksum,
+            _ => AddressError::InvalidLength,
+        })?;
+    Ok(payload)
 }
 
-fn base58check_encode(payload: &[u8]) -> String {
-    let mut data = Zeroizing::new(Vec::with_capacity(payload.len() + 4));
-    data.extend_from_slice(payload);
-    let checksum = sha256d(payload);
-    data.extend_from_slice(&checksum[..4]);
-    base58_encode(&data)
+pub fn base58check_encode(payload: &[u8]) -> String {
+    bs58::encode(payload).with_check().into_string()
 }
 
-fn base58_decode(input: &str) -> Result<Vec<u8>, AddressError> {
-    if input.is_empty() {
-        return Err(AddressError::InvalidLength);
-    }
-    let mut bytes = Zeroizing::new(Vec::new());
-    for ch in input.bytes() {
-        let value = base58_value(ch).ok_or(AddressError::InvalidCharacter)? as u32;
-        let mut carry = value;
-        for byte in bytes.iter_mut().rev() {
-            let val = (*byte as u32) * 58 + carry;
-            *byte = (val & 0xff) as u8;
-            carry = val >> 8;
-        }
-        while carry > 0 {
-            bytes.insert(0, (carry & 0xff) as u8);
-            carry >>= 8;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wif_rejects_invalid_secret_lengths_and_compression_flag() {
+        for len in [32, 34, 35] {
+            let payload = vec![0x80; len];
+            assert!(matches!(
+                wif_to_secret_key(&base58check_encode(&payload), Network::Mainnet),
+                Err(AddressError::InvalidLength)
+            ));
         }
     }
 
-    let leading_zeros = input.bytes().take_while(|b| *b == b'1').count();
-    let mut out = vec![0u8; leading_zeros];
-    out.extend_from_slice(&bytes);
-    Ok(out)
-}
-
-fn base58_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    if data.is_empty() {
-        return String::new();
-    }
-    let mut digits = Zeroizing::new(vec![0u8]);
-    for byte in data {
-        let mut carry = *byte as u32;
-        for digit in digits.iter_mut().rev() {
-            let value = (*digit as u32) * 256 + carry;
-            *digit = (value % 58) as u8;
-            carry = value / 58;
+    #[test]
+    fn base58check_preserves_address_prefix_length_and_checksum_errors() {
+        for (address, script) in [
+            (
+                "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs",
+                p2pkh_script(&[0; 20]),
+            ),
+            ("t3JZcvsuaXE6ygokL4XUiZSTrQBUoPYFnXJ", p2sh_script(&[0; 20])),
+        ] {
+            assert_eq!(
+                script_pubkey_to_address(&script, Network::Mainnet).as_deref(),
+                Some(address)
+            );
+            assert_eq!(
+                address_to_script_pubkey(address, Network::Mainnet).unwrap(),
+                script
+            );
+            assert!(matches!(
+                address_to_script_pubkey(address, Network::Regtest),
+                Err(AddressError::UnknownPrefix)
+            ));
         }
-        while carry > 0 {
-            digits.insert(0, (carry % 58) as u8);
-            carry /= 58;
+        for len in [19, 21] {
+            let mut payload = vec![0x1c, 0xb8];
+            payload.resize(2 + len, 0);
+            assert!(matches!(
+                address_to_script_pubkey(&base58check_encode(&payload), Network::Mainnet),
+                Err(AddressError::InvalidLength)
+            ));
+        }
+        assert!(matches!(
+            base58check_decode("111"),
+            Err(AddressError::InvalidLength)
+        ));
+        assert!(matches!(
+            base58check_decode("1111"),
+            Err(AddressError::InvalidChecksum)
+        ));
+        for bad in ["0", "1I", "O", "l", "é", " 111", "111\n"] {
+            assert!(matches!(
+                base58check_decode(bad),
+                Err(AddressError::InvalidCharacter)
+            ));
         }
     }
-    let leading_zeros = data.iter().take_while(|b| **b == 0u8).count();
-    let mut out = String::with_capacity(leading_zeros + digits.len());
-    for _ in 0..leading_zeros {
-        out.push('1');
-    }
-    for &digit in digits.iter() {
-        out.push(ALPHABET[digit as usize] as char);
-    }
-    digits.zeroize();
-    out
-}
-
-fn base58_value(byte: u8) -> Option<u8> {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-    ALPHABET
-        .iter()
-        .position(|value| *value == byte)
-        .map(|pos| pos as u8)
 }

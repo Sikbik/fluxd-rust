@@ -45,6 +45,38 @@ pub fn validate_pow_header(
     height: i32,
     params: &ConsensusParams,
 ) -> Result<(), PowError> {
+    validate_pow_header_with_solution(header, height, params, None)
+}
+
+/// Evidence of an actual Equihash verification, bound to the complete header
+/// including the solution. This cannot be constructed from a compact header.
+#[derive(Clone, Debug)]
+pub struct CheckedSolution(fluxd_consensus::Hash256);
+
+impl CheckedSolution {
+    pub fn verify(
+        header: &BlockHeader,
+        height: i32,
+        params: &ConsensusParams,
+    ) -> Result<Self, PowError> {
+        if height <= 0 || header.is_pon() {
+            return Err(PowError::InvalidHeader(
+                "expected a non-genesis proof-of-work header",
+            ));
+        }
+        validate_pow_header(header, height, params)?;
+        Ok(Self(header.hash()))
+    }
+}
+
+/// Only the expensive Equihash calculation can be reused. The current
+/// network's target, epoch and allowed solution parameters still apply.
+pub fn validate_pow_header_with_solution(
+    header: &BlockHeader,
+    height: i32,
+    params: &ConsensusParams,
+    checked: Option<&CheckedSolution>,
+) -> Result<(), PowError> {
     if header.is_pon() {
         return Err(PowError::InvalidHeader("pow validation on pon header"));
     }
@@ -69,7 +101,11 @@ pub fn validate_pow_header(
         return Ok(());
     }
 
-    equihash::validate_equihash_solution(header, height, params)?;
+    if checked.is_some_and(|solution| solution.0 == hash_bytes) {
+        equihash::check_solution_parameters(header, height, params)?;
+    } else {
+        equihash::validate_equihash_solution(header, height, params)?;
+    }
 
     Ok(())
 }

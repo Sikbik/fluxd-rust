@@ -1,0 +1,14 @@
+[package]
+name = "fluxd-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+fluxd-log = { path = "../log" }
+rand.workspace = true
+secp256k1 = { workspace = true, features = ["recovery"] }
+zeroize.workspace = true

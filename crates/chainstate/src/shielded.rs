@@ -62,11 +62,22 @@ pub fn empty_sapling_tree() -> SaplingTree {
     SaplingTree::empty()
 }
 
+// Count work on the calling test thread only, independent of other tests.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ROOT_HASHES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(crate) static TREE_DECODES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 pub fn sprout_root_hash(tree: &SproutTree) -> Hash256 {
+    #[cfg(test)]
+    ROOT_HASHES.set((ROOT_HASHES.get().0 + 1, ROOT_HASHES.get().1));
     tree.root().to_hash()
 }
 
 pub fn sapling_root_hash(tree: &SaplingTree) -> Hash256 {
+    #[cfg(test)]
+    ROOT_HASHES.set((ROOT_HASHES.get().0, ROOT_HASHES.get().1 + 1));
     hash256_from_le_bytes(&tree.root().to_bytes())
 }
 
@@ -79,6 +90,8 @@ pub fn sapling_empty_root_hash() -> Hash256 {
 }
 
 pub fn sprout_tree_from_bytes(bytes: &[u8]) -> io::Result<SproutTree> {
+    #[cfg(test)]
+    TREE_DECODES.set((TREE_DECODES.get().0 + 1, TREE_DECODES.get().1));
     read_commitment_tree(Cursor::new(bytes))
 }
 
@@ -89,6 +102,8 @@ pub fn sprout_tree_to_bytes(tree: &SproutTree) -> io::Result<Vec<u8>> {
 }
 
 pub fn sapling_tree_from_bytes(bytes: &[u8]) -> io::Result<SaplingTree> {
+    #[cfg(test)]
+    TREE_DECODES.set((TREE_DECODES.get().0, TREE_DECODES.get().1 + 1));
     read_commitment_tree(Cursor::new(bytes))
 }
 

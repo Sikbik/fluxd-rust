@@ -4,7 +4,7 @@ name: Release tag
 # push (or on manual dispatch on `main`), builds and uploads multi-platform
 # release archives and SHA256SUMS.txt via `release.yml`, and marks the release
 # published (creating tag `v<VERSION>` and setting Latest) ONLY after every
-# platform binary build and upload succeeds.
+# platform binary build, upload and regtest parity check succeeds.
 
 on:
   push:
@@ -51,7 +51,7 @@ jobs:
   attach-binaries:
     name: Build and attach release binaries
     needs: tag-release
-    if: needs.tag-release.outputs.tag != ''
+    if: needs.tag-release.outputs.draft == 'true' && needs.tag-release.outputs.tag != '' && needs.tag-release.outputs.release_id != ''
     uses: ./.github/workflows/release.yml
     with:
       release_tag: ${{ needs.tag-release.outputs.tag }}

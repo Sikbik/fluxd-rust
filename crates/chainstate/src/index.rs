@@ -12,6 +12,8 @@ const STATUS_HAS_BLOCK: u8 = 1 << 1;
 const STATUS_FAILED_VALIDATION: u8 = 1 << 2;
 const STATUS_FAILED_MASK: u8 = STATUS_FAILED_VALIDATION;
 const STATUS_COMPACT_HEADER: u8 = 1 << 3;
+// Set only after independently binding each header hash to its parent.
+const STATUS_AUTHENTICATED_PATH: u8 = 1 << 4;
 
 #[derive(Clone, Debug)]
 pub struct HeaderEntry {
@@ -41,6 +43,14 @@ impl HeaderEntry {
         (self.status & STATUS_COMPACT_HEADER) != 0
     }
 
+    pub(crate) fn authenticated_path(&self) -> bool {
+        !self.is_failed() && (self.has_block() || self.status & STATUS_AUTHENTICATED_PATH != 0)
+    }
+
+    pub(crate) fn authenticate(&mut self) {
+        self.status |= STATUS_AUTHENTICATED_PATH;
+    }
+
     pub fn chainwork_value(&self) -> U256 {
         U256::from_big_endian(&self.chainwork)
     }
@@ -51,6 +61,16 @@ pub struct ChainTip {
     pub hash: Hash256,
     pub height: i32,
     pub chainwork: [u8; 32],
+}
+
+impl ChainTip {
+    /// The active tip's cumulative work is stored big-endian. Consensus
+    /// constants use the little-endian uint256 wire representation.
+    pub fn meets_minimum_work(&self, params: &fluxd_consensus::ConsensusParams) -> bool {
+        let mut threshold = params.minimum_chain_work;
+        threshold.reverse();
+        self.chainwork >= threshold
+    }
 }
 
 pub struct ChainIndex<S> {
@@ -251,4 +271,28 @@ pub fn has_block(status: u8) -> bool {
 
 pub fn is_failed(status: u8) -> bool {
     (status & STATUS_FAILED_MASK) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxd_consensus::{consensus_params, Network};
+
+    #[test]
+    fn active_work_threshold_includes_exact_equality() {
+        let params = consensus_params(Network::Mainnet);
+        let threshold = U256::from_little_endian(&params.minimum_chain_work);
+        assert_eq!(threshold, U256::from(0x21f5_d5da_5d73u64));
+        let at = |work: U256| ChainTip {
+            hash: [0; 32],
+            height: 1,
+            chainwork: work.to_big_endian(),
+        };
+        assert!(!at(threshold - 1).meets_minimum_work(&params));
+        assert!(at(threshold).meets_minimum_work(&params));
+        assert!(at(threshold + 1).meets_minimum_work(&params));
+        for network in [Network::Testnet, Network::Regtest] {
+            assert!(at(U256::zero()).meets_minimum_work(&consensus_params(network)));
+        }
+    }
 }

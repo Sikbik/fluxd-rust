@@ -1,0 +1,16 @@
+[package]
+name = "fluxd-wallet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fluxd-consensus = { path = "../consensus" }
+fluxd-crypto = { path = "../crypto" }
+fluxd-primitives = { path = "../primitives" }
+sapling-crypto.workspace = true
+secp256k1.workspace = true
+zeroize.workspace = true
+zip32.workspace = true

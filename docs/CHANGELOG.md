@@ -15,7 +15,7 @@
   3. Every later pull request into `development` adds or updates at least one bullet under that top section. If an unreleased patch section (for example `0.1.1`) later picks up a user-facing feature before reaching `main`, promote it in place to the next minor version (`0.2.0`) in both `VERSION` and the top heading of `CHANGELOG.md`.
   4. Maintenance and cleanup pull requests on `development` also add a short, plain-English bullet under `### Updated` or `### Fixed`.
   5. Before opening the `development -> main` release pull request, polish the top release entry, update its date to the release day, and confirm `VERSION` is strictly greater than `main`'s `VERSION`.
-  6. When `development` merges into `main`, `.github/workflows/release-tag.yml` validates `VERSION` and `CHANGELOG.md`, creates tag `v<VERSION>`, publishes the GitHub Release from the top section of `CHANGELOG.md`, and builds and attaches release binaries for Linux and macOS.
+  6. When `development` merges into `main`, `.github/workflows/release-tag.yml` validates `VERSION` and `CHANGELOG.md` and prepares a draft release. All three native builds and the [Linux parity check](RELEASE_PARITY.md) must pass before the workflow attests and attaches the archives. Publishing the draft creates tag `v<VERSION>`. A rerun for the same published release leaves its assets alone.
 
 ## Authoring Style
 

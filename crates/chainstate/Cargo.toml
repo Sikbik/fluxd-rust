@@ -14,7 +14,7 @@ fluxd-script = { path = "../script" }
 fluxd-pow = { path = "../pow" }
 fluxd-pon = { path = "../pon" }
 fluxd-fluxnode = { path = "../fluxnode" }
-fluxd-shielded = { path = "../shielded" }
+fluxd-shielded = { path = "../shielded", default-features = false }
 fluxd-storage = { path = "../storage" }
 incrementalmerkletree.workspace = true
 primitive-types.workspace = true
