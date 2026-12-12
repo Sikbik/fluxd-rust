@@ -7,7 +7,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 ### Updated
 
 - New databases keep UTXO, header and height lookup tables in memory to reduce repeated disk reads during sync. Existing databases keep their original settings.
-- A synced node can release memory held by its database after catch-up. The stats endpoint now shows read cache usage and capacity separately from the write buffer.
+- A synced node can release memory held by its database after catch-up. The stats endpoint now shows read cache usage and capacity, resident filters and indexes, and the write buffer separately.
 - The container keeps RPC and the dashboard on its own loopback interface. Use the container CLI for local access. The dashboard uses port 18080 in the container and the sample systemd service.
 - Release builds use the pinned compiler and check the native binaries on Linux x86_64, Linux ARM64 and macOS ARM64 before packaging. The Linux release also has to pass a local chain comparison with C++ v9.1.0, wallet restore and a Sapling spend before publication.
 - Build a foreground validator without the wallet, RPC, dashboard or light servers using --no-default-features. Standard builds keep the operator tools.

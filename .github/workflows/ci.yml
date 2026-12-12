@@ -67,8 +67,10 @@ jobs:
           python3 -B scripts/test_isolated.py cargo test --workspace --locked
       - name: Run Fjall storage durability tests
         run: python3 -B scripts/test_isolated.py cargo test -p fluxd-storage --features fjall --locked
-      - name: Check parity comparison outcomes
-        run: python3 -B -m unittest discover -s scripts -p test_shadow_sync_compare.py
+      - name: Check parity comparisons and dashboard metrics
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_shadow_sync_compare.py
+          python3 -B scripts/test_stats_delta.py
 
   audit:
     name: Security Audit
@@ -127,8 +129,7 @@ jobs:
           ./target/release/fluxd-cli --help
       - name: Exercise daemon startup, snapshots, diagnostics and shutdown on regtest
         run: python3 -B scripts/test_daemon.py
-      - name: Check offline wallet recovery, UTXO commitments and dashboard metrics
+      - name: Check offline wallet recovery and UTXO commitments
         run: |
           python3 -B scripts/test_wallet_recovery.py
           python3 -B scripts/test_cpp_utxo_commitment.py
-          python3 -B scripts/test_stats_delta.py

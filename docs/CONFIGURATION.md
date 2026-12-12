@@ -221,6 +221,13 @@ memory outside `--db-cache-mb` and grows with the database. Existing keyspaces
 keep their original settings when reopened. An upgrade requires no rebuild for
 this change.
 
+Allow room for these tables even with `--lite` or `--profile low-ram`. On two
+copies of mainnet state at height 2,070,000, the resident filter and index
+estimates totaled 11.4 MiB with UTXO pinning alone and 19.3 MiB with the
+header and height indexes pinned as well. Actual sizes vary with table
+layout, chain height and compaction. Use the [Fjall counters](TELEMETRY.md)
+and process RSS to size a running node.
+
 ## Chainstate caching
 
 `--utxo-cache-entries N` limits the number of recently accessed UTXOs kept in

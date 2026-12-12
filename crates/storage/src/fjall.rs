@@ -118,6 +118,8 @@ pub enum IdleMemtableTrim {
 pub struct FjallTelemetrySnapshot {
     pub block_cache_bytes: u64,
     pub block_cache_capacity_bytes: u64,
+    pub pinned_filter_bytes: u64,
+    pub pinned_index_bytes: u64,
     pub write_buffer_bytes: u64,
     pub max_write_buffer_bytes: Option<u64>,
     pub journal_count: u64,
@@ -139,6 +141,8 @@ pub struct FjallTelemetrySnapshot {
     pub address_delta_sealed_memtables: u64,
     pub header_index_segments: u64,
     pub header_index_sealed_memtables: u64,
+    pub height_index_segments: u64,
+    pub height_index_sealed_memtables: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -476,7 +480,23 @@ impl FjallStore {
         let (header_index_segments, header_index_sealed_memtables) =
             self.keyspace_telemetry(Column::HeaderIndex);
 
+        let (height_index_segments, height_index_sealed_memtables) =
+            self.keyspace_telemetry(Column::HeightIndex);
+        // These are current table metadata sizes. Reading the counters does
+        // not load data blocks, and only happens when telemetry is requested.
+        let (pinned_filter_bytes, pinned_index_bytes) =
+            self.keyspaces
+                .iter()
+                .fold((0u64, 0u64), |(filters, indexes), ks| {
+                    (
+                        filters.saturating_add(ks.tree.pinned_filter_size() as u64),
+                        indexes.saturating_add(ks.tree.pinned_block_index_size() as u64),
+                    )
+                });
+
         FjallTelemetrySnapshot {
+            pinned_filter_bytes,
+            pinned_index_bytes,
             block_cache_bytes: self.db.cache_size(),
             block_cache_capacity_bytes: self.db.cache_capacity(),
             write_buffer_bytes: self.db.write_buffer_size(),
@@ -500,6 +520,8 @@ impl FjallStore {
             address_delta_sealed_memtables,
             header_index_segments,
             header_index_sealed_memtables,
+            height_index_segments,
+            height_index_sealed_memtables,
         }
     }
 
@@ -747,6 +769,9 @@ mod tests {
             // Legacy pinning depends on the table level, which compaction can change.
             for upgraded in [false, true] {
                 let store = FjallStore::open(&dir).unwrap();
+                let snapshot = store.telemetry_snapshot();
+                let mut filters = 0;
+                let mut indexes = 0;
                 for column in columns {
                     let expected = if legacy {
                         KeyspaceCreateOptions::default()
@@ -764,6 +789,12 @@ mod tests {
                     );
                     assert!(ks.tree.table_count() > 0);
                     assert!(ks.tree.filter_size() > 0);
+                    filters += ks.tree.pinned_filter_size() as u64;
+                    indexes += ks.tree.pinned_block_index_size() as u64;
+                    if column == Column::HeightIndex {
+                        assert_eq!(snapshot.height_index_segments, ks.table_count() as u64);
+                        assert_eq!(snapshot.height_index_sealed_memtables, 0);
+                    }
                     if !legacy {
                         assert!(ks.tree.pinned_filter_size() > 0);
                         assert!(ks.tree.pinned_block_index_size() > 0);
@@ -781,6 +812,8 @@ mod tests {
                         ks.rotate_memtable_and_wait().unwrap();
                     }
                 }
+                assert_eq!(snapshot.pinned_filter_bytes, filters);
+                assert_eq!(snapshot.pinned_index_bytes, indexes);
             }
             std::fs::remove_dir_all(dir).unwrap();
         }

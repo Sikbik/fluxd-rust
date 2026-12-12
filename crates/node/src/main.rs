@@ -9649,7 +9649,15 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 let progress = run_blocking_inline(|| chainstate.store().trim_idle_memtables())
                     .map_err(|err| err.to_string())?;
                 if quiet_tip.trim_after_flush(progress) && !ibd_memory_dirty {
+                    let before = stats::process_rss_bytes();
                     trim_process_memory();
+                    if let (Some(before), Some(after)) = (before, stats::process_rss_bytes()) {
+                        log_info!(
+                            "Idle database flush completed. RSS before trim {:.1} MiB, after {:.1} MiB",
+                            before as f64 / (1024.0 * 1024.0),
+                            after as f64 / (1024.0 * 1024.0),
+                        );
+                    }
                 }
             }
             if ibd_memory_dirty && should_trim {

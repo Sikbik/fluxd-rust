@@ -157,6 +157,8 @@ out = {
   "db": {
     "block_cache_bytes": num(b, "db_block_cache_bytes", None),
     "block_cache_capacity_bytes": num(b, "db_block_cache_capacity_bytes", None),
+    "pinned_filter_bytes": num(b, "db_pinned_filter_bytes", None),
+    "pinned_index_bytes": num(b, "db_pinned_index_bytes", None),
     "write_buffer_bytes": num(b, "db_write_buffer_bytes", None),
     "max_write_buffer_bytes": num(b, "db_max_write_buffer_bytes", None),
     "active_compactions": num(b, "db_active_compactions", None),
@@ -212,6 +214,10 @@ cache = out["db"]["block_cache_bytes"]
 capacity = out["db"]["block_cache_capacity_bytes"]
 if cache is not None and capacity is not None:
   print(f"db block_cache={int(cache)}/{int(capacity)} bytes")
+filters = out["db"]["pinned_filter_bytes"]
+indexes = out["db"]["pinned_index_bytes"]
+if filters is not None and indexes is not None:
+  print(f"db pinned_filters={int(filters)} bytes pinned_indexes={int(indexes)} bytes")
 
 max_wb = out["db"]["max_write_buffer_bytes"]
 cur_wb = out["db"]["write_buffer_bytes"]

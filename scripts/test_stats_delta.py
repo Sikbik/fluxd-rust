@@ -37,14 +37,22 @@ fi
             )
 
     def test_latest_cache_sample_and_legacy_dashboard(self):
-        fields = {"db_block_cache_bytes": 42, "db_block_cache_capacity_bytes": 64}
+        fields = {"db_block_cache_bytes": 42, "db_block_cache_capacity_bytes": 64,
+                  "db_pinned_filter_bytes": 17, "db_pinned_index_bytes": 31}
         result = json.loads(self.sample(fields, "--json"))["db"]
         self.assertEqual((result["block_cache_bytes"], result["block_cache_capacity_bytes"]), (42, 64))
-        self.assertIn("block_cache=42/64 bytes", self.sample(fields))
+        self.assertEqual((result["pinned_filter_bytes"], result["pinned_index_bytes"]), (17, 31))
+        text = self.sample(fields)
+        self.assertIn("block_cache=42/64 bytes", text)
+        self.assertIn("pinned_filters=17 bytes pinned_indexes=31 bytes", text)
         legacy = json.loads(self.sample({}, "--json"))["db"]
         self.assertIsNone(legacy["block_cache_bytes"])
         self.assertIsNone(legacy["block_cache_capacity_bytes"])
-        self.assertNotIn("block_cache=", self.sample({}))
+        self.assertIsNone(legacy["pinned_filter_bytes"])
+        self.assertIsNone(legacy["pinned_index_bytes"])
+        text = self.sample({})
+        self.assertNotIn("block_cache=", text)
+        self.assertNotIn("pinned_filters=", text)
 
 
 if __name__ == "__main__":

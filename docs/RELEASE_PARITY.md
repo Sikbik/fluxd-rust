@@ -1,5 +1,6 @@
 # Release parity checks
 
+The regular test job checks the comparison script and dashboard metrics.
 The existing CI release build checks wallet restore and C++ UTXO commitment
 vectors on pushes to main, pull requests to main and manual CI runs.
 The draft release waits for one Linux job to check the packaged daemon against

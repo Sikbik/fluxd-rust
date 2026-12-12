@@ -20,7 +20,7 @@ Mitigations:
 - Increase `--inflight-per-peer` if requests are underutilized.
 - Pin known-good header peers with `--header-peer`.
 - Temporarily set `--header-lead 0` to remove the cap during initial bootstrap.
-- Consider `--profile high` on large hosts (applies a throughput-oriented preset).
+- Consider `--profile fast` on large hosts to increase the cache and worker budgets.
 
 ## Blocks are far behind headers
 
@@ -35,7 +35,7 @@ Mitigations:
 - Increase `--block-peers` and `--getdata-batch`.
 - Increase `--verify-workers` or `--verify-queue`.
 - Ensure storage is not I/O bound (monitor disk and CPU).
-- Consider `--profile high` on large hosts (applies a throughput-oriented preset).
+- Consider `--profile fast` on large hosts to increase the cache and worker budgets.
 
 ## Sync stalls at a specific height
 
@@ -186,7 +186,7 @@ A known-good mainnet sync configuration is:
 
 ```bash
 ./target/release/fluxd --network mainnet --backend fjall --data-dir ./data --fetch-params \
-  --profile high
+  --profile fast
 ```
 
 ## Sync stalls with peers connected (no network progress)
@@ -218,7 +218,7 @@ Mitigations:
 - Reduce Fjall memory usage via `--db-cache-mb`, `--db-write-buffer-mb`,
   and `--db-memtable-mb`.
 - Reduce worker counts for validation.
-- Use `--profile low` as a baseline for constrained hosts.
+- Use `--profile low-ram` as a baseline for constrained hosts.
 
 ## Dashboard not reachable
 

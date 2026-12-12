@@ -149,8 +149,14 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
         })
     };
 
-    let fjall = store.fjall_telemetry_snapshot().map(|snapshot| {
+    let fjall = fjall_snapshot.map(|snapshot| {
         json!({
+            "block_cache_bytes": snapshot.block_cache_bytes,
+            "block_cache_capacity_bytes": snapshot.block_cache_capacity_bytes,
+            "pinned_filter_bytes": snapshot.pinned_filter_bytes,
+            "pinned_index_bytes": snapshot.pinned_index_bytes,
+            "height_index_segments": snapshot.height_index_segments,
+            "height_index_sealed_memtables": snapshot.height_index_sealed_memtables,
             "write_buffer_bytes": snapshot.write_buffer_bytes,
             "max_write_buffer_bytes": snapshot.max_write_buffer_bytes,
             "journal_count": snapshot.journal_count,
