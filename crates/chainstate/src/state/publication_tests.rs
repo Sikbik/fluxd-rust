@@ -10,6 +10,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 #[derive(Debug, PartialEq)]
 enum Pause {
     Read(Column),
+    SpendRead,
     Scanned(Column),
     Written,
     Snapshot,
@@ -79,6 +80,9 @@ impl KeyValueStore for TestStore {
         }
         let value = self.inner.get(column, key)?;
         self.checkpoint(Pause::Read(column));
+        if column == Column::Utxo && key == outpoint_key_bytes(&outpoint()).as_bytes() {
+            self.checkpoint(Pause::SpendRead);
+        }
         Ok(value)
     }
 
@@ -937,6 +941,37 @@ fn prefetch_reprobes_spends_after_publication_during_bip30() {
             Some(coin(4))
         );
     }
+}
+
+#[test]
+fn generation_is_checked_after_parallel_spend_reads_finish() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let txs = probe_txs(16, 8);
+    let ids = [[1; 32], [2; 32]];
+    let key = outpoint_key_bytes(&outpoint());
+    cs.store()
+        .put(Column::Utxo, key.as_bytes(), &coin(3).encode())
+        .unwrap();
+    let mut update = WriteBatch::new();
+    cs.utxos.put(&mut update, &outpoint(), &coin(4));
+    // A single Rayon worker finishes the left-hand BIP30 checks before
+    // the cold spend read pauses on the old value in the right-hand job.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let reads = cs
+        .store()
+        .during(
+            Pause::SpendRead,
+            || pool.install(|| cs.prefetch_utxos(&txs, &ids, 8, &mut UtxoCacheStats::default())),
+            || {
+                assert!(cs.store().utxo_reads.load(AtomicOrdering::Relaxed) > 16);
+                cs.commit_batch(update).unwrap();
+            },
+        )
+        .unwrap();
+    assert_eq!(reads.spends[&key], Some(coin(4)));
 }
 
 #[test]

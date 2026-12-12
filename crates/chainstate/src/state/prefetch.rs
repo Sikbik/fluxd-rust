@@ -84,7 +84,7 @@ impl<S: KeyValueStore> ChainState<S> {
             }
             Ok(())
         };
-        let check_outputs = || -> Result<u64, ChainStateError> {
+        let check_outputs = || -> Result<(), ChainStateError> {
             if outputs.len() >= BIP30_PARALLEL_THRESHOLD {
                 outputs.par_iter().try_for_each(check_output)?;
             } else {
@@ -94,30 +94,39 @@ impl<S: KeyValueStore> ChainState<S> {
             if estimated_inputs != 0 {
                 self.store.check_health()?;
             }
-            Ok(self.generation())
+            Ok(())
         };
         // Share one Rayon dispatch when both sets are large. Never let an
         // input error outrank BIP 30 or escape from a superseded generation.
         if outputs.len() >= BIP30_PARALLEL_THRESHOLD
             && probes.misses.len() >= SPEND_PARALLEL_THRESHOLD
         {
-            let (checked_at, reads) = rayon::join(check_outputs, || {
-                self.fetch_spends(generation, probes, stats)
+            let (checked, reads) = rayon::join(check_outputs, || {
+                self.fetch_spends(generation, probes, stats, true)
             });
-            if checked_at? == generation {
+            checked?;
+            // The spend worker can outlive the BIP30 worker. Only trust its
+            // result if the whole join finished in the observed generation.
+            if self.generation() == generation {
                 return reads;
             }
         } else {
-            let checked_at = check_outputs()?;
-            if estimated_inputs == 0 || checked_at == generation {
-                return self.fetch_spends(generation, probes, stats);
+            check_outputs()?;
+            if estimated_inputs == 0 || self.generation() == generation {
+                let reads = self.fetch_spends(generation, probes, stats, true);
+                if estimated_inputs == 0 || self.generation() == generation {
+                    return reads;
+                }
             }
         }
 
-        let (generation, mut cache) = self.published_cache(&self.utxo_cache)?;
-        let probes = probe_spends(&mut cache);
-        drop(cache);
-        self.fetch_spends(generation, probes, stats)
+        // Bound retries during continuous publication. Do not dispatch to
+        // Rayon while holding the writer or hold a cache mutex over I/O.
+        let _writer = consensus_lock(&self.commit_lock);
+        self.store.check_health()?;
+        let generation = self.generation();
+        let probes = probe_spends(&mut consensus_lock(&self.utxo_cache));
+        self.fetch_spends(generation, probes, stats, false)
     }
 
     fn fetch_spends(
@@ -125,6 +134,7 @@ impl<S: KeyValueStore> ChainState<S> {
         generation: u64,
         probes: SpendProbes,
         stats: &mut UtxoCacheStats,
+        parallel: bool,
     ) -> Result<BlockUtxos, ChainStateError> {
         let SpendProbes { hits, misses } = probes;
         stats.hits = hits.len() as u64;
@@ -148,7 +158,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 .transpose()?;
             Ok((*key, entry))
         };
-        if misses.len() >= SPEND_PARALLEL_THRESHOLD {
+        if parallel && misses.len() >= SPEND_PARALLEL_THRESHOLD {
             let fetched = misses.par_iter().map(read).collect::<Result<Vec<_>, _>>()?;
             spends.extend(fetched);
         } else {
