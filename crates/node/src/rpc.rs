@@ -28,7 +28,6 @@ use tokio::time::{timeout, timeout_at, Instant as TokioInstant};
 use transparent::address::TransparentAddress;
 use zcash_note_encryption::{EphemeralKeyBytes, ShieldedOutput, ENC_CIPHERTEXT_SIZE};
 use zcash_primitives::transaction::builder::{BuildConfig, Builder as ZcashTxBuilder};
-use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::consensus::{BlockHeight, NetworkType, NetworkUpgrade, Parameters};
 use zcash_protocol::memo::MemoBytes;
 use zcash_protocol::value::Zatoshis;
@@ -9593,83 +9592,6 @@ impl Parameters for FluxZcashParams {
     }
 }
 
-struct LocalTxProverState {
-    network: Network,
-    params_dir: PathBuf,
-    prover: Arc<LocalTxProver>,
-}
-
-static LOCAL_TX_PROVER_STATE: OnceLock<Result<LocalTxProverState, String>> = OnceLock::new();
-
-fn local_tx_prover(params_dir: &Path, network: Network) -> Result<Arc<LocalTxProver>, RpcError> {
-    let state = LOCAL_TX_PROVER_STATE.get_or_init(|| {
-        let params_dir = params_dir.to_path_buf();
-        let (spend_path, output_path) = sapling_param_paths(&params_dir, network)?;
-        let prover = std::panic::catch_unwind(|| LocalTxProver::new(&spend_path, &output_path))
-            .map_err(|_| "failed to parse Sapling proving parameters".to_string())?;
-        Ok(LocalTxProverState {
-            network,
-            params_dir,
-            prover: Arc::new(prover),
-        })
-    });
-
-    match state {
-        Ok(state) => {
-            if state.network != network || state.params_dir != params_dir {
-                return Err(RpcError::new(
-                    RPC_INTERNAL_ERROR,
-                    "shielded prover initialized with different network/params-dir",
-                ));
-            }
-            Ok(Arc::clone(&state.prover))
-        }
-        Err(err) => Err(RpcError::new(RPC_WALLET_ERROR, err.clone())),
-    }
-}
-
-fn sapling_param_paths(params_dir: &Path, network: Network) -> Result<(PathBuf, PathBuf), String> {
-    const SAPLING_SPEND: &str = "sapling-spend.params";
-    const SAPLING_OUTPUT: &str = "sapling-output.params";
-    const SAPLING_SPEND_TESTNET: &str = "sapling-spend-testnet.params";
-    const SAPLING_OUTPUT_TESTNET: &str = "sapling-output-testnet.params";
-
-    let (spend_primary, output_primary, spend_fallback, output_fallback) = match network {
-        Network::Testnet => (
-            SAPLING_SPEND_TESTNET,
-            SAPLING_OUTPUT_TESTNET,
-            Some(SAPLING_SPEND),
-            Some(SAPLING_OUTPUT),
-        ),
-        _ => (SAPLING_SPEND, SAPLING_OUTPUT, None, None),
-    };
-
-    fn pick(params_dir: &Path, primary: &str, fallback: Option<&str>) -> Option<PathBuf> {
-        let primary_path = params_dir.join(primary);
-        if primary_path.exists() {
-            return Some(primary_path);
-        }
-        let fallback = fallback?;
-        let fallback_path = params_dir.join(fallback);
-        fallback_path.exists().then_some(fallback_path)
-    }
-
-    let spend = pick(params_dir, spend_primary, spend_fallback).ok_or_else(|| {
-        format!(
-            "missing Sapling spend parameters ({spend_primary}) in {} (run with --fetch-params)",
-            params_dir.display()
-        )
-    })?;
-    let output = pick(params_dir, output_primary, output_fallback).ok_or_else(|| {
-        format!(
-            "missing Sapling output parameters ({output_primary}) in {} (run with --fetch-params)",
-            params_dir.display()
-        )
-    })?;
-
-    Ok((spend, output))
-}
-
 fn sprout_param_path(params_dir: &Path, network: Network) -> Result<PathBuf, String> {
     const SPROUT_GROTH16: &str = "sprout-groth16.params";
     const SPROUT_GROTH16_TESTNET: &str = "sprout-groth16-testnet.params";
@@ -10160,7 +10082,8 @@ fn zsendmany_execute<S: fluxd_storage::KeyValueStore>(
             .map_err(|err| RpcError::new(RPC_TRANSACTION_REJECTED, err.to_string()))?;
     }
 
-    let prover = local_tx_prover(params_dir, chain_params.network)?;
+    let prover = fluxd_shielded::sapling_prover(params_dir, chain_params.network)
+        .map_err(|err| RpcError::new(RPC_WALLET_ERROR, err.to_string()))?;
     let fee_u64 =
         u64::try_from(fee).map_err(|_| RpcError::new(RPC_INVALID_PARAMETER, "fee out of range"))?;
     let fee_value = Zatoshis::from_u64(fee_u64)
@@ -10174,8 +10097,8 @@ fn zsendmany_execute<S: fluxd_storage::KeyValueStore>(
             &sapling_extsks,
             &[],
             rand::rngs::OsRng,
-            prover.as_ref(),
-            prover.as_ref(),
+            &prover.spend,
+            &prover.output,
             &fee_rule,
         )
         .map_err(|err| RpcError::new(RPC_TRANSACTION_REJECTED, err.to_string()))?;
@@ -34500,7 +34423,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "requires the public Sapling parameters, see scripts/test_sapling_spend.sh"]
     fn zsendmany_spends_sapling_note_to_transparent_output() {
         let (chainstate, params, data_dir, _taddr, coinbase_txid, coinbase_vout) =
             setup_testnet_chain_with_p2pkh_utxo();
@@ -34690,7 +34613,18 @@ mod tests {
         let mempool_metrics = MempoolMetrics::default();
         let fee_estimator = Mutex::new(FeeEstimator::new(1024));
         let (tx_announce, _rx) = tokio::sync::broadcast::channel(16);
-        let params_dir = fluxd_shielded::default_params_dir();
+        let params_dir = std::env::var_os("FLUXD_PARAMS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(fluxd_shielded::default_params_dir);
+        // Only the synthetic funding block skips proof checks. Validate the
+        // actual wallet spend against the node's embedded verification keys.
+        let flags = ValidationFlags {
+            check_shielded: true,
+            shielded_params: Some(Arc::new(
+                fluxd_shielded::load_embedded_params().expect("embedded keys"),
+            )),
+            ..flags
+        };
 
         let script_pubkey = p2pkh_script([0x22u8; 20]);
         let address =

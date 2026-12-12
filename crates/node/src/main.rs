@@ -64,6 +64,7 @@ mod peer_book;
 mod pon_minter;
 pub mod pq_timelock;
 pub mod pq_vault;
+mod proving;
 mod reorg;
 mod rpc;
 mod secondary_indexes;
@@ -125,8 +126,7 @@ use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
 use fluxd_primitives::{address_to_script_pubkey, AddressError};
 use fluxd_shielded::{
-    default_params_dir, fetch_params, load_params, load_proving_params, verify_transaction,
-    ShieldedError, ShieldedParams,
+    default_params_dir, load_params, verify_transaction, ShieldedError, ShieldedParams,
 };
 use fluxd_storage::fjall::{FjallOptions, FjallStore};
 use fluxd_storage::memory::MemoryStore;
@@ -3529,26 +3529,8 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
+    proving::prepare(&config, fluxd_shielded::fetch_params)?;
     let params_start = Instant::now();
-    if config.fetch_params && !config.no_fetch_params {
-        if active_proxy.is_some() {
-            // In Tor/proxy privacy mode, never issue clearnet HTTPS downloads for shielded proving params.
-            // If proving params are already present and verified locally, proceed cleanly.
-            if let Err(ShieldedError::MissingParams(_)) =
-                load_proving_params(&config.params_dir, config.network)
-            {
-                return Err(format!(
-                    "Shielded proving parameters are missing in {}, and clearnet download (--fetch-params) is disabled in Tor/proxy privacy mode.\n\
-                     Pre-fetch params offline before starting with --tor/--proxy (e.g., copy sapling-spend.params, sapling-output.params, sprout-groth16.params into {}).",
-                    config.params_dir.display(),
-                    config.params_dir.display()
-                ));
-            }
-        } else {
-            log_info!("Startup: --fetch-params enabled; downloading shielded proving params");
-            fetch_params(&config.params_dir, config.network).map_err(|err| err.to_string())?;
-        }
-    }
     // Consensus proof verification always uses compiled-in embedded verifying keys.
     let shielded_params =
         load_params(&config.params_dir, config.network).map_err(|err| err.to_string())?;

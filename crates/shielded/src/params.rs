@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use bellman::groth16::{prepare_verifying_key, PreparedVerifyingKey, VerifyingKey};
@@ -9,26 +9,41 @@ use sha2::{Digest, Sha256};
 
 use crate::{ShieldedError, ShieldedParams};
 
+mod sapling;
+pub use sapling::{sapling_prover, SaplingProver};
+
 const PARAMS_BASE_URL: &str = "https://images.runonflux.io/fluxd/chain-params";
 
-const SAPLING_SPEND_NAME: &str = "sapling-spend.params";
-const SAPLING_OUTPUT_NAME: &str = "sapling-output.params";
-const SPROUT_GROTH16_NAME: &str = "sprout-groth16.params";
+#[derive(Clone, Copy)]
+struct ProvingFile {
+    name: &'static str,
+    testnet_name: &'static str,
+    label: &'static str,
+    bytes: u64,
+    sha256: &'static str,
+}
 
-const SAPLING_SPEND_TESTNET_NAME: &str = "sapling-spend-testnet.params";
-const SAPLING_OUTPUT_TESTNET_NAME: &str = "sapling-output-testnet.params";
-const SPROUT_GROTH16_TESTNET_NAME: &str = "sprout-groth16-testnet.params";
-
-const SAPLING_SPEND_SHA256: &str =
-    "8e48ffd23abb3a5fd9c5589204f32d9c31285a04b78096ba40a79b75677efc13";
-const SAPLING_OUTPUT_SHA256: &str =
-    "2f0ebbcbb9bb0bcffe95a397e7eba89c29eb4dde6191c339db88570e3f3fb0e4";
-const SPROUT_GROTH16_SHA256: &str =
-    "b685d700c60328498fbde589c8c7c484c722b788b265b72af448a5bf0ee55b50";
-
-const SAPLING_SPEND_BYTES: u64 = 47_958_396;
-const SAPLING_OUTPUT_BYTES: u64 = 3_592_860;
-const SPROUT_GROTH16_BYTES: u64 = 725_523_612;
+const SAPLING_SPEND: ProvingFile = ProvingFile {
+    name: "sapling-spend.params",
+    testnet_name: "sapling-spend-testnet.params",
+    label: "sapling spend",
+    bytes: 47_958_396,
+    sha256: "8e48ffd23abb3a5fd9c5589204f32d9c31285a04b78096ba40a79b75677efc13",
+};
+const SAPLING_OUTPUT: ProvingFile = ProvingFile {
+    name: "sapling-output.params",
+    testnet_name: "sapling-output-testnet.params",
+    label: "sapling output",
+    bytes: 3_592_860,
+    sha256: "2f0ebbcbb9bb0bcffe95a397e7eba89c29eb4dde6191c339db88570e3f3fb0e4",
+};
+const SPROUT_GROTH16: ProvingFile = ProvingFile {
+    name: "sprout-groth16.params",
+    testnet_name: "sprout-groth16-testnet.params",
+    label: "sprout groth16",
+    bytes: 725_523_612,
+    sha256: "b685d700c60328498fbde589c8c7c484c722b788b265b72af448a5bf0ee55b50",
+};
 
 const SAPLING_SPEND_IC_LEN: usize = 8;
 const SAPLING_OUTPUT_IC_LEN: usize = 6;
@@ -110,42 +125,120 @@ pub fn load_proving_params(
     params_dir: &Path,
     network: Network,
 ) -> Result<ParamPaths, ShieldedError> {
-    let paths = resolve_param_paths(params_dir, network)?;
-    verify_proving_file(
-        &paths.spend,
-        SAPLING_SPEND_BYTES,
-        SAPLING_SPEND_SHA256,
-        "sapling spend",
-    )?;
-    verify_proving_file(
-        &paths.output,
-        SAPLING_OUTPUT_BYTES,
-        SAPLING_OUTPUT_SHA256,
-        "sapling output",
-    )?;
-    verify_proving_file(
-        &paths.sprout,
-        SPROUT_GROTH16_BYTES,
-        SPROUT_GROTH16_SHA256,
-        "sprout groth16",
-    )?;
-    Ok(paths)
+    let (spend, output) = sapling_paths(params_dir, network)?;
+    SAPLING_SPEND.verify(&spend)?;
+    SAPLING_OUTPUT.verify(&output)?;
+    let sprout = SPROUT_GROTH16.resolve(params_dir, network)?;
+    SPROUT_GROTH16.verify(&sprout)?;
+    Ok(ParamPaths {
+        spend,
+        output,
+        sprout,
+    })
 }
 
-fn verify_proving_file(
-    path: &Path,
-    expected_bytes: u64,
-    expected_sha256: &str,
-    label: &str,
-) -> Result<(), ShieldedError> {
-    let actual_size = fs::metadata(path)?.len();
-    if actual_size != expected_bytes {
-        return Err(ShieldedError::InvalidParams(format!(
-            "{label} parameter file size mismatch for {} (expected {expected_bytes} bytes, got {actual_size})",
-            path.display()
-        )));
+fn sapling_paths(dir: &Path, network: Network) -> Result<(PathBuf, PathBuf), ShieldedError> {
+    Ok((
+        SAPLING_SPEND.resolve(dir, network)?,
+        SAPLING_OUTPUT.resolve(dir, network)?,
+    ))
+}
+
+impl ProvingFile {
+    fn primary(self, network: Network) -> &'static str {
+        if network == Network::Testnet {
+            self.testnet_name
+        } else {
+            self.name
+        }
     }
-    verify_sha256(path, expected_sha256)
+
+    fn resolve(self, dir: &Path, network: Network) -> Result<PathBuf, ShieldedError> {
+        let primary = self.primary(network);
+        let path = dir.join(primary);
+        // Only an absent testnet file permits fallback. A broken link or an
+        // inaccessible primary must surface its own error.
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        if primary != self.name {
+            let fallback = dir.join(self.name);
+            if fallback.try_exists()? {
+                return Ok(fallback);
+            }
+        }
+        Err(ShieldedError::MissingParams(format!(
+            "missing {} parameters ({primary}) in {}",
+            self.label,
+            dir.display()
+        )))
+    }
+
+    fn check_size(self, path: &Path) -> Result<fs::Metadata, ShieldedError> {
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() || metadata.len() != self.bytes {
+            return Err(ShieldedError::InvalidParams(format!(
+                "{} parameter file size mismatch for {} (expected {} bytes, got {})",
+                self.label,
+                path.display(),
+                self.bytes,
+                metadata.len()
+            )));
+        }
+        Ok(metadata)
+    }
+
+    fn verify(self, path: &Path) -> Result<(), ShieldedError> {
+        self.read_verified(path, |_| Ok(()))
+    }
+
+    // Hash exactly the bytes supplied to the fallible decoder, including the
+    // trailing transcript it leaves unread. Never reopen a checked path to
+    // decode it or retain a second, serialized copy of the proving keys.
+    fn read_verified<T>(
+        self,
+        path: &Path,
+        decode: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+    ) -> Result<T, ShieldedError> {
+        self.check_size(path)?;
+        let mut source = HashReader {
+            file: File::open(path)?.take(self.bytes + 1),
+            hash: Sha256::new(),
+        };
+        let value = decode(&mut BufReader::with_capacity(64 * 1024, &mut source));
+        io::copy(&mut source, &mut io::sink())?;
+        if source.file.limit() != 1 {
+            return Err(ShieldedError::InvalidParams(format!(
+                "{} parameter file changed size while reading {}",
+                self.label,
+                path.display()
+            )));
+        }
+        let actual = hex_lower(&source.hash.finalize());
+        if actual != self.sha256 {
+            return Err(ShieldedError::InvalidParams(format!(
+                "sha256 mismatch for {} (expected {}, got {actual})",
+                path.display(),
+                self.sha256
+            )));
+        }
+        value.map_err(ShieldedError::Io)
+    }
+}
+
+struct HashReader {
+    file: io::Take<File>,
+    hash: Sha256,
+}
+
+impl Read for HashReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
 }
 
 fn read_verifying_key_from_reader<R: Read>(
@@ -167,80 +260,21 @@ fn read_verifying_key_from_reader<R: Read>(
 
 pub fn fetch_params(params_dir: &Path, network: Network) -> Result<(), ShieldedError> {
     fs::create_dir_all(params_dir)?;
-
-    let (spend_name, output_name, sprout_name) = match network {
-        Network::Testnet => (
-            SAPLING_SPEND_TESTNET_NAME,
-            SAPLING_OUTPUT_TESTNET_NAME,
-            SPROUT_GROTH16_TESTNET_NAME,
-        ),
-        _ => (SAPLING_SPEND_NAME, SAPLING_OUTPUT_NAME, SPROUT_GROTH16_NAME),
-    };
-
-    download_param(params_dir, spend_name, SAPLING_SPEND_SHA256)?;
-    download_param(params_dir, output_name, SAPLING_OUTPUT_SHA256)?;
-    download_param(params_dir, sprout_name, SPROUT_GROTH16_SHA256)?;
-
-    Ok(())
-}
-
-fn resolve_param_paths(params_dir: &Path, network: Network) -> Result<ParamPaths, ShieldedError> {
-    let (spend_primary, output_primary, sprout_primary) = match network {
-        Network::Testnet => (
-            SAPLING_SPEND_TESTNET_NAME,
-            SAPLING_OUTPUT_TESTNET_NAME,
-            SPROUT_GROTH16_TESTNET_NAME,
-        ),
-        _ => (SAPLING_SPEND_NAME, SAPLING_OUTPUT_NAME, SPROUT_GROTH16_NAME),
-    };
-
-    let spend = pick_param(params_dir, spend_primary, Some(SAPLING_SPEND_NAME))?;
-    let output = pick_param(params_dir, output_primary, Some(SAPLING_OUTPUT_NAME))?;
-    let sprout = pick_param(params_dir, sprout_primary, Some(SPROUT_GROTH16_NAME))?;
-
-    Ok(ParamPaths {
-        spend,
-        output,
-        sprout,
-    })
-}
-
-fn pick_param(
-    params_dir: &Path,
-    primary: &str,
-    fallback: Option<&str>,
-) -> Result<PathBuf, ShieldedError> {
-    let primary_path = params_dir.join(primary);
-    if primary_path.exists() {
-        return Ok(primary_path);
-    }
-    if let Some(fallback) = fallback {
-        let fallback_path = params_dir.join(fallback);
-        if fallback_path.exists() {
-            return Ok(fallback_path);
+    for param in [SAPLING_SPEND, SAPLING_OUTPUT, SPROUT_GROTH16] {
+        match param
+            .resolve(params_dir, network)
+            .and_then(|path| param.verify(&path))
+        {
+            Ok(()) => continue,
+            Err(ShieldedError::MissingParams(_) | ShieldedError::InvalidParams(_)) => {}
+            Err(err) => return Err(err),
         }
+        let name = param.primary(network);
+        let tmp = params_dir.join(format!("{name}.dl"));
+        download_parts(name, &tmp)?;
+        param.verify(&tmp)?;
+        fs::rename(&tmp, params_dir.join(name))?;
     }
-
-    Err(ShieldedError::MissingParams(format!(
-        "missing shielded params: expected {primary} in {} (run fetch-params)",
-        params_dir.display()
-    )))
-}
-
-fn download_param(
-    params_dir: &Path,
-    name: &str,
-    expected_sha256: &str,
-) -> Result<(), ShieldedError> {
-    let dest = params_dir.join(name);
-    if dest.exists() && verify_sha256(&dest, expected_sha256).is_ok() {
-        return Ok(());
-    }
-
-    let tmp = params_dir.join(format!("{name}.dl"));
-    download_parts(name, &tmp)?;
-    verify_sha256(&tmp, expected_sha256)?;
-    fs::rename(&tmp, &dest)?;
     Ok(())
 }
 
@@ -266,27 +300,6 @@ fn download_into(url: &str, writer: &mut impl Write) -> Result<(), ShieldedError
         )));
     }
     io::copy(&mut response, writer)?;
-    Ok(())
-}
-
-fn verify_sha256(path: &Path, expected: &str) -> Result<(), ShieldedError> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
-    let actual = hex_lower(&hasher.finalize());
-    if actual != expected {
-        return Err(ShieldedError::InvalidParams(format!(
-            "sha256 mismatch for {} (expected {expected}, got {actual})",
-            path.display()
-        )));
-    }
     Ok(())
 }
 
@@ -356,11 +369,8 @@ mod tests {
         fs::create_dir_all(&dir).expect("create temp params dir");
 
         // Write deliberately corrupted parameter files + spoofed .sha256 markers.
-        for (name, sha) in [
-            (SAPLING_SPEND_NAME, SAPLING_SPEND_SHA256),
-            (SAPLING_OUTPUT_NAME, SAPLING_OUTPUT_SHA256),
-            (SPROUT_GROTH16_NAME, SPROUT_GROTH16_SHA256),
-        ] {
+        for param in [SAPLING_SPEND, SAPLING_OUTPUT, SPROUT_GROTH16] {
+            let (name, sha) = (param.name, param.sha256);
             let file_path = dir.join(name);
             fs::write(&file_path, b"corrupted-verifying-key-data").expect("write bogus param");
             fs::write(
