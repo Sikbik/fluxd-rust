@@ -83,9 +83,9 @@ Currently supported keys:
 - `torpassword` (optional `HASHEDPASSWORD` credential for Tor ControlPort authentication; prefer `torpasswordfile` or `SAFECOOKIE`)
 - `torcookie` (optional explicit path to Tor's `SAFECOOKIE` auth cookie file)
 - `allownonloopbackintor` (`1|0`; explicitly permits non-loopback `--dashboard-addr`, `--electrum-addr`, and `--esplora-addr` binds while `tor=1` or `proxy=` is active, default `0`)
-- `v2transport` (`1|0`; enables opportunistic v2 encrypted P2P transport using ephemeral compressed secp256k1 ECDH, HKDF-SHA256, and ChaCha20-Poly1305 AEAD framing, default `1`)
-- `v2only` (`1|0`; requires v2 encrypted P2P transport for all peers with no v1 cleartext fallback, default `0`)
-- `proxy` (`host:port`; explicit SOCKS5 proxy for all outbound P2P with RFC 1929 stream isolation; disables clearnet DNS seeds, external-IP gossip, remote SSP relay calls, and clearnet shielded param downloads)
+- `v2transport` (`1|0`; enables opportunistic Flux v2 encrypted P2P transport using ephemeral compressed secp256k1 ECDH, HKDF-SHA256, and ChaCha20-Poly1305 AEAD framing, default `1`)
+- `v2only` (`1|0`; requires Flux v2 encrypted P2P transport for all peers with no v1 cleartext fallback, default `0`)
+- `proxy` (`host:port`) routes outbound P2P through SOCKS5. A proxy accepting only unauthenticated connections gets a warning and no per-connection stream isolation. DNS seeds, external-IP gossip, remote SSP relay calls and direct proving parameter downloads stay disabled.
 - `explorer` / `insightexplorer` (`1|0`; enables `txindex`, `spentindex`, `addressindex`, `timestampindex`, and `blockfilterindex`)
 - `txindex`, `spentindex`, `addressindex`, `timestampindex` (`1|0`; optional secondary indexes, off by default)
 - `blockfilterindex` (`1|0|basic`; enables BIP 157/158 basic compact block filter index, advertises `NODE_COMPACT_FILTERS`, serves `getcfilters`/`getcfheaders`/`getcfcheckpt` over P2P, and enables `getblockfilter` RPC; off by default)
@@ -220,9 +220,9 @@ RPC defaults:
 - `--tor-password PASS` - Tor ControlPort `HASHEDPASSWORD` credential (optional; prefer `--tor-password-file` or `SAFECOOKIE` to avoid exposing credentials in process listings).
 - `--tor-cookie PATH` - explicit path to Tor's `SAFECOOKIE` authentication cookie file (optional).
 - `--allow-non-loopback-in-tor` - explicitly allow non-loopback `--dashboard-addr`, `--electrum-addr`, and `--esplora-addr` binds while `--tor` or `--proxy` is active (refused by default).
-- `--v2transport` / `--no-v2transport` - enable or disable opportunistic v2 encrypted P2P transport (default: enabled). Inspired by BIP 324, this transport uses ephemeral 33-byte compressed secp256k1 ECDH + RFC 5869 HKDF-SHA256 + forward-secret ChaCha20-Poly1305 AEAD packet framing (rekeying every 224 packets), with automatic v1 cleartext fallback for legacy Flux peers. Because ephemeral keys use standard compressed secp256k1 encoding rather than ElligatorSwift (planned as a future enhancement), it protects confidentiality and integrity against passive eavesdroppers but does not disguise traffic shape against active DPI; use `--tor` when traffic obfuscation is required.
-- `--v2-only` - require v2 encrypted P2P transport for all peers and refuse v1 cleartext fallback.
-- `--proxy IP:PORT` - explicit SOCKS5 proxy for all outbound P2P (fail-closed).
+- `--v2transport` / `--no-v2transport` toggle the experimental Flux v2 encrypted transport. It is enabled by default. The node tries encryption with peers advertising `FLUX_V2` (service bit 40) and permits plaintext v1 with legacy peers. The handshake uses 33-byte compressed secp256k1 keys, HKDF-SHA256 and Flux-specific ChaCha20-Poly1305 framing. It is incompatible with Bitcoin BIP 324. It neither hides traffic patterns nor authenticates a peer's identity.
+- `--v2-only` requires Flux v2 for all connections. This prevents cleartext fallback and excludes v1-only peers. Earlier releases advertised bit 11. It no longer signals support, so opportunistic connections to older versions can use v1. Peer RPCs report `transport_protocol_type` as `flux-v2` or `v1`. The `v2_session_id` field keeps its name.
+- `--proxy IP:PORT` routes outbound P2P through a SOCKS5 proxy. Generic proxies may select no authentication. The node warns in this case and the proxy can reuse a stream identity. Use `--tor` to require RFC 1929 stream isolation. Both modes refuse direct fallback.
 - `--addnode HOST[:PORT]` - add a manual peer (repeatable; can also be set via `flux.conf` `addnode=...`).
   On regtest without a proxy, an explicit loopback socket such as `127.0.0.1:29100` is a local connection only. It stays out of the public address book and address gossip.
 - `--maxconnections N` - maximum total peer connections (inbound + outbound) (default: 125).

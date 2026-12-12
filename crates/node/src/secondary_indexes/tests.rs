@@ -1,5 +1,5 @@
 use super::*;
-use crate::p2p::{PeerRegistry, NODE_COMPACT_FILTERS, NODE_NETWORK, NODE_P2P_V2};
+use crate::p2p::{PeerRegistry, NODE_COMPACT_FILTERS, NODE_FLUX_V2, NODE_NETWORK};
 use crate::tests::{build_coinbase_tx, connect_regtest_block, p2pkh_script};
 use crate::{
     ensure_genesis, ensure_secondary_index_versions, parse_args_from, rebuild_addressindex,
@@ -263,7 +263,7 @@ fn fjall_reset_is_durable_before_replay_and_preserves_unselected_coverage() {
 fn advertised_filter_service_follows_coverage_and_snapshot_restrictions() {
     let dir = tempfile::tempdir().unwrap();
     let chain = Arc::new(chain(Arc::new(Store::memory()), dir.path(), explorer()));
-    let base = NODE_NETWORK | NODE_P2P_V2;
+    let base = NODE_NETWORK | NODE_FLUX_V2;
     let registry = PeerRegistry::new_with_services(base | NODE_COMPACT_FILTERS);
     assert_eq!(registry.local_services(), base);
     registry.track_filter_index(&chain);

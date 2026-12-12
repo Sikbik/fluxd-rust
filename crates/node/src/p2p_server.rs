@@ -27,7 +27,7 @@ use crate::p2p::{
     parse_inv, parse_reject, parse_sendcmpct, CFCheckpt, CFHeaders, CFilter, Peer, PeerKind,
     BIP157_CFCHECKPT_INTERVAL, BIP157_FILTER_TYPE_BASIC, BIP157_MAX_CFHEADERS_RANGE,
     BIP157_MAX_CFILTERS_RANGE, MAX_CMPHEADERS_RESULTS, MSG_BLOCK, MSG_CMPCT_BLOCK, MSG_TX,
-    NODE_P2P_V2,
+    NODE_FLUX_V2,
 };
 use crate::peer_book::{canonical_ip, peer_netgroup, MisbehaviorOutcome, PeerNetgroup};
 use crate::stats::MempoolMetrics;
@@ -1216,7 +1216,7 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 let allowed = addr_limiter.allow(routable.len());
                 routable.truncate(allowed);
                 for &(addr, services) in &routable {
-                    if (services & NODE_P2P_V2) != 0 {
+                    if (services & NODE_FLUX_V2) != 0 {
                         peer.note_peer_v2_capable(addr);
                     }
                 }
@@ -1243,7 +1243,7 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 let allowed = addr_limiter.allow(routable.len());
                 routable.truncate(allowed);
                 for &(addr, services) in &routable {
-                    if (services & NODE_P2P_V2) != 0 {
+                    if (services & NODE_FLUX_V2) != 0 {
                         peer.note_peer_v2_capable(addr);
                     }
                 }

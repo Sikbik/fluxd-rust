@@ -20,7 +20,7 @@ use crate::p2p::{
     build_blocktxn_payload, build_cmpctblock_payload, build_headers_payload, build_inv_payload,
     parse_addr_with_services, parse_addrv2_full, parse_feefilter, parse_getblocktxn, parse_inv,
     parse_pong_nonce, parse_reject, parse_sendcmpct, InventoryVector, Peer, MSG_BLOCK,
-    MSG_CMPCT_BLOCK, MSG_TX, NODE_P2P_V2,
+    MSG_CMPCT_BLOCK, MSG_TX, NODE_FLUX_V2,
 };
 use crate::p2p_server::{
     default_tx_verify_concurrency, request_txids_limited, send_inv_tx_limited,
@@ -950,7 +950,7 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                 let allowed = addr_limiter.allow(routable.len());
                 routable.truncate(allowed);
                 for &(addr, services) in &routable {
-                    if (services & NODE_P2P_V2) != 0 {
+                    if (services & NODE_FLUX_V2) != 0 {
                         peer.note_peer_v2_capable(addr);
                     }
                 }
@@ -970,7 +970,7 @@ async fn handle_peer_message<S: KeyValueStore + Send + Sync + 'static>(
                 let allowed = addr_limiter.allow(routable.len());
                 routable.truncate(allowed);
                 for &(addr, services) in &routable {
-                    if (services & NODE_P2P_V2) != 0 {
+                    if (services & NODE_FLUX_V2) != 0 {
                         peer.note_peer_v2_capable(addr);
                     }
                 }

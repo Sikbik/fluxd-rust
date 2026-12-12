@@ -2435,7 +2435,7 @@ const EXPLORER_HTML: &str = r##"<!doctype html>
           <span class="pill cyan" id="netPill">--</span>
           <span class="pill amber" id="syncPill"><span class="dot"></span><span id="syncPillText">CONNECTING</span></span>
           <span class="pill" id="torPill">CLEARNET</span>
-          <span class="pill violet" id="bip324Pill">BIP324 0/0</span>
+          <span class="pill violet" id="fluxV2Pill">Flux v2 0/0</span>
         </div>
       </div>
 
@@ -2748,7 +2748,7 @@ const EXPLORER_HTML: &str = r##"<!doctype html>
 
         <div style="margin-top: 12px;">
           <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--muted);">
-            <span>P2P Transport Encryption (BIP 324 v2 vs v1)</span>
+            <span>P2P Transport Encryption (Flux v2 vs v1)</span>
             <span class="mono" id="transportSummary">0 v2 · 0 v1</span>
           </div>
           <div class="transport-bar"><div class="transport-v2" id="transportV2Bar"></div></div>
@@ -3234,7 +3234,7 @@ const EXPLORER_HTML: &str = r##"<!doctype html>
     let sumTx = 0;
 
     for (const p of list) {
-      if (p.transport_protocol_type === "v2") v2Count++;
+      if (p.transport_protocol_type === "flux-v2") v2Count++;
       else v1Count++;
       sumRx += Number(p.bytes_recv || 0);
       sumTx += Number(p.bytes_sent || 0);
@@ -3245,8 +3245,8 @@ const EXPLORER_HTML: &str = r##"<!doctype html>
     $("peerTotalPill").textContent = formatInt(total) + " TOTAL";
     $("peerV2Pill").textContent = formatInt(v2Count) + " V2";
     $("peerV1Pill").textContent = formatInt(v1Count) + " V1";
-    $("bip324Pill").textContent = "BIP324 " + v2Count + "/" + total;
-    $("bip324Pill").className = v2Count > 0 ? "pill violet" : "pill";
+    $("fluxV2Pill").textContent = "Flux v2 " + v2Count + "/" + total;
+    $("fluxV2Pill").className = v2Count > 0 ? "pill violet" : "pill";
 
     const v2Pct = total > 0 ? (v2Count / total) * 100 : 0;
     $("transportSummary").textContent = v2Count + " v2 (" + v2Pct.toFixed(0) + "%) · " + v1Count + " v1";
@@ -3280,8 +3280,8 @@ const EXPLORER_HTML: &str = r##"<!doctype html>
       tr.appendChild(el("td", "mono", String(p.kind || "-")));
 
       const tdProto = el("td");
-      const isV2 = p.transport_protocol_type === "v2";
-      tdProto.appendChild(el("span", isV2 ? "badge-mini badge-stratus" : "badge-mini", isV2 ? "v2" : "v1"));
+      const isV2 = p.transport_protocol_type === "flux-v2";
+      tdProto.appendChild(el("span", isV2 ? "badge-mini badge-stratus" : "badge-mini", isV2 ? "flux-v2" : "v1"));
       tr.appendChild(tdProto);
 
       tr.appendChild(el("td", "td-right num", formatInt(p.start_height)));

@@ -6786,9 +6786,9 @@ compdef _fluxd_rust fluxd-rust fluxd"#
                 ),
                 ("proxy", "Route outbound P2P through a SOCKS5 proxy"),
                 ("external-ip", "Public IP to advertise to P2P peers"),
-                ("v2transport", "Enable BIP 324 encrypted P2P transport"),
-                ("no-v2transport", "Disable BIP 324 encrypted P2P transport"),
-                ("v2-only", "Require BIP 324 encrypted P2P transport"),
+                ("v2transport", "Enable Flux v2 encrypted P2P transport"),
+                ("no-v2transport", "Disable Flux v2 encrypted P2P transport"),
+                ("v2-only", "Require Flux v2 encrypted P2P transport"),
             ] {
                 out.push_str(&format!("complete -c fluxd-rust -l '{flag}' -d '{desc}'\n"));
             }

@@ -1,19 +1,10 @@
-//! Opportunistic v2 Forward-Secret Encrypted P2P Transport Primitives (`FSChaCha20Poly1305`).
+//! Experimental Flux v2 transport primitives.
 //!
-//! Inspired by BIP 324, this pure-Rust transport layer uses ephemeral 33-byte compressed
-//! `secp256k1` ECDH + RFC 5869 HKDF-SHA256 + ChaCha20-Poly1305 AEAD framing:
-//! - Ephemeral compressed secp256k1 ECDH key agreement bound to network magic & ordered pubkey transcript
-//! - Independent directional session keys (`initiator -> responder` and `responder -> initiator`)
-//! - 32-byte `session_id` for out-of-band MITM verification
-//! - Encrypted 3-byte packet length header + header flags byte (supporting encrypted decoy packets)
-//! - Automatic forward-secret rekeying every `REKEY_INTERVAL = 224` packets (BIP 324 cadence)
-//! - Automatic zeroization of all key material and intermediate HMAC/ECDH buffers on `Drop`
-//!
-//! Note: The wire handshake transmits standard 33-byte compressed secp256k1 ephemeral public keys
-//! (`0x02`/`0x03` prefix) rather than ElligatorSwift encodings, so it provides opportunistic
-//! encryption and tamper resistance against passive eavesdroppers but not ElligatorSwift
-//! wire-indistinguishability against active DPI (ElligatorSwift framing is a planned future
-//! enhancement; operators requiring traffic obfuscation should use `--tor`).
+//! Flux v2 uses 33-byte compressed secp256k1 ECDH keys, HKDF-SHA256,
+//! ChaCha20-Poly1305 packets and a Flux-specific length mask and rekey
+//! schedule. It is inspired by BIP 324 but is wire-incompatible with it.
+//! A successful handshake encrypts traffic without authenticating peer identity.
+//! The existing transcript, wire tags and session keys are unchanged.
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
@@ -23,17 +14,18 @@ use secp256k1::ecdh::SharedSecret;
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use zeroize::{Zeroize, Zeroizing};
 
-/// BIP 324 service flag advertising v2 encrypted P2P transport support.
-pub const NODE_P2P_V2: u64 = 1 << 11;
+/// Flux-specific capability on the Flux network. Never advertise Bitcoin's
+/// NODE_P2P_V2 (bit 11) for this transport.
+pub const NODE_FLUX_V2: u64 = 1 << 40;
 /// Ephemeral compressed secp256k1 public key length on the wire.
 pub const PUBKEY_LEN: usize = 33;
-/// BIP 324 HKDF-derived garbage terminator length.
+/// Flux v2 HKDF-derived garbage terminator length.
 pub const GARBAGE_TERMINATOR_LEN: usize = 16;
-/// Maximum random garbage bytes allowed during the BIP 324 handshake (per spec).
+/// Maximum random garbage bytes allowed during the Flux v2 handshake.
 pub const MAX_GARBAGE_LEN: usize = 4095;
-/// BIP 324 forward-secret rekey interval (packets per key epoch).
+/// Flux v2 forward-secret rekey interval (packets per key epoch).
 pub const REKEY_INTERVAL: u64 = 224;
-/// Maximum payload bytes per BIP 324 packet (4 MiB message payload + 13-byte long command framing).
+/// Maximum payload bytes per Flux v2 packet (4 MiB message payload + 13-byte long command framing).
 pub const MAX_PACKET_PAYLOAD_LEN: usize = 4 * 1024 * 1024 + 13;
 /// Encrypted 3-byte length field size.
 pub const LENGTH_FIELD_LEN: usize = 3;
@@ -54,7 +46,7 @@ pub fn format_session_id_hex(session_id: &[u8; 32]) -> String {
     out
 }
 
-/// Formats a compact 8-byte (16-hex-char) prefix of a BIP 324 `session_id` for RPC/UI display.
+/// Formats a compact 8-byte (16-hex-char) prefix of a Flux v2 `session_id` for RPC/UI display.
 pub fn format_session_id_prefix(session_id: &[u8; 32]) -> String {
     let mut out = String::with_capacity(SESSION_ID_PREFIX_BYTES * 2);
     for byte in &session_id[..SESSION_ID_PREFIX_BYTES] {
@@ -210,7 +202,7 @@ impl FsPacketCipher {
         is_decoy: bool,
     ) -> Result<Vec<u8>, &'static str> {
         if payload.len() > MAX_PACKET_PAYLOAD_LEN {
-            return Err("BIP 324 packet payload exceeds max length");
+            return Err("Flux v2 packet payload exceeds max length");
         }
         let len_u32 = payload.len() as u32;
         let raw_len = [
@@ -244,7 +236,7 @@ impl FsPacketCipher {
                     aad: &full_aad,
                 },
             )
-            .map_err(|_| "BIP 324 AEAD encryption failed")?;
+            .map_err(|_| "Flux v2 AEAD encryption failed")?;
 
         let mut packet = Vec::with_capacity(LENGTH_FIELD_LEN + ciphertext.len());
         packet.extend_from_slice(&enc_len);
@@ -270,7 +262,7 @@ impl FsPacketCipher {
             | (((enc_len[1] ^ mask[1]) as usize) << 8)
             | (((enc_len[2] ^ mask[2]) as usize) << 16);
         if len > MAX_PACKET_PAYLOAD_LEN {
-            return Err("BIP 324 decrypted packet length exceeds max");
+            return Err("Flux v2 decrypted packet length exceeds max");
         }
         Ok(len)
     }
@@ -282,13 +274,13 @@ impl FsPacketCipher {
         aad: &[u8],
     ) -> Result<DecryptedPacket, &'static str> {
         if packet.len() < LENGTH_FIELD_LEN + 1 + AEAD_TAG_LEN {
-            return Err("BIP 324 packet too short");
+            return Err("Flux v2 packet too short");
         }
         let enc_len = [packet[0], packet[1], packet[2]];
         let expected_payload_len = self.peek_payload_len(enc_len)?;
         let expected_total = LENGTH_FIELD_LEN + 1 + expected_payload_len + AEAD_TAG_LEN;
         if packet.len() != expected_total {
-            return Err("BIP 324 packet length mismatch");
+            return Err("Flux v2 packet length mismatch");
         }
 
         let nonce_bytes = self.current_nonce();
@@ -305,7 +297,7 @@ impl FsPacketCipher {
                     aad: &full_aad,
                 },
             )
-            .map_err(|_| "BIP 324 AEAD authentication failed")?;
+            .map_err(|_| "Flux v2 AEAD authentication failed")?;
 
         let header = plaintext[0];
         let is_decoy = (header & HEADER_FLAG_DECOY) != 0;
@@ -316,8 +308,8 @@ impl FsPacketCipher {
     }
 }
 
-/// Active bidirectional BIP 324 encrypted transport session.
-pub struct Bip324Session {
+/// Active bidirectional Flux v2 encrypted transport session.
+pub struct FluxV2Session {
     pub session_id: [u8; 32],
     pub send_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
     pub recv_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
@@ -325,28 +317,28 @@ pub struct Bip324Session {
     pub recv: FsPacketCipher,
 }
 
-impl Drop for Bip324Session {
+impl Drop for FluxV2Session {
     fn drop(&mut self) {
         self.send_garbage_terminator.zeroize();
         self.recv_garbage_terminator.zeroize();
     }
 }
 
-/// Ephemeral BIP 324 handshake state.
-pub struct Bip324Handshake {
+/// Ephemeral Flux v2 handshake state.
+pub struct FluxV2Handshake {
     secret: [u8; 32],
     public_key: [u8; PUBKEY_LEN],
     network_magic: [u8; 4],
     role: Role,
 }
 
-impl Drop for Bip324Handshake {
+impl Drop for FluxV2Handshake {
     fn drop(&mut self) {
         self.secret.zeroize();
     }
 }
 
-impl Bip324Handshake {
+impl FluxV2Handshake {
     pub fn new(network_magic: [u8; 4], role: Role) -> Result<Self, &'static str> {
         let secp = Secp256k1::new();
         let mut secret = [0u8; 32];
@@ -379,7 +371,7 @@ impl Bip324Handshake {
     pub fn complete(
         self,
         remote_public_key: &[u8; PUBKEY_LEN],
-    ) -> Result<Bip324Session, &'static str> {
+    ) -> Result<FluxV2Session, &'static str> {
         let mut local_sk =
             SecretKey::from_slice(&self.secret).map_err(|_| "invalid local secret")?;
         let remote_pk =
@@ -442,7 +434,7 @@ impl Bip324Handshake {
         init_garbage_term.zeroize();
         resp_garbage_term.zeroize();
 
-        Ok(Bip324Session {
+        Ok(FluxV2Session {
             session_id,
             send_garbage_terminator,
             recv_garbage_terminator,
@@ -457,10 +449,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bip324_handshake_rekey_decoy_and_tamper_rejection() {
+    fn flux_v2_handshake_rekey_decoy_and_tamper_rejection() {
         let magic = [0x24, 0xe9, 0x27, 0x64]; // Flux mainnet magic
-        let init_hs = Bip324Handshake::new(magic, Role::Initiator).expect("init hs");
-        let resp_hs = Bip324Handshake::new(magic, Role::Responder).expect("resp hs");
+        let init_hs = FluxV2Handshake::new(magic, Role::Initiator).expect("init hs");
+        let resp_hs = FluxV2Handshake::new(magic, Role::Responder).expect("resp hs");
 
         let init_pk = init_hs.local_public_key();
         let resp_pk = resp_hs.local_public_key();
@@ -518,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn bip324_pubkey_never_collides_with_magic_and_binds_network() {
+    fn flux_v2_pubkey_never_collides_with_magic_and_binds_network() {
         let magics = [
             [0x24, 0xe9, 0x27, 0x64], // Mainnet
             [0xfa, 0x1a, 0xf9, 0xbf], // Testnet
@@ -526,13 +518,13 @@ mod tests {
             [0x02, 0x11, 0x22, 0x33], // Synthetic compressed-pubkey prefix
         ];
         for magic in magics {
-            let hs = Bip324Handshake::new(magic, Role::Initiator).expect("hs");
+            let hs = FluxV2Handshake::new(magic, Role::Initiator).expect("hs");
             assert_ne!(&hs.local_public_key()[..4], &magic);
         }
 
         // Cross-network handshake with different magic bytes must never derive identical sessions.
-        let init_hs = Bip324Handshake::new([0x24, 0xe9, 0x27, 0x64], Role::Initiator).unwrap();
-        let resp_hs = Bip324Handshake::new([0xfa, 0x1a, 0xf9, 0xbf], Role::Responder).unwrap();
+        let init_hs = FluxV2Handshake::new([0x24, 0xe9, 0x27, 0x64], Role::Initiator).unwrap();
+        let resp_hs = FluxV2Handshake::new([0xfa, 0x1a, 0xf9, 0xbf], Role::Responder).unwrap();
         let init_pk = init_hs.local_public_key();
         let resp_pk = resp_hs.local_public_key();
         let init_sess = init_hs.complete(&resp_pk).unwrap();

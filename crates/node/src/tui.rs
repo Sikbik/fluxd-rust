@@ -15084,7 +15084,10 @@ fn collect_peer_rows(state: &TuiState, peer_registry: &PeerRegistry) -> Vec<Peer
                 bytes_recv: peer.bytes_recv,
                 bytes_sent: peer.bytes_sent,
                 rtt_ms: peer.rtt_ms,
-                transport_v2: peer.transport_protocol_type.as_deref() == Some("v2"),
+                transport_v2: matches!(
+                    peer.transport_protocol_type.as_deref(),
+                    Some("flux-v2" | "v2")
+                ),
                 v2_session_id: peer.v2_session_id.as_deref().map(sanitize_terminal_text),
             })
             .collect()
@@ -18691,8 +18694,8 @@ fn draw_peers(
     if let (Some(detail), Some(peer)) = (detail_rect, selected.and_then(|index| rows.get(index))) {
         let transport = if peer.is_v2() {
             match peer.v2_session_id.as_deref() {
-                Some(sid) => format!("v2 ({sid})"),
-                None => "v2".to_string(),
+                Some(sid) => format!("flux-v2 ({sid})"),
+                None => "flux-v2".to_string(),
             }
         } else {
             "v1".to_string()
@@ -27172,7 +27175,9 @@ mod tests {
                 bytes_recv: 1_000_000 * index as u64,
                 bytes_sent: 400_000 * index as u64,
                 rtt_ms: (index % 2 == 0).then_some(20 + index as u32),
-                transport_protocol_type: Some(if index % 5 == 0 { "v2" } else { "v1" }.to_string()),
+                transport_protocol_type: Some(
+                    if index % 5 == 0 { "flux-v2" } else { "v1" }.to_string(),
+                ),
                 v2_session_id: (index % 5 == 0)
                     .then(|| format!("{:016x}", 0xdead_beef_0000 + index)),
             })
@@ -28256,7 +28261,7 @@ mod tests {
             assert!(text.contains("170021 · BIP152"));
             assert!(
                 !text.contains(concat!("BIP152 · ", "v2")),
-                "the BIP 324 badge is gone"
+                "the Flux v2 badge is gone"
             );
             assert!(text.contains("clearnet"));
             h.key(KeyCode::Char('b'));
@@ -30527,20 +30532,20 @@ mod tests {
     }
 
     #[test]
-    fn peers_view_displays_bip324_v2_indicator_and_session_id() {
-        let mut h = Harness::new("bip324-peers-view");
+    fn peers_view_displays_flux_v2_indicator_and_session_id() {
+        let mut h = Harness::new("flux_v2-peers-view");
         h.state.set_screen(Screen::Peers);
         h.state.is_remote = false;
 
         let registry =
-            PeerRegistry::new_with_services(crate::p2p::NODE_NETWORK | crate::p2p::NODE_P2P_V2);
+            PeerRegistry::new_with_services(crate::p2p::NODE_NETWORK | crate::p2p::NODE_FLUX_V2);
         let totals = NetTotals::default();
         let v2_addr: std::net::SocketAddr = "203.0.113.99:16125".parse().expect("v2 addr");
         let v2_id = registry.register(v2_addr, PeerKind::Relay);
         registry.update_version(
             v2_id,
             170_021,
-            crate::p2p::NODE_NETWORK | crate::p2p::NODE_P2P_V2,
+            crate::p2p::NODE_NETWORK | crate::p2p::NODE_FLUX_V2,
             "/FluxdRust:0.1.0/".to_string(),
             2_200_000,
         );
@@ -30580,7 +30585,7 @@ mod tests {
             "peer row missing v2 badge:\n{text}"
         );
         assert!(
-            text.contains("v2 (a1b2c3d4e5f60718)"),
+            text.contains("flux-v2 (a1b2c3d4e5f60718)"),
             "detail footer missing v2 session_id:\n{text}"
         );
     }

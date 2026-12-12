@@ -29160,6 +29160,19 @@ fn rpc_getpeerinfo(params: Vec<Value>, peer_registry: &PeerRegistry) -> Result<V
     Ok(Value::Array(out))
 }
 
+#[cfg(test)]
+#[test]
+fn flux_v2_has_a_distinct_service_bit() {
+    assert_eq!(crate::p2p::NODE_FLUX_V2, 1u64 << 40);
+    assert_eq!(service_flag_names(1u64 << 11), Vec::<&str>::new());
+    assert_eq!(service_flag_names(crate::p2p::NODE_FLUX_V2), ["FLUX_V2"]);
+    let legacy = crate::p2p::PeerRegistry::new_with_transport(1 | (1u64 << 11), false);
+    assert!(!legacy.v2_transport_enabled());
+    let strict = crate::p2p::PeerRegistry::new_with_transport(1, true);
+    assert!(strict.v2_transport_enabled());
+    assert_eq!(strict.local_services() & (1 << 11), 0);
+}
+
 fn service_flag_names(services: u64) -> Vec<&'static str> {
     const NODE_NETWORK: u64 = 1;
     const NODE_GETUTXO: u64 = 1 << 1;
@@ -29167,7 +29180,7 @@ fn service_flag_names(services: u64) -> Vec<&'static str> {
     const NODE_WITNESS: u64 = 1 << 3;
     const NODE_COMPACT_FILTERS: u64 = 1 << 6;
     const NODE_NETWORK_LIMITED: u64 = 1 << 10;
-    const NODE_P2P_V2: u64 = crate::p2p::NODE_P2P_V2;
+    const NODE_FLUX_V2: u64 = crate::p2p::NODE_FLUX_V2;
 
     let mut out = Vec::new();
     if services & NODE_NETWORK != 0 {
@@ -29188,8 +29201,8 @@ fn service_flag_names(services: u64) -> Vec<&'static str> {
     if services & NODE_NETWORK_LIMITED != 0 {
         out.push("NETWORK_LIMITED");
     }
-    if services & NODE_P2P_V2 != 0 {
-        out.push("P2P_V2");
+    if services & NODE_FLUX_V2 != 0 {
+        out.push("FLUX_V2");
     }
     out
 }
@@ -31032,13 +31045,13 @@ mod tests {
         );
         assert!(!obj.contains_key("v2_session_id"));
 
-        // Verify BIP 324 v2 peer exposes transport_protocol_type="v2" and v2_session_id.
+        // Verify Flux v2 peer exposes transport_protocol_type="flux-v2" and v2_session_id.
         let v2_addr: std::net::SocketAddr = "127.0.0.1:22345".parse().expect("v2 addr");
         let v2_id = peer_registry.register(v2_addr, PeerKind::Relay);
         peer_registry.update_version(
             v2_id,
             170021,
-            crate::p2p::NODE_NETWORK | crate::p2p::NODE_P2P_V2,
+            crate::p2p::NODE_NETWORK | crate::p2p::NODE_FLUX_V2,
             "/FluxdRust:0.1.0/".to_string(),
             2_100_000,
         );
@@ -31058,7 +31071,7 @@ mod tests {
             v2_obj
                 .get("transport_protocol_type")
                 .and_then(Value::as_str),
-            Some("v2")
+            Some("flux-v2")
         );
         assert_eq!(
             v2_obj.get("v2_session_id").and_then(Value::as_str),
@@ -31068,7 +31081,7 @@ mod tests {
             .get("servicesnames")
             .and_then(Value::as_array)
             .expect("servicesnames");
-        assert!(svc_names.iter().any(|v| v.as_str() == Some("P2P_V2")));
+        assert!(svc_names.iter().any(|v| v.as_str() == Some("FLUX_V2")));
     }
 
     #[test]

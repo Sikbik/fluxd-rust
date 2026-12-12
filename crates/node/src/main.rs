@@ -42,8 +42,6 @@ macro_rules! log_trace {
 mod active_fluxnode;
 pub mod airgap_qr;
 mod assumeutxo_bg;
-pub mod bip324;
-pub mod bip324_transport;
 mod cli;
 pub mod coin_control;
 pub mod crypto_rng;
@@ -52,6 +50,8 @@ mod db_info;
 pub mod electrum;
 pub mod explorer_ui;
 mod fee_estimator;
+pub mod flux_v2;
+pub mod flux_v2_transport;
 pub mod fluxnode_manager;
 pub mod fusion;
 pub mod hd_wallet;
@@ -140,7 +140,7 @@ use tokio::task::JoinSet;
 use crate::p2p::{
     parse_addr_with_services, parse_blocktxn, parse_cmpctblock, parse_cmpheaders, parse_headers,
     parse_inv, parse_reject, NetTotals, Peer, PeerKind, PeerRegistry, TransportPreference,
-    MSG_BLOCK, NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_P2P_V2,
+    MSG_BLOCK, NODE_FLUX_V2, NODE_NETWORK, NODE_NETWORK_LIMITED,
 };
 use crate::peer_book::HeaderPeerBook;
 use crate::stats::{hash256_to_hex, snapshot_stats, HeaderMetrics, SyncMetrics};
@@ -1504,7 +1504,7 @@ fn addr_score(entry: &AddrBookEntry, now: u64, min_height: i32) -> i64 {
         if (entry.last_services & NODE_NETWORK) != 0 {
             score += 350;
         }
-        if (entry.last_services & NODE_P2P_V2) != 0 {
+        if (entry.last_services & NODE_FLUX_V2) != 0 {
             score += 50;
         }
         if entry.last_version >= fluxd_consensus::constants::PROTOCOL_VERSION {
@@ -2688,18 +2688,18 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         NodeMode::Lite => NODE_NETWORK_LIMITED,
     };
     if config.v2_transport {
-        local_services |= NODE_P2P_V2;
+        local_services |= NODE_FLUX_V2;
     }
     let peer_registry = Arc::new(PeerRegistry::new_with_transport(
         local_services,
         config.v2_only,
     ));
     if config.v2_only {
-        log_info!("BIP 324 v2 encrypted P2P transport: strict (--v2-only)");
+        log_info!("Flux v2 encrypted P2P transport: strict (--v2-only)");
     } else if config.v2_transport {
-        log_info!("BIP 324 v2 encrypted P2P transport: enabled (opportunistic with v1 fallback)");
+        log_info!("Flux v2 encrypted P2P transport: enabled (opportunistic with v1 fallback)");
     } else {
-        log_info!("BIP 324 v2 encrypted P2P transport: disabled (--no-v2transport)");
+        log_info!("Flux v2 encrypted P2P transport: disabled (--no-v2transport)");
     }
 
     let mut tui_thread = TuiThreadGuard::new(shutdown_tx.clone());
@@ -3124,7 +3124,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     match load_peers_file(&peers_path) {
         Ok(entries) => {
             for (addr, entry) in &entries {
-                if (entry.last_services & NODE_P2P_V2) != 0 {
+                if (entry.last_services & NODE_FLUX_V2) != 0 {
                     peer_registry.note_peer_v2_capable(*addr);
                 }
             }
@@ -6657,10 +6657,10 @@ async fn connect_and_handshake(
         (true, TransportPreference::V2WithV1Fallback) => 30,
         (true, _) => 20,
         (false, TransportPreference::V2WithV1Fallback) => {
-            DEFAULT_CONNECT_TIMEOUT_SECS + bip324_transport::V2_PROBE_TIMEOUT_SECS + 2
+            DEFAULT_CONNECT_TIMEOUT_SECS + flux_v2_transport::V2_PROBE_TIMEOUT_SECS + 2
         }
         (false, TransportPreference::V2Only) => {
-            DEFAULT_CONNECT_TIMEOUT_SECS + bip324_transport::V2_STRICT_HANDSHAKE_TIMEOUT_SECS
+            DEFAULT_CONNECT_TIMEOUT_SECS + flux_v2_transport::V2_STRICT_HANDSHAKE_TIMEOUT_SECS
         }
         (false, TransportPreference::V1Only) => DEFAULT_CONNECT_TIMEOUT_SECS,
     });
@@ -7139,7 +7139,7 @@ async fn collect_getaddr_responses(
         }
     }
     for &(discovered_addr, services) in &new_addrs {
-        if (services & NODE_P2P_V2) != 0 {
+        if (services & NODE_FLUX_V2) != 0 {
             peer.note_peer_v2_capable(discovered_addr);
         }
     }
@@ -16954,8 +16954,8 @@ fn usage() -> String {
         "  --allow-non-loopback-in-tor  Permit non-loopback --dashboard-addr/--electrum-addr/--esplora-addr under --tor/--proxy",
         "  --proxy  Explicit SOCKS5 proxy HOST:PORT for outbound P2P (fail-closed)",
         "  --external-ip  Public IPv4/IPv6 to advertise to clearnet P2P peers",
-        "  --v2transport / --no-v2transport  Enable/disable BIP 324 encrypted P2P transport (default: enabled)",
-        "  --v2-only  Require BIP 324 v2 encrypted transport for all peers (no v1 cleartext fallback)",
+        "  --v2transport / --no-v2transport  Enable/disable Flux v2 encrypted P2P transport (default: enabled)",
+        "  --v2-only  Require Flux v2 encrypted transport for all peers (no v1 cleartext fallback)",
         "  --addnode  Add a manual peer (HOST[:PORT], repeatable)",
         "  --rpc-addr  Bind JSON-RPC server (default: 127.0.0.1:16124 mainnet, 26124 testnet)",
         "  --rpc-user  JSON-RPC basic auth username (required unless cookie exists)",
@@ -19916,7 +19916,7 @@ mod tests {
     #[test]
     fn v2transport_cli_and_flux_conf_flags_work_and_default_enabled() {
         let empty_dir =
-            std::env::temp_dir().join(format!("fluxd-bip324-empty-{}", std::process::id()));
+            std::env::temp_dir().join(format!("fluxd-flux_v2-empty-{}", std::process::id()));
         let _ = fs::remove_dir_all(&empty_dir);
         fs::create_dir_all(&empty_dir).unwrap();
         let datadir_arg = format!("-datadir={}", empty_dir.display());
@@ -19989,7 +19989,7 @@ mod tests {
         let _ = fs::remove_dir_all(&empty_dir);
 
         // flux.conf parity: v2transport=0 overridden by CLI --v2transport=1.
-        let dir = std::env::temp_dir().join(format!("fluxd-bip324-conf-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fluxd-flux_v2-conf-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("flux.conf"), "v2transport=0\n").unwrap();
@@ -20395,7 +20395,7 @@ mod tests {
     #[test]
     fn addr_book_scores_only_verified_handshakes_and_bounds_record_attempt() {
         let now = 1_750_000_000u64;
-        // Untrusted gossip claiming NODE_NETWORK | NODE_P2P_V2 must not receive verified bonus.
+        // Untrusted gossip claiming NODE_NETWORK | NODE_FLUX_V2 must not receive verified bonus.
         let unverified_gossip = AddrBookEntry {
             last_seen: now,
             last_success: 0,
@@ -20406,7 +20406,7 @@ mod tests {
             last_failure_epoch: 0,
             last_height: 2_300_000,
             last_version: 170_021,
-            last_services: NODE_NETWORK | NODE_P2P_V2,
+            last_services: NODE_NETWORK | NODE_FLUX_V2,
             last_rtt_ms: 0,
         };
         let unverified_plain = AddrBookEntry {

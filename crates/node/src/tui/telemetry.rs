@@ -249,7 +249,7 @@ pub(super) fn draw(
             format!("{} out · {} in", summary.outbound, summary.inbound),
             style_text(),
         );
-        section.metric("BIP324 v2", summary.v2.to_string(), style_text());
+        section.metric("Flux v2", summary.v2.to_string(), style_text());
         section.metric("Received", bytes(summary.bytes_recv), style_accent());
         section.metric("Sent", bytes(summary.bytes_sent), fg(th().cyan));
         section.finish(frame);

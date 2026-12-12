@@ -14,10 +14,10 @@ use fluxd_primitives::hash::sha256d;
 use tokio::net::TcpStream;
 use tokio::time::{timeout_at, Duration, Instant};
 
-pub use crate::bip324_transport::{
-    P2pTransport, TransportPreference, TransportVersion, NODE_P2P_V2,
+pub use crate::flux_v2_transport::{
+    P2pTransport, TransportPreference, TransportVersion, NODE_FLUX_V2,
 };
-use crate::bip324_transport::{
+use crate::flux_v2_transport::{
     V2_PROBE_TIMEOUT_SECS, V2_PROXY_HANDSHAKE_TIMEOUT_SECS, V2_STRICT_HANDSHAKE_TIMEOUT_SECS,
     V2_STRICT_PROXY_HANDSHAKE_TIMEOUT_SECS,
 };
@@ -153,7 +153,7 @@ impl PeerRegistry {
 
     pub fn new_with_transport(mut local_services: u64, v2_only: bool) -> Self {
         if v2_only {
-            local_services |= NODE_P2P_V2;
+            local_services |= NODE_FLUX_V2;
         }
         Self {
             next_id: AtomicU64::new(0),
@@ -199,7 +199,7 @@ impl PeerRegistry {
     }
 
     pub fn v2_transport_enabled(&self) -> bool {
-        (self.local_services.load(Ordering::Relaxed) & NODE_P2P_V2) != 0
+        (self.local_services.load(Ordering::Relaxed) & NODE_FLUX_V2) != 0
     }
 
     pub fn v2_only(&self) -> bool {
@@ -253,7 +253,7 @@ impl PeerRegistry {
         }
     }
 
-    /// Records a hint that `addr` may support BIP 324 v2 (from `NODE_P2P_V2` service flags,
+    /// Records a hint that `addr` may support Flux v2 (from `NODE_FLUX_V2` service flags,
     /// `peers.json`, `addr`/`addrv2` gossip, or manual `--addnode`/`--header-peer` config).
     ///
     /// Entries expire after `V2_HINT_TTL_SECS` (24h). When at capacity (`MAX_V2_HINT_CACHE`),
@@ -311,7 +311,7 @@ impl PeerRegistry {
     }
 
     /// Resolves the outbound transport preference for `addr` based on local flags, known
-    /// `NODE_P2P_V2` hints, and the v1-only fallback cache.
+    /// `NODE_FLUX_V2` hints, and the v1-only fallback cache.
     pub fn outbound_transport_preference(&self, addr: SocketAddr) -> TransportPreference {
         if self.v2_only {
             return TransportPreference::V2Only;
@@ -874,7 +874,7 @@ impl Peer {
     }
 
     /// Connects to an outbound peer (directly or via SOCKS5/Tor proxy) using the requested
-    /// BIP 324 transport preference. In `V2WithV1Fallback` mode, if the v2 handshake fails
+    /// Flux v2 transport preference. In `V2WithV1Fallback` mode, if the v2 handshake fails
     /// cleanly because the remote peer is legacy v1 (e.g. C++ `fluxd`), marks the peer as
     /// v1-only in `registry` and immediately reconnects in v1 cleartext without banning or
     /// penalizing the peer.
@@ -905,7 +905,7 @@ impl Peer {
                 };
                 P2pTransport::connect_v2(stream, magic, Duration::from_secs(timeout_secs))
                     .await
-                    .map_err(|err| format!("BIP 324 v2 handshake failed: {err}"))?
+                    .map_err(|err| format!("Flux v2 handshake failed: {err}"))?
             }
             TransportPreference::V2WithV1Fallback => {
                 let timeout_secs = if via_proxy {
@@ -920,12 +920,12 @@ impl Peer {
                     Err(err) if err.allows_v1_fallback() => {
                         registry.mark_peer_v1_only(addr);
                         log_debug!(
-                            "BIP 324 v2 handshake with {addr} fell back to v1 cleartext ({err})"
+                            "Flux v2 handshake with {addr} fell back to v1 cleartext ({err})"
                         );
                         let (fallback_stream, _) = open_outbound_tcp(addr, proxy).await?;
                         P2pTransport::from_v1(fallback_stream)
                     }
-                    Err(err) => return Err(format!("BIP 324 v2 handshake failed: {err}")),
+                    Err(err) => return Err(format!("Flux v2 handshake failed: {err}")),
                 }
             }
         };
@@ -995,7 +995,7 @@ impl Peer {
                 Duration::from_secs(V2_STRICT_PROXY_HANDSHAKE_TIMEOUT_SECS),
             )
             .await
-            .map_err(|err| format!("BIP 324 v2 handshake failed: {err}"))?,
+            .map_err(|err| format!("Flux v2 handshake failed: {err}"))?,
             TransportPreference::V2WithV1Fallback => {
                 match P2pTransport::connect_v2(
                     stream,
@@ -1008,7 +1008,7 @@ impl Peer {
                     Err(err) if err.allows_v1_fallback() => {
                         registry.mark_peer_v1_only(synthetic_addr);
                         log_debug!(
-                            "BIP 324 v2 handshake with {display_host} fell back to v1 cleartext ({err})"
+                            "Flux v2 handshake with {display_host} fell back to v1 cleartext ({err})"
                         );
                         let fallback_stream =
                             crate::socks5::connect_via_socks5_host_with_isolation(
@@ -1021,7 +1021,7 @@ impl Peer {
                             .await?;
                         P2pTransport::from_v1(fallback_stream)
                     }
-                    Err(err) => return Err(format!("BIP 324 v2 handshake failed: {err}")),
+                    Err(err) => return Err(format!("Flux v2 handshake failed: {err}")),
                 }
             }
         };
@@ -1057,7 +1057,7 @@ impl Peer {
     }
 
     /// Accepts an inbound TCP connection, automatically detecting v1 cleartext (network magic)
-    /// vs BIP 324 v2 encrypted handshake.
+    /// vs Flux v2 encrypted handshake.
     #[allow(clippy::too_many_arguments)]
     pub async fn accept_inbound(
         stream: TcpStream,
@@ -1095,7 +1095,7 @@ impl Peer {
         Ok(())
     }
 
-    /// Cancel-safe P2P frame reader backed by `P2pTransport` (v1 cleartext or BIP 324 v2).
+    /// Cancel-safe P2P frame reader backed by `P2pTransport` (v1 cleartext or Flux v2).
     /// Dropping the returned future mid-frame (e.g. inside `tokio::select!` or `timeout`)
     /// preserves any partial bytes already read from the TCP stream without desyncing v2 ciphers.
     pub async fn read_message(&mut self) -> Result<(String, Vec<u8>), String> {
@@ -1104,7 +1104,7 @@ impl Peer {
     }
 
     /// Reads the next P2P frame and returns `(command, payload, wire_bytes)`, where `wire_bytes`
-    /// includes transport framing and any preceding BIP 324 decoy packets consumed on the wire.
+    /// includes transport framing and any preceding Flux v2 decoy packets consumed on the wire.
     pub async fn read_message_counted(&mut self) -> Result<(String, Vec<u8>, usize), String> {
         self.read_message_with_cap_counted(MAX_PAYLOAD_SIZE).await
     }
@@ -1182,7 +1182,7 @@ impl Peer {
                         self.remote_user_agent.clone(),
                         self.remote_height,
                     );
-                    if (self.remote_services & NODE_P2P_V2) != 0 {
+                    if (self.remote_services & NODE_FLUX_V2) != 0 {
                         self.registry.note_peer_v2_capable(self.addr);
                     }
                     got_version = true;
@@ -2419,11 +2419,11 @@ mod tests {
     #[test]
     fn snapshot_only_advertises_retained_history_after_a_full_window() {
         let peers =
-            PeerRegistry::new_with_services(NODE_NETWORK | NODE_COMPACT_FILTERS | NODE_P2P_V2);
+            PeerRegistry::new_with_services(NODE_NETWORK | NODE_COMPACT_FILTERS | NODE_FLUX_V2);
         peers.restrict_snapshot_services(287);
-        assert_eq!(peers.local_services(), NODE_P2P_V2);
+        assert_eq!(peers.local_services(), NODE_FLUX_V2);
         peers.restrict_snapshot_services(288);
-        assert_eq!(peers.local_services(), NODE_P2P_V2 | NODE_NETWORK_LIMITED);
+        assert_eq!(peers.local_services(), NODE_FLUX_V2 | NODE_NETWORK_LIMITED);
     }
 
     #[test]
@@ -3423,7 +3423,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
 
-        let server_registry = Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2));
+        let server_registry =
+            Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_FLUX_V2));
         let server_totals = Arc::new(NetTotals::default());
         let server_reg_clone = Arc::clone(&server_registry);
         let server_totals_clone = Arc::clone(&server_totals);
@@ -3445,7 +3446,7 @@ mod tests {
             .expect("accept v2 inbound");
             assert_eq!(peer.transport_protocol(), TransportVersion::V2);
             peer.handshake(250_000).await.expect("server handshake");
-            assert_ne!(peer.remote_services() & NODE_P2P_V2, 0);
+            assert_ne!(peer.remote_services() & NODE_FLUX_V2, 0);
 
             // Receive ping, headers, tx over encrypted v2 and respond.
             loop {
@@ -3464,7 +3465,8 @@ mod tests {
             peer
         });
 
-        let client_registry = Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2));
+        let client_registry =
+            Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_FLUX_V2));
         let client_totals = Arc::new(NetTotals::default());
         let mut client = Peer::connect_with_transport(
             addr,
@@ -3582,7 +3584,7 @@ mod tests {
             }
         });
 
-        let registry = Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2));
+        let registry = Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_FLUX_V2));
         let net_totals = Arc::new(NetTotals::default());
         registry.note_peer_v2_capable(addr);
         assert_eq!(
@@ -3657,7 +3659,7 @@ mod tests {
                 proxy_addr,
                 magic,
                 PeerKind::Relay,
-                Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2)),
+                Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_FLUX_V2)),
                 Arc::new(NetTotals::default()),
                 true,
                 false,
@@ -3670,7 +3672,7 @@ mod tests {
             remote.v2_session_id()
         });
 
-        let registry = Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2));
+        let registry = Arc::new(PeerRegistry::new_with_services(NODE_NETWORK | NODE_FLUX_V2));
         let net_totals = Arc::new(NetTotals::default());
         let mut peer = Peer::connect_with_transport(
             target,
@@ -3691,7 +3693,7 @@ mod tests {
 
     #[test]
     fn v2_hint_cache_evicts_oldest_and_expired_entries_at_capacity() {
-        let registry = PeerRegistry::new_with_services(NODE_NETWORK | NODE_P2P_V2);
+        let registry = PeerRegistry::new_with_services(NODE_NETWORK | NODE_FLUX_V2);
         let addr_for = |idx: u32| -> SocketAddr {
             let b1 = ((idx >> 16) & 0xff) as u8;
             let b2 = ((idx >> 8) & 0xff) as u8;

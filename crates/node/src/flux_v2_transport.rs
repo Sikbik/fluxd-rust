@@ -1,17 +1,7 @@
-//! Opportunistic v2 Encrypted P2P Transport (`P2pTransport`).
-//!
-//! Inspired by BIP 324, provides an async transport layer over `tokio::net::TcpStream`
-//! (compatible with both direct TCP and SOCKS5-proxied Tor streams) that transparently handles:
-//! - Opportunistic v2 initiator & responder handshakes (ephemeral 33-byte compressed secp256k1
-//!   ECDH + HKDF-SHA256 + ChaCha20-Poly1305 AEAD, bounded random garbage, 16-byte HKDF garbage
-//!   terminators, garbage-authenticated encrypted version packets, and decoy packet support;
-//!   ElligatorSwift wire-indistinguishability is planned as a future enhancement)
-//! - Seamless responder auto-detection of v1 cleartext peers by checking the first 4 bytes against
-//!   the active Flux network magic (`Mainnet` / `Testnet` / `Regtest`)
-//! - Compact 1-byte BIP 324 short-ID message framing with `0x00` + 12-byte ASCII fallback
-//! - Cancel-safe `read_message` framing for both v1 and v2 (safe inside `tokio::select!`)
-//! - Strict DoS bounds on handshake garbage (`MAX_GARBAGE_LEN = 4095`), consecutive decoy packets,
-//!   and incremental read-buffer allocation
+//! Async framing for plaintext v1 and the experimental Flux v2 transport.
+//! The responder distinguishes the protocol by the network magic prefix.
+//! Compatible Flux peers can negotiate encrypted sessions over direct or
+//! proxied TCP. Only opportunistic mode permits a reconnect using v1.
 
 use std::fmt;
 
@@ -21,20 +11,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{timeout, timeout_at, Duration, Instant};
 
-use crate::bip324::{
-    Bip324Handshake, Bip324Session, FsPacketCipher, Role, LENGTH_FIELD_LEN, MAX_PACKET_PAYLOAD_LEN,
+use crate::flux_v2::{
+    FluxV2Handshake, FluxV2Session, FsPacketCipher, Role, LENGTH_FIELD_LEN, MAX_PACKET_PAYLOAD_LEN,
 };
 
-pub use crate::bip324::{
+pub use crate::flux_v2::{
     format_session_id_hex, format_session_id_prefix, GARBAGE_TERMINATOR_LEN, MAX_GARBAGE_LEN,
-    NODE_P2P_V2, PUBKEY_LEN,
+    NODE_FLUX_V2, PUBKEY_LEN,
 };
 
 /// Maximum consecutive decoy packets tolerated before disconnecting a peer (anti-DoS cap).
 pub const MAX_CONSECUTIVE_DECOYS: usize = 32;
-/// Maximum permitted decrypted payload length for a BIP 324 decoy packet (4 KiB).
+/// Maximum permitted decrypted payload length for a Flux v2 decoy packet (4 KiB).
 pub const MAX_V2_DECOY_PAYLOAD_LEN: usize = 4096;
-/// Maximum payload bytes accepted in a BIP 324 transport version handshake packet.
+/// Maximum payload bytes accepted in a Flux v2 transport version handshake packet.
 pub const MAX_HANDSHAKE_VERSION_PACKET_LEN: usize = 4096;
 /// Default upper bound for randomly sampled initiator/responder handshake garbage bytes.
 pub const DEFAULT_HANDSHAKE_GARBAGE_MAX: usize = 255;
@@ -66,7 +56,7 @@ impl TransportVersion {
     pub fn as_str(self) -> &'static str {
         match self {
             TransportVersion::V1 => "v1",
-            TransportVersion::V2 => "v2",
+            TransportVersion::V2 => "flux-v2",
         }
     }
 }
@@ -76,13 +66,13 @@ impl TransportVersion {
 pub enum TransportPreference {
     /// Connect directly using legacy v1 cleartext framing.
     V1Only,
-    /// Attempt BIP 324 v2 first; on clean failure against legacy v1 peers, fall back to v1.
+    /// Attempt Flux v2 first; on clean failure against legacy v1 peers, fall back to v1.
     V2WithV1Fallback,
-    /// Require BIP 324 v2 encrypted transport; never downgrade to v1 cleartext.
+    /// Require Flux v2 encrypted transport; never downgrade to v1 cleartext.
     V2Only,
 }
 
-/// Optional tuning knobs for BIP 324 handshakes (used in production defaults and tests).
+/// Optional tuning knobs for Flux v2 handshakes (used in production defaults and tests).
 #[derive(Clone, Debug)]
 pub struct V2HandshakeConfig {
     pub timeout: Duration,
@@ -102,7 +92,7 @@ impl V2HandshakeConfig {
     }
 }
 
-/// Structured error returned by the BIP 324 initiator handshake so callers can distinguish
+/// Structured error returned by the Flux v2 initiator handshake so callers can distinguish
 /// legacy v1 fallback cases from post-authentication protocol/MITM violations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum V2HandshakeError {
@@ -127,14 +117,14 @@ impl fmt::Display for V2HandshakeError {
         match self {
             Self::PeerIsV1 => write!(f, "remote peer responded with v1 network magic"),
             Self::FallbackEligible(msg) => write!(f, "{msg}"),
-            Self::ProtocolViolation(msg) => write!(f, "BIP 324 protocol violation: {msg}"),
+            Self::ProtocolViolation(msg) => write!(f, "Flux v2 protocol violation: {msg}"),
         }
     }
 }
 
-/// BIP 324 1-byte short message ID table (1-indexed: ID `1` is `SHORT_MESSAGE_IDS[0]`).
+/// Flux v2 1-byte short message ID table (1-indexed: ID `1` is `SHORT_MESSAGE_IDS[0]`).
 ///
-/// IDs `1..=27` follow the standard BIP 324 ordering; IDs `28..=31` add compact encodings for
+/// IDs `1..=27` follow the standard Flux v2 ordering; IDs `28..=31` add compact encodings for
 /// BIP 155 (`addrv2`, `sendaddrv2`) and Flux compact header sync (`cmpheaders`, `getcmpheaders`).
 /// All other commands (`version`, `verack`, `getaddr`, FluxNode commands, etc.) use the
 /// `0x00` + 12-byte right-zero-padded ASCII fallback encoding.
@@ -172,7 +162,7 @@ pub const SHORT_MESSAGE_IDS: [&str; 31] = [
     "getcmpheaders", // 31
 ];
 
-/// Maps a P2P command string to its 1-byte BIP 324 short ID (`1..=31`), if assigned.
+/// Maps a P2P command string to its 1-byte Flux v2 short ID (`1..=31`), if assigned.
 pub fn command_to_short_id(command: &str) -> Option<u8> {
     match command {
         "addr" => Some(1),
@@ -210,7 +200,7 @@ pub fn command_to_short_id(command: &str) -> Option<u8> {
     }
 }
 
-/// Maps a 1-byte BIP 324 short ID (`1..=31`) back to its P2P command name.
+/// Maps a 1-byte Flux v2 short ID (`1..=31`) back to its P2P command name.
 pub fn short_id_to_command(id: u8) -> Option<&'static str> {
     if id == 0 {
         return None;
@@ -218,7 +208,7 @@ pub fn short_id_to_command(id: u8) -> Option<&'static str> {
     SHORT_MESSAGE_IDS.get(usize::from(id - 1)).copied()
 }
 
-/// Encodes `(command, payload)` into BIP 324 application packet contents:
+/// Encodes `(command, payload)` into Flux v2 application packet contents:
 /// - `[short_id] || payload` for commands in `SHORT_MESSAGE_IDS`
 /// - `[0x00] || [12-byte zero-padded ASCII command] || payload` for all other commands
 pub fn encode_v2_contents(command: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -230,10 +220,10 @@ pub fn encode_v2_contents(command: &str, payload: &[u8]) -> Result<Vec<u8>, Stri
     }
     let cmd_bytes = command.as_bytes();
     if cmd_bytes.is_empty() || cmd_bytes.len() > 12 {
-        return Err("invalid BIP 324 command length".to_string());
+        return Err("invalid Flux v2 command length".to_string());
     }
     if !cmd_bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
-        return Err("non-ASCII character in BIP 324 command".to_string());
+        return Err("non-ASCII character in Flux v2 command".to_string());
     }
     let mut out = Vec::with_capacity(13 + payload.len());
     out.push(0x00);
@@ -244,39 +234,39 @@ pub fn encode_v2_contents(command: &str, payload: &[u8]) -> Result<Vec<u8>, Stri
     Ok(out)
 }
 
-/// Decodes BIP 324 application packet contents back into `(command, payload)`.
+/// Decodes Flux v2 application packet contents back into `(command, payload)`.
 pub fn decode_v2_contents(contents: &[u8]) -> Result<(String, Vec<u8>), String> {
     let Some(&first) = contents.first() else {
-        return Err("empty BIP 324 message contents".to_string());
+        return Err("empty Flux v2 message contents".to_string());
     };
     if first == 0x00 {
         if contents.len() < 13 {
-            return Err("truncated BIP 324 long message header".to_string());
+            return Err("truncated Flux v2 long message header".to_string());
         }
         let raw_cmd = &contents[1..13];
         let cmd_end = raw_cmd.iter().position(|&b| b == 0).unwrap_or(12);
         if cmd_end == 0 {
-            return Err("empty BIP 324 long message command".to_string());
+            return Err("empty Flux v2 long message command".to_string());
         }
         if !raw_cmd[cmd_end..].iter().all(|&b| b == 0) {
-            return Err("non-zero padding after NUL in BIP 324 command".to_string());
+            return Err("non-zero padding after NUL in Flux v2 command".to_string());
         }
         let cmd_slice = &raw_cmd[..cmd_end];
         if !cmd_slice.iter().all(|b| (0x20..=0x7e).contains(b)) {
-            return Err("invalid ASCII byte in BIP 324 command".to_string());
+            return Err("invalid ASCII byte in Flux v2 command".to_string());
         }
         let command = std::str::from_utf8(cmd_slice)
-            .map_err(|_| "invalid UTF-8 in BIP 324 command".to_string())?
+            .map_err(|_| "invalid UTF-8 in Flux v2 command".to_string())?
             .to_string();
         Ok((command, contents[13..].to_vec()))
     } else {
         let command = short_id_to_command(first)
-            .ok_or_else(|| format!("unknown BIP 324 short message id {first}"))?;
+            .ok_or_else(|| format!("unknown Flux v2 short message id {first}"))?;
         Ok((command.to_string(), contents[1..].to_vec()))
     }
 }
 
-/// Unified P2P transport transparently supporting both legacy v1 cleartext and BIP 324 v2
+/// Unified P2P transport transparently supporting both legacy v1 cleartext and Flux v2
 /// encrypted streams over `tokio::net::TcpStream`.
 pub enum P2pTransport {
     V1 {
@@ -286,7 +276,7 @@ pub enum P2pTransport {
     },
     V2 {
         stream: TcpStream,
-        cipher: Bip324Session,
+        cipher: FluxV2Session,
         read_buf: Vec<u8>,
         read_pos: usize,
         session_id: [u8; 32],
@@ -356,7 +346,7 @@ impl P2pTransport {
         }
     }
 
-    /// Performs the BIP 324 initiator handshake over `stream`.
+    /// Performs the Flux v2 initiator handshake over `stream`.
     pub async fn connect_v2(
         stream: TcpStream,
         magic: [u8; 4],
@@ -370,7 +360,7 @@ impl P2pTransport {
         .await
     }
 
-    /// Performs the BIP 324 initiator handshake with explicit configuration.
+    /// Performs the Flux v2 initiator handshake with explicit configuration.
     pub async fn connect_v2_with_config(
         mut stream: TcpStream,
         magic: [u8; 4],
@@ -381,7 +371,7 @@ impl P2pTransport {
 
         let init_garbage = sample_handshake_garbage(config.garbage_len)
             .map_err(V2HandshakeError::ProtocolViolation)?;
-        let init_hs = Bip324Handshake::new(magic, Role::Initiator)
+        let init_hs = FluxV2Handshake::new(magic, Role::Initiator)
             .map_err(|err| V2HandshakeError::ProtocolViolation(err.to_string()))?;
         let init_pk = init_hs.local_public_key();
 
@@ -465,7 +455,7 @@ impl P2pTransport {
     }
 
     /// Accepts an inbound TCP connection, auto-detecting v1 cleartext (matching the active 4-byte
-    /// network magic) vs BIP 324 v2 encrypted handshake.
+    /// network magic) vs Flux v2 encrypted handshake.
     pub async fn accept(
         stream: TcpStream,
         magic: [u8; 4],
@@ -483,7 +473,7 @@ impl P2pTransport {
         .await
     }
 
-    /// Accepts an inbound TCP connection with explicit BIP 324 responder configuration.
+    /// Accepts an inbound TCP connection with explicit Flux v2 responder configuration.
     pub async fn accept_with_config(
         mut stream: TcpStream,
         magic: [u8; 4],
@@ -524,7 +514,7 @@ impl P2pTransport {
         read_pos += PUBKEY_LEN;
         compact_read_buf_after_consume(&mut read_buf, &mut read_pos);
 
-        let resp_hs = Bip324Handshake::new(magic, Role::Responder).map_err(str::to_string)?;
+        let resp_hs = FluxV2Handshake::new(magic, Role::Responder).map_err(str::to_string)?;
         let resp_pk = resp_hs.local_public_key();
         let mut session = resp_hs.complete(&init_pk).map_err(str::to_string)?;
 
@@ -574,7 +564,7 @@ impl P2pTransport {
         })
     }
 
-    /// Writes one P2P message using either v1 framing or BIP 324 v2 encrypted framing.
+    /// Writes one P2P message using either v1 framing or Flux v2 encrypted framing.
     /// Returns the exact number of wire bytes written.
     pub async fn write_message(
         &mut self,
@@ -600,10 +590,10 @@ impl P2pTransport {
         }
     }
 
-    /// Writes an encrypted BIP 324 decoy packet (v2 only). Returns the wire bytes written.
+    /// Writes an encrypted Flux v2 decoy packet (v2 only). Returns the wire bytes written.
     pub async fn write_decoy(&mut self, decoy_payload: &[u8]) -> Result<usize, String> {
         match self {
-            Self::V1 { .. } => Err("decoy packets are only supported on BIP 324 v2".to_string()),
+            Self::V1 { .. } => Err("decoy packets are only supported on Flux v2".to_string()),
             Self::V2 { stream, cipher, .. } => {
                 let packet = cipher
                     .send
@@ -698,7 +688,7 @@ async fn write_all_deadline(
         stream.flush().await
     })
     .await
-    .map_err(|_| "BIP 324 handshake write timed out".to_string())?
+    .map_err(|_| "Flux v2 handshake write timed out".to_string())?
     .map_err(|err| err.to_string())
 }
 
@@ -706,7 +696,7 @@ fn sample_handshake_garbage(explicit_len: Option<usize>) -> Result<Vec<u8>, Stri
     let len = match explicit_len {
         Some(len) if len > MAX_GARBAGE_LEN => {
             return Err(format!(
-                "configured BIP 324 garbage length {len} exceeds MAX_GARBAGE_LEN ({MAX_GARBAGE_LEN})"
+                "configured Flux v2 garbage length {len} exceeds MAX_GARBAGE_LEN ({MAX_GARBAGE_LEN})"
             ));
         }
         Some(len) => len,
@@ -724,7 +714,7 @@ fn sample_handshake_garbage(explicit_len: Option<usize>) -> Result<Vec<u8>, Stri
 }
 
 fn build_terminator_and_version_flight(
-    session: &mut Bip324Session,
+    session: &mut FluxV2Session,
     garbage: &[u8],
     send_initial_decoy: bool,
 ) -> Result<Vec<u8>, String> {
@@ -733,7 +723,7 @@ fn build_terminator_and_version_flight(
     if send_initial_decoy {
         let mut decoy_bytes = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut decoy_bytes);
-        // BIP 324: the very first packet after the garbage terminator authenticates `garbage`.
+        // Flux v2: the very first packet after the garbage terminator authenticates `garbage`.
         let decoy_pkt = session
             .send
             .encrypt_packet(&decoy_bytes, garbage, true)
@@ -765,10 +755,10 @@ async fn ensure_buffered_deadline(
     while read_buf.len() - read_pos < needed {
         let n = timeout_at(deadline, stream.read(&mut chunk))
             .await
-            .map_err(|_| "BIP 324 handshake timed out".to_string())?
+            .map_err(|_| "Flux v2 handshake timed out".to_string())?
             .map_err(|err| err.to_string())?;
         if n == 0 {
-            return Err("unexpected eof during BIP 324 handshake".to_string());
+            return Err("unexpected eof during Flux v2 handshake".to_string());
         }
         read_buf.extend_from_slice(&chunk[..n]);
     }
@@ -808,16 +798,16 @@ async fn read_garbage_until_terminator(
 
         if avail >= max_window {
             return Err(format!(
-                "BIP 324 garbage exceeds MAX_GARBAGE_LEN ({MAX_GARBAGE_LEN}) without valid terminator"
+                "Flux v2 garbage exceeds MAX_GARBAGE_LEN ({MAX_GARBAGE_LEN}) without valid terminator"
             ));
         }
 
         let n = timeout_at(deadline, stream.read(&mut chunk))
             .await
-            .map_err(|_| "BIP 324 handshake timed out waiting for garbage terminator".to_string())?
+            .map_err(|_| "Flux v2 handshake timed out waiting for garbage terminator".to_string())?
             .map_err(|err| err.to_string())?;
         if n == 0 {
-            return Err("unexpected eof waiting for BIP 324 garbage terminator".to_string());
+            return Err("unexpected eof waiting for Flux v2 garbage terminator".to_string());
         }
         read_buf.extend_from_slice(&chunk[..n]);
     }
@@ -843,11 +833,11 @@ async fn read_and_authenticate_version_packet(
             .map_err(str::to_string)?;
         if payload_len > MAX_HANDSHAKE_VERSION_PACKET_LEN {
             return Err(format!(
-                "BIP 324 handshake packet length {payload_len} exceeds limit {MAX_HANDSHAKE_VERSION_PACKET_LEN}"
+                "Flux v2 handshake packet length {payload_len} exceeds limit {MAX_HANDSHAKE_VERSION_PACKET_LEN}"
             ));
         }
         let frame_len = FsPacketCipher::packet_wire_len(payload_len)
-            .ok_or_else(|| "BIP 324 handshake packet length overflow".to_string())?;
+            .ok_or_else(|| "Flux v2 handshake packet length overflow".to_string())?;
         ensure_buffered_deadline(stream, read_buf, *read_pos, frame_len, deadline).await?;
 
         let start = *read_pos;
@@ -862,11 +852,11 @@ async fn read_and_authenticate_version_packet(
         if packet.is_decoy {
             decoys_seen += 1;
             if decoys_seen > MAX_CONSECUTIVE_DECOYS {
-                return Err("excessive consecutive BIP 324 decoy packets in handshake".to_string());
+                return Err("excessive consecutive Flux v2 decoy packets in handshake".to_string());
             }
             continue;
         }
-        // Per BIP 324, unknown non-empty version packet payload bytes are ignored for future
+        // Per Flux v2, unknown non-empty version packet payload bytes are ignored for future
         // transport extensions after AEAD authentication succeeds.
         return Ok(());
     }
@@ -1012,14 +1002,14 @@ async fn read_v2_message(
                 if decrypted.is_decoy {
                     if decrypted.payload.len() > MAX_V2_DECOY_PAYLOAD_LEN {
                         return Err(format!(
-                            "BIP 324 decoy packet exceeds maximum length ({} > {MAX_V2_DECOY_PAYLOAD_LEN})",
+                            "Flux v2 decoy packet exceeds maximum length ({} > {MAX_V2_DECOY_PAYLOAD_LEN})",
                             decrypted.payload.len()
                         ));
                     }
                     *consecutive_decoys = consecutive_decoys.saturating_add(1);
                     if *consecutive_decoys > MAX_CONSECUTIVE_DECOYS {
                         return Err(format!(
-                            "excessive consecutive BIP 324 decoy packets (>{MAX_CONSECUTIVE_DECOYS})"
+                            "excessive consecutive Flux v2 decoy packets (>{MAX_CONSECUTIVE_DECOYS})"
                         ));
                     }
                     continue;
@@ -1058,7 +1048,7 @@ async fn read_v2_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bip324::REKEY_INTERVAL;
+    use crate::flux_v2::REKEY_INTERVAL;
     use tokio::net::TcpListener;
 
     const MAINNET_MAGIC: [u8; 4] = [0x24, 0xe9, 0x27, 0x64];
@@ -1276,7 +1266,7 @@ mod tests {
         });
 
         let mut attacker = TcpStream::connect(addr).await.expect("connect");
-        let fake_hs = Bip324Handshake::new(MAINNET_MAGIC, Role::Initiator).unwrap();
+        let fake_hs = FluxV2Handshake::new(MAINNET_MAGIC, Role::Initiator).unwrap();
         let mut flood = Vec::with_capacity(PUBKEY_LEN + MAX_GARBAGE_LEN + 64);
         flood.extend_from_slice(&fake_hs.local_public_key());
         flood.resize(PUBKEY_LEN + MAX_GARBAGE_LEN + 64, 0xaa);
@@ -1302,7 +1292,7 @@ mod tests {
         });
 
         let mut client = TcpStream::connect(addr).await.expect("connect");
-        let init_hs = Bip324Handshake::new(MAINNET_MAGIC, Role::Initiator).unwrap();
+        let init_hs = FluxV2Handshake::new(MAINNET_MAGIC, Role::Initiator).unwrap();
         let init_pk = init_hs.local_public_key();
         let original_garbage = vec![0x42u8; 32];
         let mut tampered_garbage = original_garbage.clone();
@@ -1488,7 +1478,7 @@ mod tests {
             let (mut sock, _) = listener.accept().await.expect("accept");
             let mut init_pk = [0u8; PUBKEY_LEN];
             sock.read_exact(&mut init_pk).await.unwrap();
-            let resp_hs = Bip324Handshake::new(MAINNET_MAGIC, Role::Responder).unwrap();
+            let resp_hs = FluxV2Handshake::new(MAINNET_MAGIC, Role::Responder).unwrap();
             let resp_pk = resp_hs.local_public_key();
             let mut session = resp_hs.complete(&init_pk).unwrap();
             let mut tail =
