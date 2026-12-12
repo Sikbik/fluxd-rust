@@ -2092,6 +2092,9 @@ trait IbdBatchControl {
     fn disable_clean_ibd_buffer(&self) -> Result<(), StoreError> {
         Ok(())
     }
+    fn trim_idle_memtables(&self) -> Result<usize, StoreError> {
+        Ok(0)
+    }
     fn halt_ibd(&self, _reason: &str) {}
 }
 
@@ -2164,6 +2167,13 @@ impl IbdBatchControl for Store {
         match self {
             Store::Memory(store) => store.disable_if_clean(),
             Store::Fjall(store) => store.disable_if_clean(),
+        }
+    }
+
+    fn trim_idle_memtables(&self) -> Result<usize, StoreError> {
+        match self {
+            Store::Memory(_) => Ok(0),
+            Store::Fjall(store) => store.trim_idle_memtables(),
         }
     }
 
@@ -9628,6 +9638,15 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             // not trip the block-download stall timer the instant the next header arrives.
             last_progress_at = Instant::now();
             consecutive_stalls = 0;
+            // Pace asynchronous rotations across quiet polls, including
+            // after journal recovery. Catch-up keeps the original budgets.
+            if should_trim && !*shutdown.borrow() {
+                let rotated = run_blocking_inline(|| chainstate.store().trim_idle_memtables())
+                    .map_err(|err| err.to_string())?;
+                if rotated > 0 && !ibd_memory_dirty {
+                    trim_process_memory();
+                }
+            }
             if ibd_memory_dirty && should_trim {
                 ibd_memory_dirty = false;
                 let rss_before = stats::process_rss_bytes();
@@ -17238,6 +17257,37 @@ mod tests {
         fn reopen(dir: &Path) -> Arc<ChainState<Store>> {
             let db = FjallStore::open(dir.join("db")).unwrap();
             open(dir, Store::fjall(db)).0
+        }
+
+        #[test]
+        fn quiet_tip_never_publishes_an_unfinished_or_failed_shutdown_batch() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("db");
+            let (chain, shutdown) = open(dir.path(), Store::fjall(FjallStore::open(&db).unwrap()));
+            let lock = Mutex::new(());
+            let guard = IbdBatchGuard::enter(&chain, &lock, true, 1).unwrap();
+            let params = chain_params(Network::Regtest);
+            ensure_genesis(&chain, &params, &ValidationFlags::default(), None, &lock).unwrap();
+            let Store::Fjall(store) = chain.store() else {
+                unreachable!()
+            };
+            assert!(store.has_dirty());
+            assert_eq!(chain.store().trim_idle_memtables().unwrap(), 0);
+            assert!(store.has_dirty());
+
+            let blocks = dir.path().join("blocks");
+            let moved = dir.path().join("moved");
+            fs::rename(&blocks, &moved).unwrap();
+            assert!(sync_on_shutdown(chain.as_ref(), &lock).is_err());
+            fs::rename(moved, blocks).unwrap();
+            assert!(*shutdown.borrow());
+            assert!(chain.store().trim_idle_memtables().is_err());
+            drop(guard);
+            drop(chain);
+            let reopened = FjallStore::open(db).unwrap();
+            assert!(!reopened
+                .has_prefix(fluxd_storage::Column::BlockIndex, &[])
+                .unwrap());
         }
 
         fn append(chain: &ChainState<Store>, params: &ChainParams, height: i32) {

@@ -104,7 +104,8 @@ In this case, CPU profiling is the fastest way to confirm the hotspot:
 When using the `fjall` backend, `/stats` includes `db_*` fields:
 
 - Keyspace-level:
-  - `db_write_buffer_bytes` - current global write buffer usage (active + sealed memtables).
+  - `db_block_cache_bytes` and `db_block_cache_capacity_bytes` report current use and the configured capacity of the Fjall read cache. Both are in bytes.
+  - `db_write_buffer_bytes` reports the bytes charged to active and sealed memtables. Snapshots and older database versions can retain memory after a flush, even when this counter reaches zero.
   - `db_max_write_buffer_bytes` - configured max write buffer (after any startup clamping).
   - `db_journal_count` - journals currently on disk.
   - `db_journal_disk_space_bytes` - current journal file size on disk (write-ahead log).

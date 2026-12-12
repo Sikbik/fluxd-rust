@@ -103,6 +103,8 @@ pub struct StatsSnapshot {
     pub pon_sig_blocks: u64,
     pub payout_us: u64,
     pub payout_blocks: u64,
+    pub db_block_cache_bytes: Option<u64>,
+    pub db_block_cache_capacity_bytes: Option<u64>,
     pub db_write_buffer_bytes: Option<u64>,
     pub db_max_write_buffer_bytes: Option<u64>,
     pub db_journal_count: Option<u64>,
@@ -368,6 +370,10 @@ impl StatsSnapshot {
         json.push_str(",\"payout_blocks\":");
         json.push_str(&self.payout_blocks.to_string());
 
+        json.push_str(",\"db_block_cache_bytes\":");
+        push_json_u64_opt(&mut json, self.db_block_cache_bytes);
+        json.push_str(",\"db_block_cache_capacity_bytes\":");
+        push_json_u64_opt(&mut json, self.db_block_cache_capacity_bytes);
         json.push_str(",\"db_write_buffer_bytes\":");
         push_json_u64_opt(&mut json, self.db_write_buffer_bytes);
         json.push_str(",\"db_max_write_buffer_bytes\":");
@@ -617,6 +623,12 @@ impl StatsSnapshot {
         gauge!("fluxd_payout_us_total", self.payout_us);
         gauge!("fluxd_payout_blocks_total", self.payout_blocks);
 
+        if let Some(value) = self.db_block_cache_bytes {
+            gauge!("fluxd_db_block_cache_bytes", value);
+        }
+        if let Some(value) = self.db_block_cache_capacity_bytes {
+            gauge!("fluxd_db_block_cache_capacity_bytes", value);
+        }
         if let Some(value) = self.db_write_buffer_bytes {
             gauge!("fluxd_db_write_buffer_bytes", value);
         }
@@ -1123,6 +1135,8 @@ pub fn snapshot_stats<S: KeyValueStore>(
         pon_sig_blocks: connect.pon_sig_blocks,
         payout_us: connect.payout_us,
         payout_blocks: connect.payout_blocks,
+        db_block_cache_bytes: db.as_ref().map(|db| db.block_cache_bytes),
+        db_block_cache_capacity_bytes: db.as_ref().map(|db| db.block_cache_capacity_bytes),
         db_write_buffer_bytes: db.as_ref().map(|db| db.write_buffer_bytes),
         db_max_write_buffer_bytes: db.as_ref().and_then(|db| db.max_write_buffer_bytes),
         db_journal_count: db.as_ref().map(|db| db.journal_count),
@@ -1210,6 +1224,36 @@ fn json_i64_opt(value: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_cache_usage_and_capacity_round_trip_independently_of_write_buffer() {
+        let snap = StatsSnapshot {
+            db_block_cache_bytes: Some(131072),
+            db_block_cache_capacity_bytes: Some(1048576),
+            db_write_buffer_bytes: Some(0),
+            ..Default::default()
+        };
+        let restored: StatsSnapshot = serde_json::from_str(&snap.to_json()).unwrap();
+        assert_eq!(restored.db_block_cache_bytes, Some(131072));
+        assert_eq!(restored.db_block_cache_capacity_bytes, Some(1048576));
+        assert_eq!(restored.db_write_buffer_bytes, Some(0));
+        let metrics = restored.to_prometheus();
+        for (key, value) in [
+            ("fluxd_db_block_cache_bytes{", "} 131072"),
+            ("fluxd_db_block_cache_capacity_bytes{", "} 1048576"),
+            ("fluxd_db_write_buffer_bytes{", "} 0"),
+        ] {
+            assert!(metrics
+                .lines()
+                .any(|row| row.starts_with(key) && row.ends_with(value)));
+        }
+        let mut old: serde_json::Value = serde_json::from_str(&snap.to_json()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        fields.remove("db_block_cache_bytes");
+        fields.remove("db_block_cache_capacity_bytes");
+        let old: StatsSnapshot = serde_json::from_value(old).unwrap();
+        assert!(!old.to_prometheus().contains("fluxd_db_block_cache_"));
+    }
 
     #[test]
     fn halted_minter_is_visible_in_json_and_metrics() {

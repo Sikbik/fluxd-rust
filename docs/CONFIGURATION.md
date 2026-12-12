@@ -215,6 +215,11 @@ upward at startup (and prints a warning) to avoid long write halts.
 proactively trigger flush + journal GC. When this happens it prints a periodic warning and `/stats`
 will show the relevant `db_*` counters.
 
+At a quiet tip the node can rotate up to four active memtables per poll when Fjall estimates
+more than 16 MiB of retained memtables. It defers work while a snapshot, write batch or flush
+is active. This preserves the configured read cache and sync budgets. The threshold controls
+when to try a flush and does not cap the memory used by the process.
+
 ## Chainstate caching
 
 - `--utxo-cache-entries N`

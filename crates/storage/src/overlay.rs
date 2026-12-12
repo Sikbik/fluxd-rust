@@ -326,6 +326,28 @@ impl<S> WriteOverlayStore<S> {
     }
 }
 
+#[cfg(feature = "fjall")]
+impl WriteOverlayStore<crate::fjall::FjallStore> {
+    /// Rotate only already published memtables. Hold the read lock to exclude
+    /// entry into write-back mode and never flush or deactivate the overlay.
+    pub fn trim_idle_memtables(&self) -> Result<usize, StoreError> {
+        use std::sync::TryLockError;
+
+        let state = match self.overlay.try_read() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return Ok(0),
+            Err(TryLockError::Poisoned(_)) => return Err(self.poisoned()),
+        };
+        self.durability.check()?;
+        if self.is_buffering() || state.dirty_ops != 0 {
+            return Ok(0);
+        }
+        self.inner
+            .trim_idle_memtables()
+            .inspect_err(|err| self.durability.fail(err))
+    }
+}
+
 impl<S: KeyValueStore> WriteOverlayStore<S> {
     /// Atomically flushes all buffered overlay writes into the inner store as one [`WriteBatch`].
     pub fn flush(&self) -> Result<OverlayFlushStats, StoreError> {
