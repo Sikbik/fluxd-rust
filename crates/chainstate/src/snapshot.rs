@@ -1125,6 +1125,8 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut finalize_batch = WriteBatch::new();
         finalize_batch.put(Column::Meta, META_BEST_HEADER_KEY, summary.block_hash);
         finalize_batch.put(Column::Meta, META_BEST_BLOCK_KEY, summary.block_hash);
+        // Snapshots contain no optional index history, even at a matching tip.
+        finalize_batch.delete(Column::Meta, crate::index_readiness::COVERAGE_KEY);
         finalize_batch.put(
             Column::Meta,
             META_SNAPSHOT_IMPORTED_HASH_KEY,
@@ -1359,6 +1361,12 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         verify_imported_header_chain(self, params, tip_hash, tip_height, tip_chainwork)?;
+        // The supplied checksum still covers the original wire bytes. Normalize
+        // the old genesis row while the import is durably marked incomplete.
+        if self.migrate_genesis_utxo()? {
+            utxo_records = utxo_records.checked_sub(1)
+                .ok_or_else(|| SnapshotError::Corrupt("invalid genesis coin count".to_string()))?;
+        }
 
         Ok(SnapshotSummary {
             network: expected_network,
@@ -1639,6 +1647,17 @@ mod tests {
             FlatFileStore::new(dst_dir.path().join("undo"), 1024 * 1024).expect("dst undo");
         let dst = ChainState::new(dst_store, dst_blocks, dst_undo);
 
+        // Even a leftover marker for this exact tip cannot authenticate indexes
+        // on a database populated by the snapshot.
+        use crate::index_readiness::{IndexCoverage, COVERAGE_KEY};
+        let marker = src
+            .store()
+            .get(Column::Meta, COVERAGE_KEY)
+            .unwrap()
+            .unwrap();
+        dst.store()
+            .put(Column::Meta, COVERAGE_KEY, &marker)
+            .unwrap();
         let imported = dst
             .import_snapshot_with_params(
                 &params,
@@ -1646,6 +1665,12 @@ mod tests {
                 &format_sha256_hex(&exported.file_sha256),
             )
             .expect("import snapshot");
+        assert_eq!(dst.active_indexes().unwrap(), IndexCoverage::default());
+        assert!(dst
+            .store()
+            .get(Column::Meta, COVERAGE_KEY)
+            .unwrap()
+            .is_none());
         assert_eq!(imported, exported);
         dst.recover_flatfiles_on_startup()
             .expect("snapshot base has no local block files");
@@ -1743,6 +1768,7 @@ mod tests {
             .expect("connect2 on imported snapshot");
         dst.commit_batch(conn2).expect("commit2");
 
+        assert_eq!(dst.active_indexes().unwrap(), IndexCoverage::default());
         let tip2 = dst.best_block().expect("tip2").unwrap();
         assert_eq!(tip2.height, 2);
         assert_eq!(tip2.hash, block2.header.hash());

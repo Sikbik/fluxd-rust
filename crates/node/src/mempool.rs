@@ -3749,6 +3749,7 @@ mod security_tests {
             value,
             script_pubkey,
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         let mut batch = WriteBatch::new();

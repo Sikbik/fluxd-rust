@@ -59,6 +59,8 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
     let txindex_version = meta_u32(crate::TXINDEX_VERSION_KEY)?;
     let spentindex_version = meta_u32(crate::SPENTINDEX_VERSION_KEY)?;
     let addressindex_version = meta_u32(crate::ADDRESSINDEX_VERSION_KEY)?;
+    let timestamp = fluxd_chainstate::index_readiness::SecondaryIndex::Timestamp;
+    let timestampindex_version = meta_u32(timestamp.version_key())?;
     let blockfilterindex_version = meta_u32(crate::BLOCKFILTERINDEX_VERSION_KEY)?;
 
     let db_dir = data_dir.join("db");
@@ -208,6 +210,8 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
             "expected_spentindex_version": crate::SPENTINDEX_VERSION,
             "addressindex_version": addressindex_version,
             "expected_addressindex_version": crate::ADDRESSINDEX_VERSION,
+            "timestampindex_version": timestampindex_version,
+            "expected_timestampindex_version": timestamp.version(),
             "blockfilterindex_version": blockfilterindex_version,
             "expected_blockfilterindex_version": crate::BLOCKFILTERINDEX_VERSION,
         },

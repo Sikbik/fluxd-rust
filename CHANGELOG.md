@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.0] - 2026-12-12 - Chain Validation and Wallet Recovery
+
+Version 0.5.0 updates historical validation and recovery. Keep an independent backup before upgrading.
+
+### Fixed
+
+- The node checks the full sequence of compact mainnet headers before saving them and keeps recent rollback data even when headers are far ahead of blocks.
+- Historical shielded transactions keep their proof and signature checks during initial sync. The default checkpoint shortcut applies only to transparent scripts.
+- Minting stops if the node cannot read or save its slot record. Check the node log and getmininginfo before restarting the minter.
+- The node saves block and undo data before publishing database changes. Storage failures now reach the shutdown status.
+- UTXO totals and the new UTXO commitment come from one consistent view. The node removes the legacy zero-value genesis output on upgrade.
+- Command parsing tests use temporary data directories so local node settings cannot affect the results.
+
 ## [0.4.0] - 2026-12-11 - Terminal Navigation and Wallet Dashboard
 
 Version 0.4.0 makes the terminal easier to navigate on laptops and wide displays. Wallet actions now sit beside the balances, addresses and recovery information they affect.

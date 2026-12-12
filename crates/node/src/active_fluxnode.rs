@@ -113,6 +113,7 @@ pub struct ActiveFluxnodeIdentity {
     pub fluxbench_daemon_path: Option<PathBuf>,
     pub fluxbench_cli_path: Option<PathBuf>,
     pon_minter_running: AtomicBool,
+    pon_minter_halted: AtomicBool,
     pon_blocks_minted: AtomicU64,
     runtime: Mutex<ActiveFluxnodeRuntimeStatus>,
     managed_bench_child: Mutex<Option<Child>>,
@@ -202,6 +203,7 @@ impl ActiveFluxnodeIdentity {
             fluxbench_daemon_path,
             fluxbench_cli_path,
             pon_minter_running: AtomicBool::new(false),
+            pon_minter_halted: AtomicBool::new(false),
             pon_blocks_minted: AtomicU64::new(0),
             runtime: Mutex::new(ActiveFluxnodeRuntimeStatus {
                 last_tried_confirm_height: -100,
@@ -248,6 +250,15 @@ impl ActiveFluxnodeIdentity {
 
     pub fn set_pon_minter_running(&self, running: bool) {
         self.pon_minter_running.store(running, Ordering::Release);
+    }
+
+    pub fn halt_pon_minter(&self) {
+        self.pon_minter_running.store(false, Ordering::Release);
+        self.pon_minter_halted.store(true, Ordering::Release);
+    }
+
+    pub fn is_pon_minter_halted(&self) -> bool {
+        self.pon_minter_halted.load(Ordering::Acquire)
     }
 
     pub fn is_pon_minter_running(&self) -> bool {
@@ -1088,7 +1099,7 @@ pub fn try_manage_active_fluxnode<S: KeyValueStore>(
         .map(|h| h.height)
         .unwrap_or(best_block.height);
     // Do not attempt confirmations while still in IBD.
-    if best_header_height.saturating_sub(best_block.height) > 2 {
+    if !best_block.meets_minimum_work(&params.consensus) || best_header_height.saturating_sub(best_block.height) > 2 {
         return Ok(None);
     }
 

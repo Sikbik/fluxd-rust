@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationFlags;
 use fluxd_consensus::constants::{CMPHEADERS_VERSION, MAX_CMPCTBLOCK_DEPTH};
@@ -2076,7 +2077,7 @@ async fn handle_getcfilters<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: &Arc<ChainState<S>>,
     payload: &[u8],
 ) -> Result<(), String> {
-    if !chainstate.options().block_filter_index {
+    if !chainstate.index_ready(SecondaryIndex::BlockFilter) {
         return Ok(());
     }
     let req = match parse_getcfilters(payload) {
@@ -2185,7 +2186,7 @@ async fn handle_getcfheaders<S: KeyValueStore + Send + Sync + 'static>(
     chainstate: &Arc<ChainState<S>>,
     payload: &[u8],
 ) -> Result<(), String> {
-    if !chainstate.options().block_filter_index {
+    if !chainstate.index_ready(SecondaryIndex::BlockFilter) {
         return Ok(());
     }
     let req = match parse_getcfheaders(payload) {
@@ -2313,7 +2314,7 @@ async fn handle_getcfcheckpt<S: KeyValueStore + Send + Sync + 'static>(
     cfcheckpt_cache: &Arc<CfCheckptCache>,
     payload: &[u8],
 ) -> Result<(), String> {
-    if !chainstate.options().block_filter_index {
+    if !chainstate.index_ready(SecondaryIndex::BlockFilter) {
         return Ok(());
     }
     let req = match parse_getcfcheckpt(payload) {
@@ -2885,6 +2886,12 @@ mod tests {
         index.set_best_block(&mut batch, &prev_block_hash);
         index.set_best_header(&mut batch, &prev_block_hash);
         chainstate.commit_batch(batch).expect("seed chain");
+        chainstate
+            .publish_rebuilt_index(
+                SecondaryIndex::BlockFilter,
+                &chainstate.best_block().unwrap().unwrap(),
+            )
+            .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -3209,6 +3216,12 @@ mod tests {
         index.set_best_header(&mut batch, &hashes[2_004]);
         index.set_best_block(&mut batch, &hashes[2_004]);
         chainstate.commit_batch(batch).expect("commit chain");
+        chainstate
+            .publish_rebuilt_index(
+                SecondaryIndex::BlockFilter,
+                &chainstate.best_block().unwrap().unwrap(),
+            )
+            .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -3324,6 +3337,12 @@ mod tests {
         index.set_best_header(&mut b_next, &next_hash);
         index.set_best_block(&mut b_next, &next_hash);
         chainstate.commit_batch(b_next).expect("commit next block");
+        chainstate
+            .publish_rebuilt_index(
+                SecondaryIndex::BlockFilter,
+                &chainstate.best_block().unwrap().unwrap(),
+            )
+            .unwrap();
 
         handle_getcfcheckpt(
             &mut server_peer,

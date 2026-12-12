@@ -45,7 +45,7 @@ const TX_RELAY_IBD_MAX_HEADER_GAP: i32 = 100;
 const TX_RELAY_IBD_MAX_TIP_AGE_SECS: i64 = 24 * 60 * 60;
 const TX_RELAY_IBD_POLL_SECS: u64 = 5;
 
-fn should_defer_tx_relay(
+pub(crate) fn should_defer_tx_relay(
     network: fluxd_consensus::params::Network,
     best_header_height: i32,
     best_block_height: i32,
@@ -76,6 +76,9 @@ fn chainstate_in_ibd_for_tx_relay<S: KeyValueStore>(
         .unwrap_or(0);
     let (best_block_height, best_block_time) = match chainstate.best_block().ok().flatten() {
         Some(tip) => {
+            if !tip.meets_minimum_work(&params.consensus) {
+                return true;
+            }
             let block_time = chainstate
                 .header_entry(&tip.hash)
                 .ok()

@@ -6357,6 +6357,9 @@ pub fn check_address_reuse<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     script_pubkey: &[u8],
 ) -> Result<AddressReuseStatus, WalletError> {
+    if !chainstate.index_ready(fluxd_chainstate::index_readiness::SecondaryIndex::Address) {
+        return Err(WalletError::ChainState("addressindex unavailable".into()));
+    }
     let deltas = chainstate
         .address_deltas(script_pubkey)
         .map_err(|err| WalletError::ChainState(err.to_string()))?;

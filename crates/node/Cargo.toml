@@ -60,3 +60,6 @@ zcash_primitives = { workspace = true, features = ["circuits", "non-standard-fee
 zcash_protocol.workspace = true
 zcash_proofs = { workspace = true, features = ["local-prover"] }
 transparent.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -76,45 +76,49 @@ fn parse_display_hash256(hex_str: &str) -> Option<Hash256> {
     Some(out)
 }
 
-fn load_persisted_pon_slot(
-    path: &Path,
-    collateral: &OutPoint,
-) -> (Option<u32>, Option<(u32, Hash256)>) {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (None, None),
-        Err(err) => {
-            log_warn!(
-                "PONMinter: failed to read persisted slot state {}: {err}",
-                path.display()
-            );
-            return (None, None);
-        }
+type SlotGuard = (Option<u32>, Option<(u32, Hash256)>);
+
+fn load_persisted_pon_slot(path: &Path, collateral: &OutPoint) -> Result<SlotGuard, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(err) => return Err(format!("cannot inspect slot state: {err}")),
     };
-    let state: PersistedPonSlotState = match serde_json::from_slice(&bytes) {
-        Ok(state) => state,
-        Err(err) => {
-            log_warn!(
-                "PONMinter: ignoring corrupt persisted slot state {}: {err}",
-                path.display()
-            );
-            return (None, None);
-        }
-    };
-    if state.version != PON_LAST_SLOT_VERSION {
-        return (None, None);
+    if !meta.is_file() || meta.len() > 4096 {
+        return Err("expected a regular slot file no larger than 4096 bytes".into());
     }
-    let expected_txid = hash256_to_hex(&collateral.hash);
-    if !state.collateral_txid.eq_ignore_ascii_case(&expected_txid)
+    let bytes = std::fs::read(path).map_err(|err| format!("cannot read slot state: {err}"))?;
+    let state: PersistedPonSlotState =
+        serde_json::from_slice(&bytes).map_err(|err| format!("invalid slot state: {err}"))?;
+    if state.version != PON_LAST_SLOT_VERSION {
+        return Err("unsupported slot state version".into());
+    }
+    if !state
+        .collateral_txid
+        .eq_ignore_ascii_case(&hash256_to_hex(&collateral.hash))
         || state.collateral_index != collateral.index
     {
-        return (None, None);
+        return Err("slot state belongs to a different collateral".into());
     }
     let minted = match (state.last_minted_slot, state.last_minted_hash.as_deref()) {
-        (Some(slot), Some(hash_hex)) => parse_display_hash256(hash_hex).map(|h| (slot, h)),
-        _ => None,
+        (None, None) => None,
+        (Some(slot), Some(value)) if slot == state.last_attempted_slot => {
+            let hash = parse_display_hash256(value)
+                .filter(|h| *h != [0; 32])
+                .ok_or("invalid minted block hash")?;
+            Some((slot, hash))
+        }
+        _ => return Err("inconsistent minted slot and hash".into()),
     };
-    (Some(state.last_attempted_slot), minted)
+    Ok((Some(state.last_attempted_slot), minted))
+}
+
+fn halt_minter(identity: &ActiveFluxnodeIdentity, path: &Path, err: &str) {
+    identity.halt_pon_minter();
+    log_error!(
+        "PONMinter halted: {}: {err}. Check slot state and storage, then restart. P2P and RPC remain available.",
+        path.display()
+    );
 }
 
 fn save_persisted_pon_slot(
@@ -1095,6 +1099,7 @@ enum EligibilityCheck {
 }
 
 enum MintAttemptOutcome {
+    PersistenceFailure(String),
     /// Tip moved to an earlier-slot block or wall-clock slot advanced during rank coordination wait.
     Skipped,
     /// Clamped `block_time` exceeded `current_slot`, or a peer's block already claimed `current_slot`.
@@ -1199,7 +1204,8 @@ fn evaluate_slot_eligibility<S: KeyValueStore>(
                 return EligibilityCheck::RetryAfter(MINTER_POLL_INTERVAL);
             }
         };
-        if header_height > tip.height + 1
+        if !tip.meets_minimum_work(&params.consensus)
+            || header_height > tip.height.saturating_add(1)
             || now.saturating_sub(prev_entry.time as i64) > MAX_TIP_AGE_FOR_MINTING_SECS
         {
             return EligibilityCheck::RetryAfter(Duration::from_secs(2));
@@ -1304,7 +1310,7 @@ fn reverify_and_mint_pon_block<S: KeyValueStore>(
     flags: &ValidationFlags,
     identity: &ActiveFluxnodeIdentity,
     block_announce: &broadcast::Sender<Hash256>,
-    slot_state_path: Option<&Path>,
+    slot_state_path: &Path,
     tip_hash: Hash256,
     next_height: i32,
     prev_time: u32,
@@ -1383,33 +1389,50 @@ fn reverify_and_mint_pon_block<S: KeyValueStore>(
         }
     };
 
-    // Persist the slot atomically BEFORE assembling/signing the block so a crash or restart
-    // inside this 30-second slot cannot double-mint.
-    if let Some(path) = slot_state_path {
-        if let Err(err) = save_persisted_pon_slot(path, &identity.collateral, current_slot, None) {
-            log_warn!(
-                "PONMinter: failed to persist pre-mint slot {} to {}: {err}",
-                current_slot,
-                path.display()
+    with_reserved_slot(slot_state_path, &identity.collateral, current_slot, || {
+        mint_and_connect_pon_block(
+            chainstate,
+            write_lock,
+            mempool,
+            mempool_policy,
+            fee_estimator,
+            chain_params,
+            flags,
+            identity,
+            block_announce,
+            tip_hash,
+            next_height,
+            block_time,
+            mint_bits,
+        )
+    })
+}
+
+// The caller already checked orphan eligibility under the data directory lock. Replace
+// even an orphan retry with a durable attempted-only record before invoking the signer.
+fn with_reserved_slot(
+    path: &Path,
+    collateral: &OutPoint,
+    slot: u32,
+    mint: impl FnOnce() -> Result<Hash256, String>,
+) -> MintAttemptOutcome {
+    match load_persisted_pon_slot(path, collateral) {
+        Err(err) => return MintAttemptOutcome::PersistenceFailure(err),
+        Ok((Some(previous), minted))
+            if previous > slot || (previous == slot && minted.is_none()) =>
+        {
+            return MintAttemptOutcome::PersistenceFailure(
+                "slot already reserved or regressed".into(),
             );
         }
+        _ => {}
     }
-
-    MintAttemptOutcome::Attempted(mint_and_connect_pon_block(
-        chainstate,
-        write_lock,
-        mempool,
-        mempool_policy,
-        fee_estimator,
-        chain_params,
-        flags,
-        identity,
-        block_announce,
-        tip_hash,
-        next_height,
-        block_time,
-        mint_bits,
-    ))
+    if let Err(err) = save_persisted_pon_slot(path, collateral, slot, None) {
+        return MintAttemptOutcome::PersistenceFailure(format!(
+            "cannot reserve slot {slot}: {err}"
+        ));
+    }
+    MintAttemptOutcome::Attempted(mint())
 }
 
 /// Long-running Proof-of-Node block production task (`PONMinter`).
@@ -1426,30 +1449,24 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
     flags: ValidationFlags,
     block_announce: broadcast::Sender<Hash256>,
     block_notify: Arc<Notify>,
-    slot_state_path: Option<PathBuf>,
+    slot_state_path: PathBuf,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let (mut last_attempted_slot, mut last_minted_block) =
+        match load_persisted_pon_slot(&slot_state_path, &identity.collateral) {
+            Ok(guard) => guard,
+            Err(err) => {
+                halt_minter(&identity, &slot_state_path, &err);
+                return;
+            }
+        };
     identity.set_pon_minter_running(true);
     log_info!(
-        "PONMinter started for collateral {}:{}",
+        "PONMinter started for collateral {}:{} (restored slot {:?})",
         hash256_to_hex(&identity.collateral.hash),
-        identity.collateral.index
+        identity.collateral.index,
+        last_attempted_slot
     );
-
-    // Monotonic slot guard matching C++ `pon-minter.cpp` (`slot <= last_slot` skips), paired with
-    // `last_minted_block` so the same slot may be retried ONLY if our previously minted block for
-    // that slot was orphaned off the active chain (never extending our own block in the same slot).
-    // Reload persisted slot state from `data_dir` so restarting inside a 30s slot cannot double-mint.
-    let (mut last_attempted_slot, mut last_minted_block) = match slot_state_path.as_deref() {
-        Some(path) => {
-            let loaded = load_persisted_pon_slot(path, &identity.collateral);
-            if let Some(slot) = loaded.0 {
-                log_info!("PONMinter: restored persisted last slot guard ({slot})");
-            }
-            loaded
-        }
-        None => (None, None),
-    };
     let is_regtest = params.network == Network::Regtest;
 
     loop {
@@ -1648,7 +1665,7 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
                 &fl,
                 id.as_ref(),
                 &ba,
-                slot_path.as_deref(),
+                &slot_path,
                 tip_hash,
                 next_height,
                 prev_time,
@@ -1658,80 +1675,46 @@ pub async fn pon_minter_loop<S: KeyValueStore + Send + Sync + 'static>(
         })
         .await;
 
-        let persist_slot = |slot: u32, minted: Option<(u32, Hash256)>| {
-            if let Some(ref path) = slot_state_path {
-                if let Err(err) = save_persisted_pon_slot(path, &identity.collateral, slot, minted)
-                {
-                    log_warn!(
-                        "PONMinter: failed to persist slot {} to {}: {err}",
-                        slot,
-                        path.display()
-                    );
-                }
+        let (minted, halt_after_attempt) = match res {
+            Ok(MintAttemptOutcome::PersistenceFailure(err)) => {
+                halt_minter(&identity, &slot_state_path, &err);
+                break;
             }
-        };
-
-        match res {
-            Ok(MintAttemptOutcome::Attempted(Ok(minted_hash))) => {
-                mark_slot_attempted(
-                    &mut last_attempted_slot,
-                    &mut last_minted_block,
-                    current_slot,
-                    Some(minted_hash),
-                );
-                if let Some(slot) = last_attempted_slot {
-                    persist_slot(slot, last_minted_block);
-                }
-            }
-            Ok(MintAttemptOutcome::Attempted(Err(err))) => {
-                mark_slot_attempted(
-                    &mut last_attempted_slot,
-                    &mut last_minted_block,
-                    current_slot,
-                    None,
-                );
-                if let Some(slot) = last_attempted_slot {
-                    persist_slot(slot, last_minted_block);
-                }
-                log_warn!("PONMinter: failed to mint block at height {next_height}: {err}");
-            }
-            Ok(MintAttemptOutcome::SlotExhausted) => {
-                mark_slot_attempted(
-                    &mut last_attempted_slot,
-                    &mut last_minted_block,
-                    current_slot,
-                    None,
-                );
-                if let Some(slot) = last_attempted_slot {
-                    persist_slot(slot, last_minted_block);
-                }
-            }
-            Ok(MintAttemptOutcome::Skipped) => {}
+            Ok(MintAttemptOutcome::Skipped) => continue,
             Ok(MintAttemptOutcome::TransientError(err)) => {
                 log_warn!("PONMinter: {err}");
                 if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
                     break;
                 }
+                continue;
             }
-            Err(err) => {
-                // Conservatively mark the slot attempted on task join/panic errors because the
-                // blocking task may have already signed or broadcast a block before aborting.
-                mark_slot_attempted(
-                    &mut last_attempted_slot,
-                    &mut last_minted_block,
-                    current_slot,
-                    None,
-                );
-                if let Some(slot) = last_attempted_slot {
-                    persist_slot(slot, last_minted_block);
-                }
-                log_warn!(
-                    "PONMinter: mint task join error (slot {current_slot} marked attempted): {err}"
-                );
-                if wait_interruptible(MINTER_POLL_INTERVAL, &block_notify, &mut shutdown_rx).await {
-                    break;
-                }
+            Ok(MintAttemptOutcome::Attempted(Ok(hash))) => (Some(hash), None),
+            Ok(MintAttemptOutcome::Attempted(Err(err))) => {
+                log_warn!("PONMinter: failed to mint block at height {next_height}: {err}");
+                (None, None)
             }
+            Ok(MintAttemptOutcome::SlotExhausted) => (None, None),
+            // A failed task may already have signed. Keep the durable reservation and halt.
+            Err(err) => (None, Some(format!("uncertain mint task outcome: {err}"))),
+        };
+        mark_slot_attempted(
+            &mut last_attempted_slot,
+            &mut last_minted_block,
+            current_slot,
+            minted,
+        );
+        if let Err(err) = save_persisted_pon_slot(
+            &slot_state_path,
+            &identity.collateral,
+            current_slot,
+            last_minted_block,
+        ) {
+            halt_minter(&identity, &slot_state_path, &err);
+            break;
+        }
+        if let Some(err) = halt_after_attempt {
+            halt_minter(&identity, &slot_state_path, &err);
+            break;
         }
     }
 
@@ -2823,6 +2806,7 @@ mod tests {
                     value: 50_000,
                     script_pubkey: p2sh_spk.clone(),
                     height: 0,
+                    tx_version: None,
                     is_coinbase: false,
                 };
                 utxo_batch.put(
@@ -3037,6 +3021,7 @@ mod tests {
                 value: 100_000,
                 script_pubkey: vec![0x51],
                 height: 0,
+                tx_version: None,
                 is_coinbase: false,
             }
             .encode(),
@@ -3429,7 +3414,7 @@ mod tests {
         // Persist pre-mint slot state (as done before signing / on join error), then reload as after restart.
         save_persisted_pon_slot(&state_path, &collateral, slot, None).expect("save slot");
         let (reloaded_attempted, reloaded_minted) =
-            load_persisted_pon_slot(&state_path, &collateral);
+            load_persisted_pon_slot(&state_path, &collateral).expect("valid slot");
         assert_eq!(reloaded_attempted, Some(slot));
         assert_eq!(reloaded_minted, None);
 
@@ -3452,25 +3437,71 @@ mod tests {
         let fake_hash = [0xde; 32];
         save_persisted_pon_slot(&state_path, &collateral, slot, Some((slot, fake_hash)))
             .expect("save minted");
-        let (attempted2, minted2) = load_persisted_pon_slot(&state_path, &collateral);
+        let (attempted2, minted2) =
+            load_persisted_pon_slot(&state_path, &collateral).expect("valid slot");
         assert_eq!(attempted2, Some(slot));
         assert_eq!(minted2, Some((slot, fake_hash)));
 
-        // Different collateral ignores stale state; corrupt file falls back cleanly to (None, None).
         let other_collateral = OutPoint {
             hash: [0x99; 32],
             index: 1,
         };
-        assert_eq!(
-            load_persisted_pon_slot(&state_path, &other_collateral),
-            (None, None)
-        );
+        assert!(load_persisted_pon_slot(&state_path, &other_collateral).is_err());
         std::fs::write(&state_path, b"{not-valid-json").expect("write corrupt");
-        assert_eq!(
-            load_persisted_pon_slot(&state_path, &collateral),
-            (None, None)
-        );
+        assert!(load_persisted_pon_slot(&state_path, &collateral).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn reservation_must_be_durable_and_monotonic_before_minting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PON_LAST_SLOT_FILE_NAME);
+        let id = OutPoint {
+            hash: [8; 32],
+            index: 3,
+        };
+        assert_eq!(load_persisted_pon_slot(&path, &id).unwrap(), (None, None));
+        let forbidden = || panic!("signer called without a reservation");
+        let attempt = with_reserved_slot(&path, &id, 95, || {
+            assert_eq!(
+                load_persisted_pon_slot(&path, &id).unwrap(),
+                (Some(95), None)
+            );
+            Ok([4; 32])
+        });
+        assert!(matches!(attempt, MintAttemptOutcome::Attempted(Ok(_))));
+        for slot in [94, 95] {
+            assert!(matches!(
+                with_reserved_slot(&path, &id, slot, forbidden),
+                MintAttemptOutcome::PersistenceFailure(_)
+            ));
+        }
+        let invalid = path.join("unwritable");
+        assert!(matches!(
+            with_reserved_slot(&invalid, &id, 96, forbidden),
+            MintAttemptOutcome::PersistenceFailure(_)
+        ));
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for (key, value) in [
+            ("version", serde_json::json!(99)),
+            ("last_minted_slot", serde_json::json!(99)),
+            ("last_minted_hash", serde_json::json!("bad")),
+        ] {
+            let mut data = original.clone();
+            data[key] = value;
+            std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            assert!(matches!(
+                with_reserved_slot(&path, &id, 96, forbidden),
+                MintAttemptOutcome::PersistenceFailure(_)
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let dangling = dir.path().join("dangling");
+            std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+            assert!(load_persisted_pon_slot(&dangling, &id).is_err());
+        }
     }
 }

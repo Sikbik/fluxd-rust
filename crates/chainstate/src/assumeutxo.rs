@@ -2020,6 +2020,7 @@ mod tests {
             value: 1_000_000 * 100_000_000,
             script_pubkey: vec![0x51],
             height: 2,
+            tx_version: None,
             is_coinbase: false,
         };
         let mut tamper_batch = WriteBatch::new();

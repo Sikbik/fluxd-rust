@@ -9,7 +9,7 @@ Compares consensus and FluxNode state over JSON-RPC at a shared block height:
   - Next FluxNode payment winners per tier (fluxnodecurrentwinner)
   - Pending start list and DoS protection list (getstartlist, getdoslist)
   - Optional sampled delegate state (listfluxnodedelegates)
-  - Optional full UTXO set parity (gettxoutsetinfo)
+  - Optional UTXO totals, legacy hash and shared V1 commitment (gettxoutsetinfo)
 
 One-shot exit codes are 0 for agreement, 1 for divergence and 2 for an incomplete comparison.
 Watch mode exits with code 2 after three consecutive incomplete comparisons by default.
@@ -24,9 +24,46 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from decimal import Decimal, DecimalException, Inexact, localcontext
 from typing import Any
 
-UTXO_FIELDS = ("txouts", "total_amount", "hash_serialized")
+UTXO_FIELDS = ("txouts", "hash_serialized")
+COMMITMENT_FIELD = "utxo_commitment_v1"
+
+
+def checked_zat(value: Any) -> int:
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError("invalid zatoshi amount")
+    return value
+
+
+def total_amount_zat(utxo: dict[str, Any]) -> int:
+    # Rust's display amount can be rounded by the JSON serializer. Prefer
+    # the exact integer even when both peers also return a display amount.
+    if "total_amount_zat" in utxo:
+        return checked_zat(utxo["total_amount_zat"])
+    amount = utxo.get("total_amount")
+    if type(amount) not in (Decimal, int):
+        raise ValueError("missing or invalid total_amount")
+    try:
+        # Trap rounding during *both* scaling and integer conversion. This
+        # accepts trailing zeroes and rejects even tiny sub-zatoshi tails.
+        with localcontext() as ctx:
+            ctx.traps[Inexact] = True
+            scaled = Decimal(amount).scaleb(8).to_integral_exact()
+            if not scaled.is_finite() or not 0 <= scaled < 2**63:
+                raise ValueError("total_amount out of range")
+            return int(scaled)
+    except DecimalException as exc:
+        raise ValueError("inexact total_amount") from exc
+
+
+def valid_digest(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in "0123456789abcdefABCDEF" for char in value)
+    )
 
 
 class RpcClient:
@@ -58,7 +95,7 @@ class RpcClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(resp.read().decode("utf-8"), parse_float=Decimal)
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"RPC {method} HTTP {exc.code}: {body}") from exc
@@ -168,7 +205,14 @@ def diff_snapshots(
         )
 
     if "utxo" in cpp and "utxo" in rust:
-        for field in UTXO_FIELDS:
+        cpp_zat = total_amount_zat(cpp["utxo"])
+        rust_zat = total_amount_zat(rust["utxo"])
+        if cpp_zat != rust_zat:
+            diffs.append(f"gettxoutsetinfo[total_amount_zat] mismatch: cpp={cpp_zat} rust={rust_zat}")
+        fields = UTXO_FIELDS
+        if COMMITMENT_FIELD in cpp["utxo"] and COMMITMENT_FIELD in rust["utxo"]:
+            fields += (COMMITMENT_FIELD,)
+        for field in fields:
             if cpp["utxo"].get(field) != rust["utxo"].get(field):
                 diffs.append(
                     f"gettxoutsetinfo[{field}] mismatch: cpp={cpp['utxo'].get(field)} "
@@ -189,7 +233,7 @@ def extract_value_pools(blockchain_info: dict[str, Any]) -> dict[str, int]:
     for entry in blockchain_info.get("valuePools", []):
         pool_id = entry.get("id")
         if pool_id in ("sprout", "sapling") and "chainValueZat" in entry:
-            pools[pool_id] = int(entry["chainValueZat"])
+            pools[pool_id] = checked_zat(entry["chainValueZat"])
     return pools
 
 
@@ -226,7 +270,9 @@ def compare_once(
     rust_rpc: RpcClient,
     check_utxo: bool,
     delegate_samples: int,
+    require_utxo_commitment: bool = False,
 ) -> tuple[bool | None, int]:
+    check_utxo = check_utxo or require_utxo_commitment
     cpp_height = int(cpp_rpc.call("getblockcount"))
     rust_height = int(rust_rpc.call("getblockcount"))
     common = min(cpp_height, rust_height)
@@ -279,8 +325,24 @@ def compare_once(
             return None, common
         if check_utxo:
             utxo = snap["utxo"]
-            if not isinstance(utxo, dict) or any(utxo.get(key) is None for key in UTXO_FIELDS):
+            if (
+                not isinstance(utxo, dict)
+                or type(utxo.get("txouts")) is not int
+                or utxo["txouts"] < 0
+                or not valid_digest(utxo.get("hash_serialized"))
+            ):
                 print("[RETRY] incomplete UTXO statistics")
+                return None, common
+            try:
+                utxo["total_amount_zat"] = total_amount_zat(utxo)
+            except ValueError:
+                print("[RETRY] missing or invalid UTXO amount")
+                return None, common
+            if (
+                (require_utxo_commitment or COMMITMENT_FIELD in utxo)
+                and not valid_digest(utxo.get(COMMITMENT_FIELD))
+            ):
+                print("[RETRY] missing or invalid V1 UTXO commitment")
                 return None, common
             if (utxo.get("height"), utxo.get("bestblock")) != expected:
                 print("[RETRY] UTXO statistics are not pinned to the comparison tip")
@@ -293,11 +355,15 @@ def compare_once(
             print(f"  - {line}", file=sys.stderr)
         return False, cpp_snap["height"]
 
+    utxo_scope = ""
+    if check_utxo:
+        full = all(COMMITMENT_FIELD in snap["utxo"] for snap in (cpp_snap, rust_snap))
+        utxo_scope = " utxo=full-v1" if full else " utxo=legacy"
     print(
         f"[OK] height={cpp_snap['height']} hash={cpp_snap['tip_hash'][:16]}... "
         f"confirmed={len(cpp_snap['fluxnode_list'])} "
         f"starts={len(cpp_snap['start_list'])} dos={len(cpp_snap['dos_list'])} "
-        f"pools={cpp_snap['value_pools']}"
+        f"pools={cpp_snap['value_pools']}{utxo_scope}"
     )
     return True, cpp_snap["height"]
 
@@ -330,7 +396,7 @@ def run_self_test() -> int:
         "winners": {"Cumulus Winner": {"collateral": f"COutPoint({'b'*64}, 0)"}},
         "start_list": [{"collateral": f"COutPoint({'c'*64}, 1)"}],
         "dos_list": [],
-        "utxo": {"txouts": 10, "total_amount": 500.0, "hash_serialized": "d" * 64},
+        "utxo": {"txouts": 10, "total_amount": 500, "hash_serialized": "d" * 64},
     }
     rust_same = json.loads(json.dumps(base))
     rust_same["start_list"] = [{"collateral": f"{'c'*64}:1"}]
@@ -354,6 +420,11 @@ def main() -> int:
     parser.add_argument("--rust-user", default="flux")
     parser.add_argument("--rust-pass", default="")
     parser.add_argument("--check-utxo", action="store_true", help="Also compare gettxoutsetinfo")
+    parser.add_argument(
+        "--require-utxo-commitment",
+        action="store_true",
+        help="Require both peers to return utxo_commitment_v1 (implies --check-utxo)",
+    )
     parser.add_argument(
         "--delegate-samples",
         type=int,
@@ -382,8 +453,12 @@ def main() -> int:
     incomplete = 0
     while True:
         try:
-            ok, _ = compare_once(cpp_rpc, rust_rpc, args.check_utxo, args.delegate_samples)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            ok, _ = compare_once(
+                cpp_rpc, rust_rpc, args.check_utxo, args.delegate_samples, args.require_utxo_commitment
+            )
+        except (
+            OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, DecimalException
+        ) as exc:
             # An unavailable or incomplete RPC response is not a consensus mismatch.
             # Avoid printing untrusted response bodies or credentials.
             print(f"[RETRY] RPC comparison failed ({type(exc).__name__})", file=sys.stderr)

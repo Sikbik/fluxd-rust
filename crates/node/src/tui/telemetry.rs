@@ -104,7 +104,7 @@ pub(super) fn draw(
             let filter = if s.block_filter_index_enabled {
                 s.block_filter_index_height
                     .map(|n| format!("#{}", fmt_int(i64::from(n))))
-                    .unwrap_or_else(|| "Starting".into())
+                    .unwrap_or_else(|| "Unavailable".into())
             } else {
                 "Off".into()
             };
@@ -441,7 +441,7 @@ fn draw_operator(frame: Frame<'_, '_>, state: &mut TuiState, fn_rect: Rect) {
             if snap.esplora_enabled {
                 svc_parts.push("Esplora");
             }
-            if snap.block_filter_index_enabled {
+            if snap.block_filter_index_height.is_some() {
                 svc_parts.push("BIP157");
             }
             let svc_text = if svc_parts.is_empty() {

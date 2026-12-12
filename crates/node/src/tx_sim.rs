@@ -2629,6 +2629,7 @@ mod tests {
             value,
             script_pubkey,
             height,
+            tx_version: None,
             is_coinbase,
         };
         let key = outpoint_key_bytes(outpoint);

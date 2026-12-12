@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::metrics::ConnectMetrics;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationMetrics;
@@ -1005,17 +1006,9 @@ pub fn snapshot_stats<S: KeyValueStore>(
             None => (None, None, false),
         };
     let block_filter_index_enabled = chainstate.options().block_filter_index;
-    let block_filter_index_height = if block_filter_index_enabled {
-        best_block.and_then(|tip| {
-            chainstate
-                .block_filter_header(&tip.hash)
-                .ok()
-                .flatten()
-                .map(|_| tip.height)
-        })
-    } else {
-        None
-    };
+    let block_filter_index_height = best_block
+        .filter(|_| chainstate.index_ready(SecondaryIndex::BlockFilter))
+        .map(|tip| tip.height);
     let electrum_addr = crate::configured_electrum_addr();
     let esplora_addr = crate::configured_esplora_addr();
     let dashboard_addr = crate::configured_dashboard_addr();

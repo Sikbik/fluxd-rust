@@ -15,7 +15,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -74,3 +74,30 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Fail closed on poisoned state in release daemons. Keep third-party arithmetic unchanged.
+panic = "abort"
+
+[profile.release.package.fluxd-chainstate]
+overflow-checks = true
+
+[profile.release.package.fluxd-consensus]
+overflow-checks = true
+
+[profile.release.package.fluxd-fluxnode]
+overflow-checks = true
+
+[profile.release.package.fluxd-pon]
+overflow-checks = true
+
+[profile.release.package.fluxd-pow]
+overflow-checks = true
+
+[profile.release.package.fluxd-primitives]
+overflow-checks = true
+
+[profile.release.package.fluxd-script]
+overflow-checks = true
+
+[profile.release.package.fluxd-shielded]
+overflow-checks = true

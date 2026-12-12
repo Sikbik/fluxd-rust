@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::utxo::UtxoEntry;
 use fluxd_consensus::params::ChainParams;
@@ -918,7 +919,7 @@ fn resolve_prevout_for_search<S: KeyValueStore>(
             return Some((prev.script_pubkey, prev.value));
         }
     }
-    if !chainstate.options().index_tx {
+    if !chainstate.index_ready(SecondaryIndex::Tx) {
         return None;
     }
     let loc = chainstate.tx_location(&outpoint.hash).ok()??;
@@ -1066,12 +1067,12 @@ fn build_address_search_json<S: KeyValueStore>(
     address: &str,
     script_pubkey: &[u8],
 ) -> Result<Value, String> {
-    if !chainstate.options().index_address {
+    if !chainstate.index_ready(SecondaryIndex::Address) {
         return Ok(json!({
             "type": "address",
             "address": address,
             "index_required": true,
-            "hint": "Start fluxd with --addressindex or --explorer to query transparent address balances, UTXOs, and history locally.",
+            "hint": "Enable --addressindex and rebuild missing history with --reindex-txindex --reindex-addressindex.",
         }));
     }
 
@@ -1422,11 +1423,11 @@ pub fn handle_search_query<S: KeyValueStore>(
                 );
             }
             Ok(None) => {
-                if !chainstate.options().index_tx {
+                if !chainstate.index_ready(SecondaryIndex::Tx) {
                     let body = serde_json::to_string(&json!({
                         "error": "hash not found in local blocks or mempool",
                         "index_required": true,
-                        "hint": "Start fluxd with --txindex or --explorer to look up confirmed transactions by txid.",
+                        "hint": "Enable --txindex and rebuild missing history with --reindex-txindex.",
                     }))
                     .unwrap_or_else(|_| "{\"error\":\"not found\"}".to_string());
                     return ("404 Not Found", body);

@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use smallvec::SmallVec;
 
@@ -23,6 +23,55 @@ impl fmt::Display for StoreError {
 }
 
 impl std::error::Error for StoreError {}
+
+/// A failed write or fsync can leave completion uncertain. All writers for one
+/// database share this latch until startup recovery opens a fresh instance.
+#[derive(Default)]
+pub struct Durability {
+    failure: OnceLock<String>,
+    on_failure: OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
+    before_publish: OnceLock<Box<dyn Fn() -> Result<(), StoreError> + Send + Sync>>,
+}
+
+impl Durability {
+    /// Install once at startup, before allowing concurrent writers. The barrier
+    /// must only sync external data, never call back into the overlay.
+    pub fn configure(
+        &self,
+        before_publish: impl Fn() -> Result<(), StoreError> + Send + Sync + 'static,
+        on_failure: impl Fn(&str) + Send + Sync + 'static,
+    ) {
+        assert!(self.before_publish.set(Box::new(before_publish)).is_ok());
+        assert!(self.on_failure.set(Box::new(on_failure)).is_ok());
+    }
+
+    pub fn fail(&self, reason: impl fmt::Display) {
+        let reason = reason.to_string();
+        if self.failure.set(reason).is_ok() {
+            if let Some(notify) = self.on_failure.get() {
+                notify(self.failure.get().expect("failure recorded"));
+            }
+        }
+    }
+
+    pub fn check(&self) -> Result<(), StoreError> {
+        match self.failure.get() {
+            Some(reason) => Err(StoreError::Backend(format!(
+                "storage halted, restart required after durability failure: {reason}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn publish<T>(&self, write: impl FnOnce() -> Result<T, StoreError>) -> Result<T, StoreError> {
+        self.check()?;
+        if let Some(sync) = self.before_publish.get() {
+            sync().inspect_err(|err| self.fail(err))?;
+        }
+        self.check()?;
+        write().inspect_err(|err| self.fail(err))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum Column {

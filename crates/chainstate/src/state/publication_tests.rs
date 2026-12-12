@@ -1,0 +1,629 @@
+use super::*;
+use fluxd_storage::memory::MemoryStore;
+use fluxd_storage::overlay::WriteOverlayStore;
+use fluxd_storage::{PrefixVisitor, ReadSnapshot, ScanResult};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+#[derive(Debug, PartialEq)]
+enum Pause {
+    Read(Column),
+    Scanned(Column),
+    Written,
+    Snapshot,
+}
+
+enum Fault {
+    BeforeWrite,
+    AfterWrite,
+    Scan,
+}
+
+#[derive(Default)]
+struct TestStore {
+    inner: MemoryStore,
+    pause: Mutex<Option<(Pause, Sender<()>, Receiver<()>)>>,
+    fault: Mutex<Option<Fault>>,
+}
+
+impl TestStore {
+    // Pause only after the backend has released its own locks. Channels impose
+    // the exact interleaving. Timeouts just bound a regression that deadlocks.
+    fn during<T: Send>(
+        &self,
+        at: Pause,
+        operation: impl FnOnce() -> T + Send,
+        interleave: impl FnOnce(),
+    ) -> T {
+        let (reached, wait) = channel();
+        let (resume, go) = channel();
+        *self.pause.lock().unwrap() = Some((at, reached, go));
+        std::thread::scope(|scope| {
+            let task = scope.spawn(operation);
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            interleave();
+            resume.send(()).unwrap();
+            task.join().unwrap()
+        })
+    }
+
+    fn checkpoint(&self, at: Pause) {
+        let gate = self
+            .pause
+            .lock()
+            .unwrap()
+            .take_if(|(point, _, _)| *point == at);
+        if let Some((_, reached, go)) = gate {
+            reached.send(()).unwrap();
+            go.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    }
+}
+
+impl KeyValueStore for TestStore {
+    fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let value = self.inner.get(column, key)?;
+        self.checkpoint(Pause::Read(column));
+        Ok(value)
+    }
+
+    fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        self.inner.put(column, key, value)
+    }
+
+    fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
+        self.inner.delete(column, key)
+    }
+
+    fn scan_prefix(&self, column: Column, prefix: &[u8]) -> Result<ScanResult, StoreError> {
+        self.inner.scan_prefix(column, prefix)
+    }
+
+    fn for_each_prefix<'a>(
+        &self,
+        column: Column,
+        prefix: &[u8],
+        visitor: &mut PrefixVisitor<'a>,
+    ) -> Result<(), StoreError> {
+        self.inner.for_each_prefix(column, prefix, visitor)?;
+        self.checkpoint(Pause::Scanned(column));
+        if self
+            .fault
+            .lock()
+            .unwrap()
+            .take_if(|f| matches!(f, Fault::Scan))
+            .is_some()
+        {
+            return Err(StoreError::Backend("injected scan failure".into()));
+        }
+        Ok(())
+    }
+
+    fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
+        let fault = self.fault.lock().unwrap().take();
+        if matches!(fault, Some(Fault::BeforeWrite)) {
+            return Err(StoreError::Backend("injected write failure".into()));
+        }
+        self.inner.write_batch(batch)?;
+        self.checkpoint(Pause::Written);
+        if matches!(fault, Some(Fault::AfterWrite)) {
+            return Err(StoreError::Backend("injected late write failure".into()));
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Box<dyn ReadSnapshot> {
+        let snapshot = self.inner.snapshot();
+        self.checkpoint(Pause::Snapshot);
+        snapshot
+    }
+}
+
+fn test_state<S: KeyValueStore>(store: S) -> (tempfile::TempDir, ChainState<S>) {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = FlatFileStore::new(dir.path(), 1_000_000).unwrap();
+    let undo = FlatFileStore::new_with_prefix(dir.path(), "undo", 1_000_000).unwrap();
+    let state = ChainState::new_with_utxo_cache_capacity_and_options(
+        Arc::new(store),
+        blocks,
+        undo,
+        16,
+        ChainStateOptions {
+            prune_undo: false,
+            ..ChainStateOptions::standard()
+        },
+    );
+    (dir, state)
+}
+
+fn coin(value: i64) -> UtxoEntry {
+    UtxoEntry {
+        value,
+        height: 2,
+        tx_version: None,
+        is_coinbase: true,
+        script_pubkey: vec![0x51],
+    }
+}
+
+fn outpoint() -> OutPoint {
+    OutPoint {
+        hash: [0x20; 32],
+        index: 1,
+    }
+}
+
+fn header(height: i32) -> HeaderEntry {
+    HeaderEntry {
+        prev_hash: [0; 32],
+        skip_hash: [0; 32],
+        height,
+        time: 1,
+        bits: 1,
+        chainwork: [0; 32],
+        status: status_with_header(0),
+    }
+}
+
+fn record(last_paid_height: u32) -> FluxnodeRecord {
+    FluxnodeRecord {
+        collateral: outpoint(),
+        status: FluxnodeStatus::Confirmed,
+        tier: 1,
+        start_height: 1,
+        confirmed_height: 2,
+        last_confirmed_height: 3,
+        last_paid_height,
+        collateral_value: 10,
+        operator_pubkey: KeyId([2; 32]),
+        collateral_pubkey: None,
+        p2sh_script: None,
+        delegates: None,
+        ip: String::new(),
+        ip_raw: None,
+    }
+}
+
+#[test]
+fn old_point_reads_cannot_repopulate_committed_caches() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let store = cs.store();
+    let key = outpoint_key_bytes(&outpoint());
+    let hash = [0x10; 32];
+    let mut seed = WriteBatch::new();
+    cs.index.put_header(&mut seed, &hash, &header(2));
+    cs.utxos.put(&mut seed, &outpoint(), &coin(7));
+    seed.put(Column::FluxnodeKey, hash, [1; 32]);
+    store.write_batch(&seed).unwrap();
+
+    let mut spent = WriteBatch::new();
+    cs.utxos.delete(&mut spent, &outpoint());
+    let observed = store.during(
+        Pause::Read(Column::Utxo),
+        || cs.utxo_entry(&outpoint()),
+        || cs.commit_batch(spent).unwrap(),
+    );
+    assert_eq!(observed.unwrap(), Some(coin(7)));
+    assert!(cs
+        .utxo_entry_for_spend(key, &mut UtxoCacheStats::default())
+        .unwrap()
+        .is_none());
+    assert!(cs.utxo_entry(&outpoint()).unwrap().is_none());
+
+    let mut changed = WriteBatch::new();
+    cs.index.put_header(&mut changed, &hash, &header(3));
+    store
+        .during(
+            Pause::Read(Column::HeaderIndex),
+            || cs.header_entry(&hash),
+            || cs.commit_batch(changed).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(cs.header_entry(&hash).unwrap().unwrap().height, 3);
+
+    let mut changed = WriteBatch::new();
+    changed.delete(Column::FluxnodeKey, hash);
+    store
+        .during(
+            Pause::Read(Column::FluxnodeKey),
+            || cs.fluxnode_key(KeyId(hash)),
+            || cs.commit_batch(changed).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(cs.fluxnode_key(KeyId(hash)).unwrap(), None);
+
+    // Even an observed absence is cached for these columns.
+    let stats = UtxoStats {
+        txouts: 1,
+        total_amount: 17,
+    };
+    let mut changed = WriteBatch::new();
+    changed.put(Column::Meta, UTXO_STATS_KEY, stats.encode());
+    store
+        .during(
+            Pause::Read(Column::Meta),
+            || cs.utxo_stats(),
+            || cs.commit_batch(changed).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(cs.utxo_stats().unwrap(), Some(stats));
+    let pools = ValuePools {
+        sapling: 2,
+        sprout: 1,
+    };
+    let mut changed = WriteBatch::new();
+    changed.put(Column::Meta, VALUE_POOLS_KEY, pools.encode());
+    store
+        .during(
+            Pause::Read(Column::Meta),
+            || cs.value_pools(),
+            || cs.commit_batch(changed).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(cs.value_pools().unwrap(), Some(pools));
+}
+
+#[test]
+fn reads_inside_publication_bypass_old_hits_and_never_fill() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let mut seed = WriteBatch::new();
+    cs.utxos.put(&mut seed, &outpoint(), &coin(7));
+    cs.commit_batch(seed).unwrap();
+    let mut changed = WriteBatch::new();
+    cs.utxos.put(&mut changed, &outpoint(), &coin(8));
+    cs.store_unconnected_block_bytes(&mut changed, &[0x55; 32], b"pending");
+    cs.store()
+        .during(
+            Pause::Written,
+            || cs.commit_batch(changed),
+            || {
+                assert_eq!(cs.utxo_entry(&outpoint()).unwrap(), Some(coin(8)));
+                assert!(cs.has_unconnected_block(&[0x55; 32]).unwrap());
+                let key = outpoint_key_bytes(&outpoint());
+                assert_eq!(
+                    cs.utxo_cache.lock().unwrap().get(&key),
+                    Some(coin(7).encode().as_slice())
+                );
+            },
+        )
+        .unwrap();
+    assert_eq!(cs.utxo_entry(&outpoint()).unwrap(), Some(coin(8)));
+    assert_eq!(cs.generation() & 1, 0);
+}
+
+#[test]
+fn rebuilds_cannot_overwrite_a_concurrent_commit() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let stats = UtxoStats {
+        txouts: 1,
+        total_amount: 17,
+    };
+    let mut changed = WriteBatch::new();
+    cs.utxos.put(&mut changed, &outpoint(), &coin(17));
+    changed.put(Column::Meta, UTXO_STATS_KEY, stats.encode());
+    let result = cs.store().during(
+        Pause::Scanned(Column::Utxo),
+        || cs.ensure_utxo_stats(),
+        || cs.commit_batch(changed).unwrap(),
+    );
+    assert_eq!(result.unwrap(), stats);
+    assert_eq!(
+        cs.store().get(Column::Meta, UTXO_STATS_KEY).unwrap(),
+        Some(stats.encode())
+    );
+
+    let pools = ValuePools {
+        sapling: 3,
+        sprout: 4,
+    };
+    let mut changed = WriteBatch::new();
+    changed.put(Column::Meta, VALUE_POOLS_KEY, pools.encode());
+    assert_eq!(cs.value_pools().unwrap(), None);
+    let result = cs.store().during(
+        Pause::Read(Column::Meta),
+        || cs.ensure_value_pools(),
+        || cs.commit_batch(changed).unwrap(),
+    );
+    assert_eq!(result.unwrap(), pools);
+    assert_eq!(
+        cs.store().get(Column::Meta, VALUE_POOLS_KEY).unwrap(),
+        Some(pools.encode())
+    );
+}
+
+#[test]
+fn failed_writes_and_uncommitted_header_flags_never_escape() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let hash = [3; 32];
+    let mut seed = WriteBatch::new();
+    cs.index.put_header(&mut seed, &hash, &header(5));
+    cs.utxos.put(&mut seed, &outpoint(), &coin(10));
+    let key = outpoint_key_bytes(&outpoint());
+    seed.put(Column::Fluxnode, key.as_bytes(), record(6).encode());
+    cs.commit_batch(seed).unwrap();
+    assert_eq!(
+        cs.payments_cache().unwrap().records_by_outpoint[&key],
+        record(6)
+    );
+
+    let mut changed = WriteBatch::new();
+    cs.mark_header_failed(&mut changed, &hash).unwrap();
+    assert!(!cs.header_entry(&hash).unwrap().unwrap().is_failed());
+    cs.utxos.delete(&mut changed, &outpoint());
+    changed.put(Column::Fluxnode, key.as_bytes(), record(7).encode());
+
+    for (fault, written) in [(Fault::BeforeWrite, false), (Fault::AfterWrite, true)] {
+        *cs.store().fault.lock().unwrap() = Some(fault);
+        assert!(cs
+            .commit_batch(changed.clone())
+            .unwrap_err()
+            .failure_class()
+            .is_local());
+        assert_eq!(cs.generation() & 1, 0);
+        assert_eq!(
+            cs.header_entry(&hash).unwrap().unwrap().is_failed(),
+            written
+        );
+        assert_eq!(cs.utxo_entry(&outpoint()).unwrap().is_none(), written);
+        assert_eq!(
+            cs.payments_cache().unwrap().records_by_outpoint[&key],
+            record(if written { 7 } else { 6 })
+        );
+    }
+    cs.commit_batch(changed).unwrap();
+}
+
+#[test]
+fn failed_commit_fences_outstanding_fills_even_if_the_backend_applied_it() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let key = outpoint_key_bytes(&outpoint());
+    cs.store()
+        .put(Column::Utxo, key.as_bytes(), &coin(3).encode())
+        .unwrap();
+    let mut batch = WriteBatch::new();
+    cs.utxos.delete(&mut batch, &outpoint());
+    *cs.store().fault.lock().unwrap() = Some(Fault::AfterWrite);
+    cs.store()
+        .during(
+            Pause::Read(Column::Utxo),
+            || cs.utxo_entry(&outpoint()),
+            || assert!(cs.commit_batch(batch).is_err()),
+        )
+        .unwrap();
+    assert!(cs
+        .utxo_entry_for_spend(key, &mut UtxoCacheStats::default())
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn poisoned_consensus_lock_stops_commit_before_storage() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let key = outpoint_key_bytes(&outpoint());
+    assert!(cs.payments_cache().unwrap().records_by_outpoint.is_empty());
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = cs.utxo_cache.lock().unwrap();
+        panic!("injected cache panic");
+    }));
+    let mut batch = WriteBatch::new();
+    batch.put(Column::Fluxnode, key.as_bytes(), record(4).encode());
+    assert!(catch_unwind(AssertUnwindSafe(|| cs.commit_batch(batch))).is_err());
+    assert!(cs.fluxnode_record(&outpoint()).unwrap().is_none());
+    assert!(catch_unwind(AssertUnwindSafe(|| cs.utxo_entry(&outpoint()))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| cs.commit_batch(WriteBatch::new()))).is_err());
+}
+
+#[test]
+fn failed_payment_load_retries_and_malformed_updates_never_reach_storage() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let key = outpoint_key_bytes(&outpoint());
+    let mut seed = WriteBatch::new();
+    seed.put(Column::Fluxnode, key.as_bytes(), record(1).encode());
+    cs.commit_batch(seed).unwrap();
+    *cs.store().fault.lock().unwrap() = Some(Fault::Scan);
+    assert!(cs.payments_cache().is_err());
+    assert!(!cs.fluxnode_payments.lock().unwrap().initialized);
+    assert_eq!(
+        cs.payments_cache().unwrap().records_by_outpoint[&key],
+        record(1)
+    );
+
+    for (column, name) in [
+        (Column::Fluxnode, key.as_bytes()),
+        (Column::Meta, UTXO_STATS_KEY),
+        (Column::Meta, VALUE_POOLS_KEY),
+        (Column::Meta, SPROUT_TREE_KEY),
+        (Column::Meta, SAPLING_TREE_KEY),
+    ] {
+        let mut batch = WriteBatch::new();
+        cs.utxos.put(&mut batch, &outpoint(), &coin(99));
+        batch.put(column, name, [0xff]);
+        assert!(cs
+            .commit_batch(batch)
+            .unwrap_err()
+            .failure_class()
+            .is_local());
+        assert!(!cs.utxo_exists(&outpoint()).unwrap());
+        assert_eq!(cs.fluxnode_record(&outpoint()).unwrap(), Some(record(1)));
+    }
+}
+
+#[test]
+fn same_batch_order_and_overlay_coalescing_are_preserved() {
+    let (_dir, cs) = test_state(WriteOverlayStore::new(MemoryStore::new()));
+    cs.store().enable_buffering();
+    let hash = [3; 32];
+    let key = outpoint_key_bytes(&outpoint());
+    assert!(cs.payments_cache().unwrap().records_by_outpoint.is_empty());
+    let mut batch = WriteBatch::new();
+    cs.index.put_header(&mut batch, &hash, &header(1));
+    cs.index.delete_header(&mut batch, &hash);
+    batch.put(Column::FluxnodeKey, hash, [5; 32]);
+    batch.delete(Column::FluxnodeKey, hash);
+    batch.put(Column::Fluxnode, key.as_bytes(), record(3).encode());
+    batch.delete(Column::Fluxnode, key.as_bytes());
+    batch.put(Column::Fluxnode, key.as_bytes(), record(5).encode());
+    cs.utxos.put(&mut batch, &outpoint(), &coin(1));
+    cs.commit_batch(batch).unwrap();
+    let mut batch = WriteBatch::new();
+    cs.utxos.delete(&mut batch, &outpoint());
+    cs.utxos.put(&mut batch, &outpoint(), &coin(5));
+    cs.commit_batch(batch).unwrap();
+    assert!(cs.header_entry(&hash).unwrap().is_none());
+    assert!(cs.fluxnode_key(KeyId(hash)).unwrap().is_none());
+    assert_eq!(
+        cs.payments_cache().unwrap().records_by_outpoint[&key],
+        record(5)
+    );
+    assert_eq!(cs.utxo_set_info().unwrap().total_amount, 5);
+    assert_eq!(cs.store().metrics().flush_count, 0);
+    assert_eq!(
+        cs.store()
+            .inner()
+            .get(Column::Utxo, key.as_bytes())
+            .unwrap(),
+        None
+    );
+    let flush = cs.store().disable_and_flush().unwrap();
+    assert_eq!(
+        (flush.absorbed_ops, flush.flushed_ops, flush.coalesced_ops),
+        (10, 4, 6)
+    );
+    assert_eq!(cs.utxo_set_info().unwrap().total_amount, 5);
+}
+
+#[test]
+fn one_snapshot_pins_both_hashes_tip_totals_and_pools_across_a_commit() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let hash = [0x10; 32];
+    let mut seed = WriteBatch::new();
+    cs.index.put_header(&mut seed, &hash, &header(8));
+    cs.index.set_best_block(&mut seed, &hash);
+    let pools = ValuePools {
+        sprout: 2,
+        sapling: 3,
+    };
+    seed.put(Column::Meta, VALUE_POOLS_KEY, pools.encode());
+    cs.utxos.put(&mut seed, &outpoint(), &coin(17));
+    let other = OutPoint {
+        index: 256,
+        ..outpoint()
+    };
+    cs.utxos.put(
+        &mut seed,
+        &other,
+        &UtxoEntry {
+            height: 4,
+            tx_version: None,
+            is_coinbase: false,
+            ..coin(11)
+        },
+    );
+    cs.commit_batch(seed).unwrap();
+
+    let mut disconnect = WriteBatch::new();
+    cs.index
+        .put_header(&mut disconnect, &[0x11; 32], &header(7));
+    cs.index.set_best_block(&mut disconnect, &[0x11; 32]);
+    cs.utxos.delete(&mut disconnect, &other);
+    disconnect.put(
+        Column::Meta,
+        VALUE_POOLS_KEY,
+        ValuePools::default().encode(),
+    );
+    let info = cs
+        .store()
+        .during(
+            Pause::Snapshot,
+            || cs.utxo_set_info(),
+            || cs.commit_batch(disconnect).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        (info.height, info.best_block, info.value_pools),
+        (8, hash, pools)
+    );
+    assert_eq!(
+        (info.transactions, info.txouts, info.total_amount),
+        (1, 2, 28)
+    );
+    // Independent byte vectors: vout 256 sorts before 1 by stored key, after
+    // 1 by numeric index in the legacy serialization.
+    assert_eq!(
+        info.hash_serialized.as_slice(),
+        hex_to_bytes("58cafee847abd8ec6fc004240dbbb98258ace08f5975e5c4c2aec431cf80dc17").unwrap()
+    );
+    assert_eq!(
+        info.utxo_commitment_v1.as_slice(),
+        hex_to_bytes("83078abdff860adb73c67ceabdd6c2a9045d9bbed9ad61b65be04418ab0397d8").unwrap()
+    );
+
+    let after = cs.utxo_set_info().unwrap();
+    assert_eq!(
+        (after.height, after.best_block, after.value_pools),
+        (7, [0x11; 32], ValuePools::default())
+    );
+    assert_eq!(after.total_amount, 17);
+    assert_ne!(info.utxo_commitment_v1, after.utxo_commitment_v1);
+}
+
+#[test]
+fn full_commitment_detects_changes_omitted_from_the_legacy_hash() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let mut seed = WriteBatch::new();
+    cs.utxos.put(&mut seed, &outpoint(), &coin(17));
+    cs.commit_batch(seed).unwrap();
+    let before = cs.utxo_set_info().unwrap();
+    for (hash, height, is_coinbase) in [(0x21, 2, true), (0x20, 3, true), (0x20, 2, false)] {
+        let mut changed = WriteBatch::new();
+        cs.utxos.delete(&mut changed, &outpoint());
+        let key = OutPoint {
+            hash: [hash; 32],
+            ..outpoint()
+        };
+        cs.utxos.put(
+            &mut changed,
+            &key,
+            &UtxoEntry {
+                height,
+                tx_version: None,
+                is_coinbase,
+                ..coin(17)
+            },
+        );
+        cs.commit_batch(changed).unwrap();
+        let after = cs.utxo_set_info().unwrap();
+        assert_eq!(before.hash_serialized, after.hash_serialized);
+        assert_ne!(before.utxo_commitment_v1, after.utxo_commitment_v1);
+        let mut restore = WriteBatch::new();
+        cs.utxos.delete(&mut restore, &key);
+        cs.utxos.put(&mut restore, &outpoint(), &coin(17));
+        cs.commit_batch(restore).unwrap();
+    }
+}
+
+#[test]
+fn malformed_snapshot_data_cannot_produce_a_commitment() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let key = outpoint_key_bytes(&outpoint());
+    let mut bytes = coin(11).encode();
+    *bytes.last_mut().unwrap() = 2;
+    cs.store()
+        .put(Column::Utxo, key.as_bytes(), &bytes)
+        .unwrap();
+    assert!(cs.utxo_set_info().is_err());
+    cs.store().delete(Column::Utxo, key.as_bytes()).unwrap();
+
+    cs.store()
+        .put(Column::Meta, b"best_block", &[8; 32])
+        .unwrap();
+    assert!(matches!(
+        cs.utxo_set_info(),
+        Err(ChainStateError::MissingHeader)
+    ));
+    cs.store().delete(Column::Meta, b"best_block").unwrap();
+    cs.store()
+        .put(Column::Meta, VALUE_POOLS_KEY, &[0xff])
+        .unwrap();
+    assert!(cs.utxo_set_info().is_err());
+}

@@ -35,10 +35,9 @@ pub struct ValidationFlags {
     pub check_pon: bool,
     pub check_script: bool,
     pub check_shielded: bool,
-    /// When `true`, skips expensive transparent ECDSA script checks and
-    /// Groth16/Ed25519 shielded proof checks for blocks that are verified
-    /// ancestors of a hardcoded consensus checkpoint, matching C++ `fluxd`
-    /// `ConnectBlock`'s `fExpensiveChecks` gate (`src/main.cpp:3796-3816`).
+    /// Skip only transparent scripts on authenticated checkpoint ancestors.
+    /// The reference Groth16 visitor still verifies proofs with a disabled verifier.
+    /// JoinSplit signatures and Sapling validation are also unconditional in this mode.
     pub assume_valid_checkpoints: bool,
     pub shielded_params: Option<Arc<ShieldedParams>>,
     pub metrics: Option<Arc<ValidationMetrics>>,

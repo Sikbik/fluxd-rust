@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::utxo::UtxoEntry;
 use fluxd_chainstate::validation::ValidationFlags;
@@ -1223,9 +1224,9 @@ struct MempoolScripthashView {
 }
 
 fn require_address_index<S: KeyValueStore>(chainstate: &ChainState<S>) -> Result<(), QueryError> {
-    if !chainstate.options().index_address {
+    if !chainstate.index_ready(SecondaryIndex::Address) {
         return Err(QueryError::IndexDisabled(
-            "addressindex is not enabled; start fluxd with --addressindex or --explorer"
+            "addressindex unavailable. Enable --addressindex and rebuild missing history with --reindex-txindex --reindex-addressindex."
                 .to_string(),
         ));
     }
@@ -1642,9 +1643,9 @@ fn lookup_transaction<S: KeyValueStore>(
         .tx_location(txid)
         .map_err(|err| QueryError::Internal(err.to_string()))?
     else {
-        if !ctx.chainstate.options().index_tx {
+        if !ctx.chainstate.index_ready(SecondaryIndex::Tx) {
             return Err(QueryError::IndexDisabled(
-                "txindex is not enabled; start fluxd with --txindex or --explorer (tx not in mempool)"
+                "txindex unavailable. Enable --txindex and rebuild missing history with --reindex-txindex."
                     .to_string(),
             ));
         }
@@ -3575,7 +3576,7 @@ fn resolve_input_prevout<S: KeyValueStore>(
             return Some((prev.script_pubkey, prev.value));
         }
     }
-    if !ctx.chainstate.options().index_tx {
+    if !ctx.chainstate.index_ready(SecondaryIndex::Tx) {
         return None;
     }
     let location = ctx.chainstate.tx_location(&outpoint.hash).ok()??;
@@ -5535,8 +5536,23 @@ mod tests {
 
     #[test]
     fn electrum_and_esplora_report_disabled_indexes_cleanly() {
-        let fixture = build_regtest_fixture(ChainStateOptions::standard());
+        assert_index_services_unavailable(build_regtest_fixture(ChainStateOptions::standard()));
+    }
 
+    #[test]
+    fn index_readiness_electrum_and_esplora_reject_populated_incomplete_indexes() {
+        let fixture = build_regtest_fixture(ChainStateOptions::full());
+        let chain = &fixture.ctx.chainstate;
+        fluxd_chainstate::index_readiness::IndexCoverage::invalidate(
+            chain.store(),
+            &chain.best_block().unwrap().unwrap(),
+            &[SecondaryIndex::Tx, SecondaryIndex::Address],
+        )
+        .unwrap();
+        assert_index_services_unavailable(fixture);
+    }
+
+    fn assert_index_services_unavailable(fixture: TestFixture) {
         let sh_err = execute_electrum_method(
             fixture.ctx.as_ref(),
             "blockchain.scripthash.get_balance",

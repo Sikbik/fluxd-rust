@@ -63,6 +63,7 @@ mod pon_minter;
 pub mod pq_timelock;
 pub mod pq_vault;
 mod rpc;
+mod secondary_indexes;
 mod sixel;
 mod socks5;
 mod splash;
@@ -94,6 +95,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{bounded, unbounded};
 use fluxd_chainstate::flatfiles::{FileLocation, FlatFileStore};
 use fluxd_chainstate::index::HeaderEntry;
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::metrics::ConnectMetrics;
 use fluxd_chainstate::state::{
     BlockFailureClass, ChainState, ChainStateError, ChainStateOptions, HeaderValidationCache,
@@ -124,8 +126,8 @@ use fluxd_shielded::{
 };
 use fluxd_storage::fjall::{FjallOptions, FjallStore};
 use fluxd_storage::memory::MemoryStore;
-use fluxd_storage::overlay::{OverlayFlushStats, OverlayMetrics, WriteOverlayStore};
-use fluxd_storage::{KeyValueStore, StoreError, WriteBatch};
+use fluxd_storage::overlay::{OverlayMetrics, WriteOverlayStore};
+use fluxd_storage::{Durability, KeyValueStore, StoreError, WriteBatch};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -134,7 +136,7 @@ use tokio::task::JoinSet;
 use crate::p2p::{
     parse_addr_with_services, parse_blocktxn, parse_cmpctblock, parse_cmpheaders, parse_headers,
     parse_inv, parse_reject, NetTotals, Peer, PeerKind, PeerRegistry, TransportPreference,
-    MSG_BLOCK, NODE_COMPACT_FILTERS, NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_P2P_V2,
+    MSG_BLOCK, NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_P2P_V2,
 };
 use crate::peer_book::HeaderPeerBook;
 use crate::stats::{hash256_to_hex, snapshot_stats, HeaderMetrics, SyncMetrics};
@@ -217,14 +219,14 @@ const REINDEX_REQUEST_FILE_NAME: &str = "reindex.flag";
 pub(crate) const DATA_DIR_LOCK_FILE_NAME: &str = ".lock";
 pub(crate) const DB_SCHEMA_VERSION_KEY: &[u8] = b"db_schema_version";
 pub(crate) const DB_SCHEMA_VERSION: u32 = 2;
-pub(crate) const TXINDEX_VERSION_KEY: &[u8] = b"txindex_version";
-pub(crate) const TXINDEX_VERSION: u32 = 1;
-pub(crate) const SPENTINDEX_VERSION_KEY: &[u8] = b"spentindex_version";
-pub(crate) const SPENTINDEX_VERSION: u32 = 1;
-pub(crate) const ADDRESSINDEX_VERSION_KEY: &[u8] = b"addressindex_version";
-pub(crate) const ADDRESSINDEX_VERSION: u32 = 1;
-pub(crate) const BLOCKFILTERINDEX_VERSION_KEY: &[u8] = b"blockfilterindex_version";
-pub(crate) const BLOCKFILTERINDEX_VERSION: u32 = 1;
+pub(crate) const TXINDEX_VERSION_KEY: &[u8] = SecondaryIndex::Tx.version_key();
+pub(crate) const TXINDEX_VERSION: u32 = SecondaryIndex::Tx.version();
+pub(crate) const SPENTINDEX_VERSION_KEY: &[u8] = SecondaryIndex::Spent.version_key();
+pub(crate) const SPENTINDEX_VERSION: u32 = SecondaryIndex::Spent.version();
+pub(crate) const ADDRESSINDEX_VERSION_KEY: &[u8] = SecondaryIndex::Address.version_key();
+pub(crate) const ADDRESSINDEX_VERSION: u32 = SecondaryIndex::Address.version();
+pub(crate) const BLOCKFILTERINDEX_VERSION_KEY: &[u8] = SecondaryIndex::BlockFilter.version_key();
+pub(crate) const BLOCKFILTERINDEX_VERSION: u32 = SecondaryIndex::BlockFilter.version();
 const PEERS_FILE_VERSION: u32 = 2;
 const PEERS_FILE_VERSION_V1: u32 = 1;
 const MEMPOOL_FILE_VERSION: u32 = 1;
@@ -370,6 +372,7 @@ struct Config {
     reindex_txindex: bool,
     reindex_spentindex: bool,
     reindex_addressindex: bool,
+    reindex_timestampindex: bool,
     reindex_blockfilterindex: bool,
     index_tx: bool,
     index_spent: bool,
@@ -1928,13 +1931,16 @@ impl Drop for VerifyPool {
 }
 
 trait IbdBatchControl {
-    fn enable_ibd_buffering(&self) {}
+    fn enable_ibd_buffering(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     fn ibd_dirty_bytes(&self) -> usize {
         0
     }
-    fn disable_and_flush_ibd_buffer(&self) -> Result<OverlayFlushStats, StoreError> {
-        Ok(OverlayFlushStats::default())
+    fn disable_clean_ibd_buffer(&self) -> Result<(), StoreError> {
+        Ok(())
     }
+    fn halt_ibd(&self, _reason: &str) {}
 }
 
 impl IbdBatchControl for MemoryStore {}
@@ -1951,6 +1957,13 @@ impl Store {
 
     pub fn fjall(store: FjallStore) -> Self {
         Store::Fjall(WriteOverlayStore::new(store))
+    }
+
+    fn durability(&self) -> &Arc<Durability> {
+        match self {
+            Store::Memory(store) => store.durability(),
+            Store::Fjall(store) => store.durability(),
+        }
     }
 
     pub fn fjall_telemetry_snapshot(&self) -> Option<fluxd_storage::fjall::FjallTelemetrySnapshot> {
@@ -1976,11 +1989,16 @@ impl Store {
 }
 
 impl IbdBatchControl for Store {
-    fn enable_ibd_buffering(&self) {
+    fn enable_ibd_buffering(&self) -> Result<bool, StoreError> {
+        self.durability().check()?;
+        if self.ibd_overlay_metrics().active {
+            return Err(StoreError::Backend("overlapping IBD batches".into()));
+        }
         match self {
             Store::Memory(store) => store.enable_buffering(),
             Store::Fjall(store) => store.enable_buffering(),
         }
+        Ok(true)
     }
 
     fn ibd_dirty_bytes(&self) -> usize {
@@ -1990,12 +2008,32 @@ impl IbdBatchControl for Store {
         }
     }
 
-    fn disable_and_flush_ibd_buffer(&self) -> Result<OverlayFlushStats, StoreError> {
+    fn disable_clean_ibd_buffer(&self) -> Result<(), StoreError> {
         match self {
-            Store::Memory(store) => store.disable_and_flush(),
-            Store::Fjall(store) => store.disable_and_flush(),
+            Store::Memory(store) => store.disable_if_clean(),
+            Store::Fjall(store) => store.disable_if_clean(),
         }
     }
+
+    fn halt_ibd(&self, reason: &str) {
+        self.durability().fail(reason);
+    }
+}
+
+fn configure_durability(chainstate: &Arc<ChainState<Store>>, shutdown: watch::Sender<bool>) {
+    let weak = Arc::downgrade(chainstate);
+    chainstate.store().durability().configure(
+        move || {
+            weak.upgrade()
+                .ok_or_else(|| StoreError::Backend("chainstate closed".into()))?
+                .sync_flatfiles()
+                .map_err(|err| StoreError::Backend(err.to_string()))
+        },
+        move |err| {
+            log_error!("Storage durability failure, shutting down for recovery: {err}");
+            let _ = shutdown.send(true);
+        },
+    );
 }
 
 impl KeyValueStore for Store {
@@ -2588,15 +2626,10 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     let _data_dir_lock = lock_data_dir(data_dir)?;
 
     let net_totals = Arc::new(NetTotals::default());
-    let block_filter_enabled = matches!(config.node_mode, NodeMode::Full)
-        && (config.block_filter_index || config.reindex_blockfilterindex);
     let mut local_services = match config.node_mode {
         NodeMode::Full => NODE_NETWORK,
         NodeMode::Lite => NODE_NETWORK_LIMITED,
     };
-    if block_filter_enabled {
-        local_services |= NODE_COMPACT_FILTERS;
-    }
     if config.v2_transport {
         local_services |= NODE_P2P_V2;
     }
@@ -2665,10 +2698,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         && (config.resync
             || config.reindex
             || reindex_flag_path.exists()
-            || config.reindex_txindex
-            || config.reindex_spentindex
-            || config.reindex_addressindex
-            || config.reindex_blockfilterindex
+            || !secondary_indexes::selected(&config).is_empty()
             || !matches!(config.backend, Backend::Fjall))
     {
         return Err(
@@ -2734,45 +2764,42 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
-    let any_selective_reindex = config.reindex_txindex
-        || config.reindex_spentindex
-        || config.reindex_addressindex
-        || config.reindex_blockfilterindex;
-    let mut reset_columns = Vec::new();
-    if matches!(config.backend, Backend::Fjall) && any_selective_reindex {
-        if config.reindex_txindex {
-            log_info!("Selective reindex: resetting txindex keyspace");
-            reset_columns.push(fluxd_storage::Column::TxIndex);
-        }
-        if config.reindex_spentindex {
-            log_info!("Selective reindex: resetting spentindex keyspace");
-            reset_columns.push(fluxd_storage::Column::SpentIndex);
-        }
-        if config.reindex_addressindex {
-            log_info!("Selective reindex: resetting addressindex keyspaces");
-            reset_columns.push(fluxd_storage::Column::AddressOutpoint);
-            reset_columns.push(fluxd_storage::Column::AddressDelta);
-        }
-        if config.reindex_blockfilterindex {
-            log_info!("Selective reindex: resetting blockfilterindex keyspaces");
-            reset_columns.push(fluxd_storage::Column::BlockFilter);
-            reset_columns.push(fluxd_storage::Column::BlockFilterHeader);
-        }
-    } else if matches!(config.backend, Backend::Memory) && any_selective_reindex {
-        log_warn!("Selective reindex flags are only meaningful for --backend fjall; ignoring for memory backend");
-    }
-
+    let is_offline_tool = config.db_integrity
+        || config.scan_flatfiles
+        || config.scan_supply
+        || config.scan_fluxnodes
+        || config.debug_fluxnode_payee_script.is_some()
+        || config.debug_fluxnode_payout_height.is_some()
+        || config.debug_fluxnode_payee_candidates.is_some();
     let open_store_start = Instant::now();
-    let store = open_store(config.backend, &db_path, &config, reset_columns)?;
+    let selected = secondary_indexes::selected(&config);
+    if !selected.is_empty() && (is_offline_tool || config.db_info) {
+        return Err("Run selective reindex separately from read-only inspection commands".into());
+    }
+    let store = secondary_indexes::open_for_rebuild(&config, &db_path, &selected)?;
     log_info!(
         "Startup: opened store in {}ms",
         open_store_start.elapsed().as_millis()
     );
     let store = Arc::new(store);
 
+    let chainstate_options = match config.node_mode {
+        NodeMode::Full => ChainStateOptions {
+            index_tx: config.index_tx
+                || config.reindex_txindex
+                || config.reindex_addressindex
+                || config.reindex_spentindex,
+            index_spent: config.index_spent || config.reindex_spentindex,
+            index_address: config.index_address || config.reindex_addressindex,
+            index_timestamp: config.index_timestamp || config.reindex_timestampindex,
+            block_filter_index: config.block_filter_index || config.reindex_blockfilterindex,
+            ..ChainStateOptions::standard()
+        },
+        NodeMode::Lite => ChainStateOptions::lite(),
+    };
     let schema_start = Instant::now();
     let _db_schema_version = ensure_db_schema_version(store.as_ref(), config.node_mode)?;
-    ensure_secondary_index_versions(store.as_ref())?;
+    ensure_secondary_index_versions(store.as_ref(), chainstate_options)?;
     fluxd_chainstate::snapshot::check_snapshot_import_complete(store.as_ref())
         .map_err(|err| err.to_string())?;
     let assumeutxo_mismatch = Arc::new(AtomicBool::new(false));
@@ -2804,24 +2831,14 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         .map_err(|err| err.to_string())?;
     let undo = FlatFileStore::new_with_prefix(&blocks_path, "undo", DEFAULT_MAX_FLATFILE_SIZE)
         .map_err(|err| err.to_string())?;
-    let chainstate_options = match config.node_mode {
-        NodeMode::Full => ChainStateOptions {
-            index_tx: config.index_tx || config.reindex_txindex,
-            index_spent: config.index_spent || config.reindex_spentindex,
-            index_address: config.index_address || config.reindex_addressindex,
-            index_timestamp: config.index_timestamp,
-            block_filter_index: config.block_filter_index || config.reindex_blockfilterindex,
-            ..ChainStateOptions::standard()
-        },
-        NodeMode::Lite => ChainStateOptions::lite(),
-    };
     let chainstate = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
         Arc::clone(&store),
-        blocks,
-        undo,
+        blocks.with_durability(Arc::clone(store.durability())),
+        undo.with_durability(Arc::clone(store.durability())),
         config.utxo_cache_entries,
         chainstate_options,
     ));
+    configure_durability(&chainstate, shutdown_tx.clone());
 
     if !reindex_from_flatfiles && !config.db_info {
         let recovered = chainstate
@@ -2834,6 +2851,11 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                 recovered.undo_files_recovered
             );
         }
+    }
+
+    if !config.db_info && chainstate.migrate_genesis_utxo().map_err(|e| e.to_string())? {
+        chainstate.sync().map_err(|e| e.to_string())?;
+        log_info!("Removed legacy zero-value genesis coin from the UTXO set");
     }
 
     let _ = ASSUMEUTXO_CHECKPOINTS.set(config.assumeutxo_checkpoints.clone());
@@ -3074,13 +3096,6 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         Err(err) => log_warn!("failed to load anchor peers: {err}"),
     }
 
-    let is_offline_tool = config.db_integrity
-        || config.scan_flatfiles
-        || config.scan_supply
-        || config.scan_fluxnodes
-        || config.debug_fluxnode_payee_script.is_some()
-        || config.debug_fluxnode_payout_height.is_some()
-        || config.debug_fluxnode_payee_candidates.is_some();
     let active_proxy: Option<SocketAddr> = if is_offline_tool {
         None
     } else if let Some(proxy_addr) = config.proxy {
@@ -3519,21 +3534,11 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         if config.reindex_addressindex {
             rebuild_addressindex(chainstate.as_ref(), write_lock.as_ref())?;
         }
+        if config.reindex_timestampindex {
+            secondary_indexes::rebuild_timestamps(chainstate.as_ref(), write_lock.as_ref())?;
+        }
         if config.reindex_blockfilterindex {
             rebuild_blockfilterindex(chainstate.as_ref(), write_lock.as_ref())?;
-        } else if chainstate_options.block_filter_index {
-            if let Ok(Some(best)) = chainstate.best_block() {
-                if chainstate
-                    .block_filter_header(&best.hash)
-                    .map_err(|err| err.to_string())?
-                    .is_none()
-                {
-                    log_warn!(
-                        "Compact block filter index (--blockfilterindex) is enabled, but tip height {} has no filter header; run once with --reindex-blockfilterindex to build historical filters",
-                        best.height
-                    );
-                }
-            }
         }
     }
 
@@ -3546,6 +3551,14 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         Some(&connect_metrics),
         &write_lock,
     )?;
+    let discarded = chainstate.prepare_header_sync(&params.consensus).map_err(|e| e.to_string())?;
+    if discarded > 0 {
+        log_info!("Re-requesting {discarded} legacy compact headers with authenticated ancestry");
+    }
+    secondary_indexes::report_readiness(&chainstate)?;
+    if chainstate_options.block_filter_index {
+        peer_registry.track_filter_index(&chainstate);
+    }
 
     {
         let chainstate = Arc::clone(&chainstate);
@@ -3789,10 +3802,11 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     if (config.electrum_addr.is_some()
         || config.esplora_addr.is_some()
         || (dashboard_addr.is_some() && config.esplora_enabled))
-        && (!chainstate.options().index_tx || !chainstate.options().index_address)
+        && (!chainstate.index_ready(SecondaryIndex::Tx)
+            || !chainstate.index_ready(SecondaryIndex::Address))
     {
         log_warn!(
-            "Electrum/Esplora server enabled without --txindex/--addressindex; enable --explorer (or --txindex --addressindex) for full transaction and scripthash queries"
+            "Electrum/Esplora queries require complete txindex and addressindex. Enable both and rebuild missing history."
         );
     }
 
@@ -4140,6 +4154,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     let mut peer_connect_shutdown = shutdown_rx.clone();
     let (mut block_peer, mut block_peers) = loop {
         if *peer_connect_shutdown.borrow() {
+            sync_on_shutdown(chainstate.as_ref(), &write_lock)?;
             if assumeutxo_mismatch.load(AtomicOrdering::Acquire) {
                 return Err(
                     "AssumeUTXO background verification detected a state mismatch and triggered fail-closed shutdown. \
@@ -4416,7 +4431,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
             let pm_flags = flags.clone();
             let pm_block_announce = block_announce.clone();
             let pm_block_notify = Arc::clone(&block_notify);
-            let pm_slot_state_path = Some(data_dir.join(pon_minter::PON_LAST_SLOT_FILE_NAME));
+            let pm_slot_state_path = data_dir.join(pon_minter::PON_LAST_SLOT_FILE_NAME);
             let pm_shutdown = shutdown_rx.clone();
             pon_minter_handle = Some(tokio::spawn(async move {
                 pon_minter::pon_minter_loop(
@@ -4509,12 +4524,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    {
-        let _guard = write_lock.lock();
-        if let Err(err) = chainstate.sync() {
-            log_warn!("failed to sync chainstate on shutdown: {err}");
-        }
-    }
+    sync_on_shutdown(chainstate.as_ref(), &write_lock)?;
 
     if assumeutxo_mismatch.load(AtomicOrdering::Acquire) {
         return Err(
@@ -4526,6 +4536,18 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     }
 
     Ok(())
+}
+
+fn sync_on_shutdown<S: KeyValueStore>(
+    chainstate: &ChainState<S>,
+    write_lock: &Mutex<()>,
+) -> Result<(), String> {
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "chainstate write lock poisoned on shutdown".to_string())?;
+    chainstate
+        .sync()
+        .map_err(|err| format!("failed to sync chainstate on shutdown: {err}"))
 }
 
 fn scan_supply<S: KeyValueStore>(
@@ -5547,45 +5569,29 @@ fn ensure_index_schema_version(
     }
 }
 
-fn ensure_secondary_index_versions(store: &Store) -> Result<(), String> {
-    let _ = ensure_index_schema_version(
-        store,
-        "txindex",
-        TXINDEX_VERSION_KEY,
-        TXINDEX_VERSION,
-        "--reindex-txindex",
-        &[fluxd_storage::Column::TxIndex],
-    )?;
-    let _ = ensure_index_schema_version(
-        store,
-        "spentindex",
-        SPENTINDEX_VERSION_KEY,
-        SPENTINDEX_VERSION,
-        "--reindex-spentindex",
-        &[fluxd_storage::Column::SpentIndex],
-    )?;
-    let _ = ensure_index_schema_version(
-        store,
-        "addressindex",
-        ADDRESSINDEX_VERSION_KEY,
-        ADDRESSINDEX_VERSION,
-        "--reindex-addressindex",
-        &[
-            fluxd_storage::Column::AddressOutpoint,
-            fluxd_storage::Column::AddressDelta,
-        ],
-    )?;
-    let _ = ensure_index_schema_version(
-        store,
-        "blockfilterindex",
-        BLOCKFILTERINDEX_VERSION_KEY,
-        BLOCKFILTERINDEX_VERSION,
-        "--reindex-blockfilterindex",
-        &[
-            fluxd_storage::Column::BlockFilter,
-            fluxd_storage::Column::BlockFilterHeader,
-        ],
-    )?;
+fn ensure_secondary_index_versions(
+    store: &Store,
+    options: ChainStateOptions,
+) -> Result<(), String> {
+    for index in SecondaryIndex::ALL {
+        // Unknown keyspace versions are harmless while the index is disabled.
+        if !index.enabled(options)
+            && store
+                .get(fluxd_storage::Column::Meta, index.version_key())
+                .map_err(|err| err.to_string())?
+                .is_some()
+        {
+            continue;
+        }
+        ensure_index_schema_version(
+            store,
+            index.name(),
+            index.version_key(),
+            index.version(),
+            &format!("--reindex-{}", index.name()),
+            index.columns(),
+        )?;
+    }
     Ok(())
 }
 
@@ -7365,7 +7371,10 @@ fn rebuild_txindex<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     write_lock: &Mutex<()>,
 ) -> Result<(), String> {
-    let Some(best) = chainstate.best_block().map_err(|err| err.to_string())? else {
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    let Some(best) = secondary_indexes::begin(chainstate, SecondaryIndex::Tx)? else {
         log_info!("Tx index rebuild requested but no blocks are present");
         return Ok(());
     };
@@ -7373,20 +7382,10 @@ fn rebuild_txindex<S: KeyValueStore>(
     log_info!("Rebuilding tx index up to height {}", best.height);
     let mut last_progress = Instant::now();
 
+    let mut previous = [0; 32];
     for height in 0..=best.height {
-        let hash = chainstate
-            .height_hash(height)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing height index for height {height}"))?;
-        let block_location = chainstate
-            .block_location(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing block index entry for height {height}"))?;
-        let bytes = chainstate
-            .read_block(block_location)
-            .map_err(|err| err.to_string())?;
-        let block =
-            Block::consensus_decode(&bytes).map_err(|_| "invalid block encoding".to_string())?;
+        let (block_location, block) =
+            secondary_indexes::read_block(chainstate, height, &mut previous)?;
 
         let mut batch = WriteBatch::new();
         batch.reserve(block.transactions.len());
@@ -7399,9 +7398,6 @@ fn rebuild_txindex<S: KeyValueStore>(
             batch.put(fluxd_storage::Column::TxIndex, txid, location.encode());
         }
 
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| "write lock poisoned".to_string())?;
         chainstate
             .commit_batch(batch)
             .map_err(|err| err.to_string())?;
@@ -7416,17 +7412,8 @@ fn rebuild_txindex<S: KeyValueStore>(
         }
     }
 
-    let mut version_batch = WriteBatch::new();
-    version_batch.put(
-        fluxd_storage::Column::Meta,
-        TXINDEX_VERSION_KEY,
-        TXINDEX_VERSION.to_le_bytes(),
-    );
-    let _guard = write_lock
-        .lock()
-        .map_err(|_| "write lock poisoned".to_string())?;
     chainstate
-        .commit_batch(version_batch)
+        .publish_rebuilt_index(SecondaryIndex::Tx, &best)
         .map_err(|err| err.to_string())?;
 
     log_info!("Tx index rebuild complete at height {}", best.height);
@@ -7439,7 +7426,10 @@ fn rebuild_spentindex<S: KeyValueStore>(
 ) -> Result<(), String> {
     const TX_CACHE_CAPACITY: usize = 50_000;
 
-    let Some(best) = chainstate.best_block().map_err(|err| err.to_string())? else {
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    let Some(best) = secondary_indexes::begin(chainstate, SecondaryIndex::Spent)? else {
         log_info!("Spent index rebuild requested but no blocks are present");
         return Ok(());
     };
@@ -7448,20 +7438,9 @@ fn rebuild_spentindex<S: KeyValueStore>(
     let mut last_progress = Instant::now();
     let mut tx_cache = TxOutCache::new(TX_CACHE_CAPACITY);
 
+    let mut previous = [0; 32];
     for height in 0..=best.height {
-        let hash = chainstate
-            .height_hash(height)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing height index for height {height}"))?;
-        let block_location = chainstate
-            .block_location(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing block index entry for height {height}"))?;
-        let bytes = chainstate
-            .read_block(block_location)
-            .map_err(|err| err.to_string())?;
-        let block =
-            Block::consensus_decode(&bytes).map_err(|_| "invalid block encoding".to_string())?;
+        let (_, block) = secondary_indexes::read_block(chainstate, height, &mut previous)?;
 
         let mut batch = WriteBatch::new();
         let estimated_inputs = block
@@ -7521,6 +7500,9 @@ fn rebuild_spentindex<S: KeyValueStore>(
                 }
             }
 
+            if height == 0 && txid == fluxd_chainstate::state::GENESIS_COINBASE_TXID {
+                continue;
+            }
             let mut outputs = Vec::with_capacity(tx.vout.len());
             for (out_index, output) in tx.vout.iter().enumerate() {
                 let script_hash =
@@ -7544,9 +7526,6 @@ fn rebuild_spentindex<S: KeyValueStore>(
             tx_cache.insert(txid, outputs);
         }
 
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| "write lock poisoned".to_string())?;
         chainstate
             .commit_batch(batch)
             .map_err(|err| err.to_string())?;
@@ -7561,17 +7540,8 @@ fn rebuild_spentindex<S: KeyValueStore>(
         }
     }
 
-    let mut version_batch = WriteBatch::new();
-    version_batch.put(
-        fluxd_storage::Column::Meta,
-        SPENTINDEX_VERSION_KEY,
-        SPENTINDEX_VERSION.to_le_bytes(),
-    );
-    let _guard = write_lock
-        .lock()
-        .map_err(|_| "write lock poisoned".to_string())?;
     chainstate
-        .commit_batch(version_batch)
+        .publish_rebuilt_index(SecondaryIndex::Spent, &best)
         .map_err(|err| err.to_string())?;
 
     log_info!("Spent index rebuild complete at height {}", best.height);
@@ -7673,7 +7643,10 @@ fn rebuild_addressindex<S: KeyValueStore>(
 ) -> Result<(), String> {
     const TX_CACHE_CAPACITY: usize = 50_000;
 
-    let Some(best) = chainstate.best_block().map_err(|err| err.to_string())? else {
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    let Some(best) = secondary_indexes::begin(chainstate, SecondaryIndex::Address)? else {
         log_info!("Address index rebuild requested but no blocks are present");
         return Ok(());
     };
@@ -7688,20 +7661,9 @@ fn rebuild_addressindex<S: KeyValueStore>(
         out: CachedTxOut,
     }
 
+    let mut previous = [0; 32];
     for height in 0..=best.height {
-        let hash = chainstate
-            .height_hash(height)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing height index for height {height}"))?;
-        let block_location = chainstate
-            .block_location(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing block index entry for height {height}"))?;
-        let bytes = chainstate
-            .read_block(block_location)
-            .map_err(|err| err.to_string())?;
-        let block =
-            Block::consensus_decode(&bytes).map_err(|_| "invalid block encoding".to_string())?;
+        let (_, block) = secondary_indexes::read_block(chainstate, height, &mut previous)?;
 
         let estimated_inputs = block
             .transactions
@@ -7784,6 +7746,9 @@ fn rebuild_addressindex<S: KeyValueStore>(
                 }
             }
 
+            if height == 0 && txid == fluxd_chainstate::state::GENESIS_COINBASE_TXID {
+                continue;
+            }
             let mut outputs = Vec::with_capacity(tx.vout.len());
             for (out_index, output) in tx.vout.iter().enumerate() {
                 let script_hash =
@@ -7837,9 +7802,6 @@ fn rebuild_addressindex<S: KeyValueStore>(
             batch.put(fluxd_storage::Column::AddressOutpoint, key, []);
         }
 
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| "write lock poisoned".to_string())?;
         chainstate
             .commit_batch(batch)
             .map_err(|err| err.to_string())?;
@@ -7854,17 +7816,8 @@ fn rebuild_addressindex<S: KeyValueStore>(
         }
     }
 
-    let mut version_batch = WriteBatch::new();
-    version_batch.put(
-        fluxd_storage::Column::Meta,
-        ADDRESSINDEX_VERSION_KEY,
-        ADDRESSINDEX_VERSION.to_le_bytes(),
-    );
-    let _guard = write_lock
-        .lock()
-        .map_err(|_| "write lock poisoned".to_string())?;
     chainstate
-        .commit_batch(version_batch)
+        .publish_rebuilt_index(SecondaryIndex::Address, &best)
         .map_err(|err| err.to_string())?;
 
     log_info!("Address index rebuild complete at height {}", best.height);
@@ -7899,16 +7852,6 @@ fn rebuild_blockfilterindex<S: KeyValueStore>(
                 last_progress = Instant::now();
             }
         })
-        .map_err(|err| err.to_string())?;
-
-    let mut version_batch = WriteBatch::new();
-    version_batch.put(
-        fluxd_storage::Column::Meta,
-        BLOCKFILTERINDEX_VERSION_KEY,
-        BLOCKFILTERINDEX_VERSION.to_le_bytes(),
-    );
-    chainstate
-        .commit_batch(version_batch)
         .map_err(|err| err.to_string())?;
 
     log_info!(
@@ -9728,6 +9671,12 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
                 return Err(err);
             }
             log_warn!("header commit rejected peer batch (continuing): {err}");
+            pending.clear();
+            lookahead.clear();
+            refresh_header_cursor(chainstate.as_ref(), &header_cursor)?;
+            let mut cursor = header_cursor.lock().map_err(|_| "header cursor poisoned")?;
+            cursor.rewind_generation = cursor.rewind_generation.saturating_add(1);
+            header_notify.notify_waiters();
             continue;
         }
         let drain_res = run_blocking_inline(|| {
@@ -9746,6 +9695,12 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
                 return Err(err);
             }
             log_warn!("header drain rejected peer batch (continuing): {err}");
+            pending.clear();
+            lookahead.clear();
+            refresh_header_cursor(chainstate.as_ref(), &header_cursor)?;
+            let mut cursor = header_cursor.lock().map_err(|_| "header cursor poisoned")?;
+            cursor.rewind_generation = cursor.rewind_generation.saturating_add(1);
+            header_notify.notify_waiters();
         }
         if let Err(err) = refresh_header_cursor(chainstate.as_ref(), &header_cursor) {
             log_warn!("header cursor refresh failed (continuing): {err}");
@@ -10176,9 +10131,6 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     }
     loop {
         if *shutdown.borrow() {
-            if let Some(in_flight) = in_flight_connect.take() {
-                let _ = in_flight.handle.await;
-            }
             log_info!("Shutdown requested; stopping sync loop.");
             break;
         }
@@ -10453,9 +10405,6 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 );
                 let compact_res = tokio::select! {
                     _ = shutdown.changed() => {
-                        if let Some(in_flight) = in_flight_connect.take() {
-                            let _ = in_flight.handle.await;
-                        }
                         log_info!("Shutdown requested; aborting compact block fetch.");
                         break;
                     }
@@ -10486,9 +10435,6 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 );
                 tokio::select! {
                     _ = shutdown.changed() => {
-                        if let Some(in_flight) = in_flight_connect.take() {
-                            let _ = in_flight.handle.await;
-                        }
                         log_info!("Shutdown requested; aborting block fetch.");
                         break;
                     }
@@ -10624,6 +10570,12 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         }
     }
 
+    if let Some(in_flight) = in_flight_connect {
+        in_flight
+            .handle
+            .await
+            .map_err(|err| format!("block connect task failed on shutdown: {err}"))??;
+    }
     Ok(())
 }
 
@@ -12676,9 +12628,8 @@ fn emit_zmq_block_committed(
     }
 }
 
-/// RAII scope guard that enables write-back IBD overlay batching and defers per-block flatfile
-/// `fdatasync` calls across multi-block IBD batches, guaranteeing a durable flatfile+DB flush
-/// and restoration of per-block durability on every exit path (completion, reorg, or error).
+/// Deferred flatfile writes are allowed only inside the lifetime of a buffering
+/// overlay. Once a barrier fails, leave unpublished writes sealed until restart.
 struct IbdBatchGuard<'a, S: KeyValueStore + IbdBatchControl> {
     chainstate: &'a ChainState<S>,
     write_lock: &'a Mutex<()>,
@@ -12693,18 +12644,36 @@ impl<'a, S: KeyValueStore + IbdBatchControl> IbdBatchGuard<'a, S> {
         write_lock: &'a Mutex<()>,
         active: bool,
         flush_threshold: usize,
-    ) -> Self {
-        if active {
-            chainstate.set_flatfile_sync_on_append(false);
-            chainstate.store().enable_ibd_buffering();
-        }
-        Self {
+    ) -> Result<Self, String> {
+        let active = if active {
+            let store = chainstate.store();
+            let _guard = write_lock.lock().map_err(|_| {
+                store.halt_ibd("write lock poisoned on IBD entry");
+                "write lock poisoned on IBD entry".to_string()
+            })?;
+            let buffering = store.enable_ibd_buffering().map_err(|err| {
+                store.halt_ibd(&err.to_string());
+                err.to_string()
+            })?;
+            if buffering {
+                chainstate
+                    .try_set_flatfile_sync_on_append(false)
+                    .map_err(|err| {
+                        store.halt_ibd(&err.to_string());
+                        err.to_string()
+                    })?;
+            }
+            buffering
+        } else {
+            false
+        };
+        Ok(Self {
             chainstate,
             write_lock,
             active,
             flush_threshold,
             deferred_zmq: Vec::new(),
-        }
+        })
     }
 
     fn record_committed_block(
@@ -12755,66 +12724,64 @@ impl<'a, S: KeyValueStore + IbdBatchControl> IbdBatchGuard<'a, S> {
         if self.chainstate.store().ibd_dirty_bytes() < self.flush_threshold {
             return Ok(());
         }
-        {
-            let _guard = self
-                .write_lock
-                .lock()
-                .map_err(|_| "write lock poisoned".to_string())?;
-            self.chainstate.sync().map_err(|err| err.to_string())?;
-        }
-        self.drain_zmq();
-        Ok(())
+        self.flush(false)
     }
 
     fn flush_and_disable(&mut self) -> Result<(), String> {
         if !self.active {
             return Ok(());
         }
-        self.active = false;
-        let result = (|| -> Result<(), String> {
-            let _guard = self
-                .write_lock
-                .lock()
-                .map_err(|_| "write lock poisoned".to_string())?;
-            self.chainstate.sync().map_err(|err| err.to_string())?;
+        self.flush(true)?;
+        trim_process_memory();
+        Ok(())
+    }
+
+    fn flush(&mut self, finish: bool) -> Result<(), String> {
+        if let Err(err) = self.sync_locked(finish) {
+            // Drop must never retry an uncertain sync, including a failed
+            // threshold flush. A panic during sync still takes the abort path.
+            self.active = false;
+            self.chainstate.store().halt_ibd(&err);
+            self.deferred_zmq.clear();
+            return Err(format!("IBD durability failure: {err}"));
+        }
+        self.active = !finish;
+        self.drain_zmq();
+        Ok(())
+    }
+
+    fn sync_locked(&self, finish: bool) -> Result<(), String> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "write lock poisoned during IBD sync".to_string())?;
+        if finish {
+            // Restore synchronous appends before allowing any pass-through
+            // writes. Block preparation can append outside the writer lock.
+            self.chainstate
+                .try_set_flatfile_sync_on_append(true)
+                .map_err(|err| err.to_string())?;
+        }
+        self.chainstate.sync().map_err(|err| err.to_string())?;
+        if finish {
             self.chainstate
                 .store()
-                .disable_and_flush_ibd_buffer()
+                .disable_clean_ibd_buffer()
                 .map_err(|err| err.to_string())?;
-            Ok(())
-        })();
-        self.chainstate.set_flatfile_sync_on_append(true);
-        trim_process_memory();
-        if result.is_ok() {
-            self.drain_zmq();
-        } else {
-            self.deferred_zmq.clear();
         }
-        result
+        Ok(())
     }
 }
 
 impl<S: KeyValueStore + IbdBatchControl> Drop for IbdBatchGuard<'_, S> {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            let flushed_ok = if let Ok(_guard) = self.write_lock.lock() {
-                let sync_ok = self.chainstate.sync().is_ok();
-                let disable_ok = self
-                    .chainstate
-                    .store()
-                    .disable_and_flush_ibd_buffer()
-                    .is_ok();
-                sync_ok && disable_ok
-            } else {
-                false
-            };
-            self.chainstate.set_flatfile_sync_on_append(true);
-            if flushed_ok {
-                self.drain_zmq();
-            } else {
-                self.deferred_zmq.clear();
-            }
+        if !self.active {
+            return;
+        }
+        if thread::panicking() {
+            self.chainstate.store().halt_ibd("panic during IBD batch");
+        } else if let Err(err) = self.flush_and_disable() {
+            log_error!("Failed to close IBD batch on early return: {err}");
         }
     }
 }
@@ -12847,7 +12814,12 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
     pre_flags.check_shielded = false;
     pre_flags.metrics = flags.metrics.clone();
     let pre_flags = Arc::new(pre_flags);
-    let shielded_enabled = flags.check_shielded && flags.shielded_params.is_some();
+    // Prevalidation delegates shielded work to the dedicated pool. Never allow
+    // missing verifying keys to turn that delegation into an unchecked success.
+    if flags.check_shielded && flags.shielded_params.is_none() {
+        return Err("shielded verification requires loaded parameters".into());
+    }
+    let shielded_enabled = flags.check_shielded;
     let shielded_params = flags.shielded_params.clone();
     let validation_metrics = flags.metrics.clone();
     let consensus = Arc::new(params.consensus.clone());
@@ -12891,14 +12863,6 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
 
     let mut received_heights = HashMap::with_capacity(batch_blocks.len());
     for (hash, height, received_block) in batch_blocks {
-        let skip_expensive_checks = if batch_all_checkpoint_ancestors {
-            true
-        } else {
-            flags.assume_valid_checkpoints
-                && chainstate
-                    .is_checkpoint_ancestor(&hash, height, &params.consensus)
-                    .unwrap_or(false)
-        };
         let bytes = Arc::new(received_block.bytes);
         let job = VerifyJob {
             hash,
@@ -12907,7 +12871,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
             pre_flags: Arc::clone(&pre_flags),
             consensus: Arc::clone(&consensus),
             benchmarking_public_keys: params.fluxnode.benchmarking_public_keys,
-            shielded_enabled: shielded_enabled && !skip_expensive_checks,
+            shielded_enabled,
             shielded_params: shielded_params.clone(),
             validation_metrics: validation_metrics.clone(),
             event_tx: event_tx.clone(),
@@ -12924,7 +12888,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         write_lock,
         use_ibd_batching,
         verify_settings.ibd_batch_bytes,
-    );
+    )?;
 
     let mut pending_verify = received_heights.len();
     let mut pending_shielded = 0usize;
@@ -13433,14 +13397,44 @@ fn path_owned_by_current_uid(_path: &Path) -> bool {
     true
 }
 
+// Avoid mutating process-wide environment variables during parallel unit tests.
+// Resolve both the pointer and the fallback data directory inside the same private root.
+#[cfg(test)]
+fn test_config_root() -> PathBuf {
+    thread_local! {
+        static ROOT: tempfile::TempDir = tempfile::tempdir().expect("temporary config root");
+    }
+    ROOT.with(|dir| dir.path().to_owned())
+}
+
+#[cfg(test)]
+fn config_home() -> Option<std::ffi::OsString> {
+    Some(test_config_root().into_os_string())
+}
+
+#[cfg(not(test))]
+fn config_home() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+}
+
+#[cfg(test)]
+fn xdg_config_home() -> Option<std::ffi::OsString> {
+    Some(test_config_root().join(".config").into_os_string())
+}
+
+#[cfg(not(test))]
+fn xdg_config_home() -> Option<std::ffi::OsString> {
+    std::env::var_os("XDG_CONFIG_HOME")
+}
+
 pub(crate) fn user_datadir_pointer_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+    if let Some(xdg) = xdg_config_home() {
         let xdg_path = PathBuf::from(&xdg);
         if !xdg.is_empty() && xdg_path.is_absolute() {
             return Some(xdg_path.join("fluxd-rust").join(DATADIR_POINTER_FILE_NAME));
         }
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    if let Some(home) = config_home() {
         if !home.is_empty() {
             return Some(
                 PathBuf::from(home)
@@ -13455,13 +13449,13 @@ pub(crate) fn user_datadir_pointer_path() -> Option<PathBuf> {
 
 fn default_datadir_pointer_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+    if let Some(xdg) = xdg_config_home() {
         let xdg_path = PathBuf::from(&xdg);
         if !xdg.is_empty() && xdg_path.is_absolute() {
             candidates.push(xdg_path.join("fluxd-rust").join(DATADIR_POINTER_FILE_NAME));
         }
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    if let Some(home) = config_home() {
         if !home.is_empty() {
             let home_path = PathBuf::from(home);
             candidates.push(
@@ -13533,10 +13527,10 @@ pub(crate) fn resolve_default_data_dir() -> PathBuf {
         }
     }
 
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    if let Some(home) = config_home() {
         if !home.is_empty() {
             let home_dir = PathBuf::from(home).join(".fluxd-rust");
-            if home_dir.exists() {
+            if cfg!(test) || home_dir.exists() {
                 return home_dir;
             }
             if let Some(root) = project_root_from_exe() {
@@ -13782,6 +13776,11 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
                     out.push("--no-blockfilterindex".to_string());
                 }
             }
+            "reindex-timestampindex" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--reindex-timestampindex".to_string());
+                }
+            }
             "reindex-blockfilterindex" => {
                 if parse_cli_bool(arg, opt_val)? {
                     out.push("--reindex-blockfilterindex".to_string());
@@ -13904,6 +13903,7 @@ where
     let mut reindex_txindex = false;
     let mut reindex_spentindex = false;
     let mut reindex_addressindex = false;
+    let mut reindex_timestampindex = false;
     let mut reindex_blockfilterindex = false;
     let mut index_tx = false;
     let mut index_tx_set = false;
@@ -14048,8 +14048,7 @@ where
     let mut db_memtable_set = false;
     let mut db_flush_workers_set = false;
     let mut db_compaction_workers_set = false;
-    let mut db_fsync_ms_set = false;
-    let mut db_fsync_ms: Option<u16> = None;
+    let mut db_fsync_ms = FjallOptions::default().fsync_ms;
     let mut utxo_cache_entries: usize = DEFAULT_UTXO_CACHE_ENTRIES;
     let mut utxo_cache_entries_set = false;
     let mut header_verify_workers: usize = 0;
@@ -14333,6 +14332,9 @@ where
             }
             "--reindex-addressindex" => {
                 reindex_addressindex = true;
+            }
+            "--reindex-timestampindex" => {
+                reindex_timestampindex = true;
             }
             "--reindex-blockfilterindex" => {
                 reindex_blockfilterindex = true;
@@ -15130,7 +15132,6 @@ where
                 }
                 let ms = ms as u16;
                 db_fsync_ms = if ms == 0 { None } else { Some(ms) };
-                db_fsync_ms_set = true;
             }
             "--utxo-cache-entries" => {
                 let value = args.next().ok_or_else(|| {
@@ -15865,6 +15866,7 @@ where
             || reindex_txindex
             || reindex_spentindex
             || reindex_addressindex
+            || reindex_timestampindex
             || reindex_blockfilterindex
             || db_info
             || db_integrity
@@ -16528,7 +16530,6 @@ where
                     db_compaction_workers_set,
                     hw_workers.db_compaction_workers
                 );
-                set_default!(db_fsync_ms, db_fsync_ms_set, None);
 
                 set_default!(utxo_cache_entries, utxo_cache_entries_set, 40_000);
                 set_default!(header_verify_workers, header_verify_workers_set, 0);
@@ -16573,7 +16574,6 @@ where
                     db_compaction_workers_set,
                     hw_workers.db_compaction_workers
                 );
-                set_default!(db_fsync_ms, db_fsync_ms_set, None);
 
                 set_default!(utxo_cache_entries, utxo_cache_entries_set, 350_000);
                 set_default!(ibd_batch_mb, ibd_batch_mb_set, 64);
@@ -16737,6 +16737,7 @@ where
         reindex_txindex,
         reindex_spentindex,
         reindex_addressindex,
+        reindex_timestampindex,
         reindex_blockfilterindex,
         index_tx,
         index_spent,
@@ -17206,6 +17207,7 @@ fn usage() -> String {
         "  --reindex-txindex  Rebuild txindex from blocks under --data-dir/blocks",
         "  --reindex-spentindex  Rebuild spent index from blocks under --data-dir/blocks",
         "  --reindex-addressindex  Rebuild address index (outpoints + deltas) from blocks under --data-dir/blocks",
+        "  --reindex-timestampindex  Rebuild the logical block timestamp index",
         "  --reindex-blockfilterindex  Rebuild BIP 157/158 compact block filter index from blocks under --data-dir/blocks",
         "  --explorer  Enable all Insight block-explorer indexes (txindex, spentindex, addressindex, timestampindex, blockfilterindex)",
         "  --txindex  Maintain transaction lookup index (off by default, matching C++ fluxd)",
@@ -17223,7 +17225,7 @@ fn usage() -> String {
         "  --debug-fluxnode-payouts  Print expected deterministic fluxnode payouts at a height, then exit",
         "  --debug-fluxnode-payee-candidates  Print ordered deterministic payee candidates for a tier+height, then exit",
         "  --skip-script  Disable script validation (testing only)",
-        "  --verify-all-scripts  Verify scripts/proofs even below checkpoints (disables C++-style assumevalid fast-path)",
+        "  --verify-all-scripts  Verify transparent scripts below checkpoints too (shielded checks stay enabled in both modes)",
         "  --network   Network selection (default: mainnet)",
         "  --miner-address  Default miner address for getblocktemplate when wallet is not available",
         "  --txconfirmtarget  Fee estimation target in blocks when paytxfee is unset (default: 2)",
@@ -17272,7 +17274,7 @@ fn usage() -> String {
         "  --db-memtable-mb  Fjall partition memtable size in MiB (default: 64)",
         "  --db-flush-workers  Fjall flush worker threads (default: 2)",
         "  --db-compaction-workers  Fjall compaction worker threads (default: 4)",
-        "  --db-fsync-ms  Fjall async fsync interval in ms (0 disables, optional)",
+        "  --db-fsync-ms  Fjall journal sync interval in ms (default each batch, 0 disables automatic sync)",
         "  --utxo-cache-entries  In-memory UTXO entry cache size (0 disables, default: 200000)",
         "  --header-verify-workers  POW header verification threads (0 = auto)",
         "  --verify-workers  Pre-validation worker threads (0 = auto)",
@@ -17303,6 +17305,7 @@ mod tests {
         for network in [Network::Mainnet, Network::Testnet, Network::Regtest] {
             let params = chain_params(network);
             let block = build_genesis_block(&params).expect("genesis block");
+            assert_eq!(block.transactions[0].txid().unwrap(), fluxd_chainstate::state::GENESIS_COINBASE_TXID);
             pow_validation::validate_pow_header(&block.header, 0, &params.consensus)
                 .expect("genesis pow validation");
         }
@@ -17334,7 +17337,7 @@ mod tests {
         layer[0]
     }
 
-    fn p2pkh_script(pubkey_hash: [u8; 20]) -> Vec<u8> {
+    pub(super) fn p2pkh_script(pubkey_hash: [u8; 20]) -> Vec<u8> {
         let mut script = Vec::with_capacity(25);
         script.extend_from_slice(&[0x76, 0xa9, 0x14]);
         script.extend_from_slice(&pubkey_hash);
@@ -17342,7 +17345,7 @@ mod tests {
         script
     }
 
-    fn build_coinbase_tx(
+    pub(super) fn build_coinbase_tx(
         height: i32,
         params: &ChainParams,
         miner_script_pubkey: Vec<u8>,
@@ -17410,8 +17413,8 @@ mod tests {
         }
     }
 
-    fn connect_regtest_block(
-        chainstate: &ChainState<MemoryStore>,
+    pub(super) fn connect_regtest_block(
+        chainstate: &ChainState<impl KeyValueStore>,
         params: &ChainParams,
         height: i32,
         transactions: Vec<Transaction>,
@@ -17692,6 +17695,19 @@ mod tests {
         assert_eq!(details_before.address_type, 1);
         assert_eq!(details_before.address_hash, pubkey_hash);
 
+        let tip = chainstate.best_block().unwrap().unwrap();
+        fluxd_chainstate::index_readiness::IndexCoverage::invalidate(
+            chainstate.store(),
+            &tip,
+            &[SecondaryIndex::Spent],
+        )
+        .unwrap();
+        store
+            .delete(
+                fluxd_storage::Column::SpentIndex,
+                fluxd_chainstate::utxo::outpoint_key_bytes(&outpoint).as_bytes(),
+            )
+            .unwrap();
         rebuild_spentindex(&chainstate, &write_lock).expect("rebuild spent index");
 
         let spent_after = chainstate
@@ -17918,6 +17934,233 @@ mod tests {
         assert!(!path.exists(), "anchors.dat must be removed after loading");
     }
 
+    #[cfg(unix)]
+    mod durability {
+        use super::*;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+
+        fn open(dir: &Path, store: Store) -> (Arc<ChainState<Store>>, watch::Receiver<bool>) {
+            let files = |prefix| {
+                FlatFileStore::new_with_prefix(dir.join("blocks"), prefix, 512)
+                    .unwrap()
+                    .with_durability(Arc::clone(store.durability()))
+            };
+            let blocks = files("data");
+            let undo = files("undo");
+            // Force small undo flatfiles even where normal IBD can inline undo.
+            let chain = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+                Arc::new(store),
+                blocks,
+                undo,
+                128,
+                ChainStateOptions {
+                    prune_undo: false,
+                    ..ChainStateOptions::standard()
+                },
+            ));
+            let (shutdown, rx) = watch::channel(false);
+            configure_durability(&chain, shutdown);
+            (chain, rx)
+        }
+
+        #[test]
+        fn early_return_restores_tip_sync_but_unwinding_aborts_the_batch() {
+            for unwind in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (chain, shutdown) = open(dir.path(), Store::memory());
+                let lock = Mutex::new(());
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = IbdBatchGuard::enter(&chain, &lock, true, 1).unwrap();
+                    chain
+                        .store()
+                        .put(fluxd_storage::Column::Meta, b"tip", b"test")
+                        .unwrap();
+                    if unwind {
+                        panic!("injected panic during IBD");
+                    }
+                }));
+                assert_eq!(result.is_err(), unwind);
+                assert_eq!(*shutdown.borrow(), unwind);
+                assert_eq!(chain.flatfile_sync_on_append(), !unwind);
+                let metrics = chain.store().ibd_overlay_metrics();
+                assert_eq!(metrics.active, unwind);
+                assert_eq!(metrics.flush_count, u64::from(!unwind));
+                assert_eq!(sync_on_shutdown(chain.as_ref(), &lock).is_err(), unwind);
+            }
+        }
+
+        #[test]
+        fn failed_file_sync_stops_threshold_drop_finish_and_shutdown() {
+            for exit in ["threshold", "drop", "finish", "shutdown"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (chain, shutdown) = open(dir.path(), Store::memory());
+                let lock = Mutex::new(());
+                let mut guard = IbdBatchGuard::enter(&chain, &lock, true, 1).unwrap();
+                let params = chain_params(Network::Regtest);
+                ensure_genesis(&chain, &params, &ValidationFlags::default(), None, &lock).unwrap();
+                assert!(chain.store().ibd_dirty_bytes() > 0);
+                // The fd remains writable but the directory barrier must fail.
+                let blocks = dir.path().join("blocks");
+                let moved = dir.path().join("moved");
+                fs::rename(&blocks, &moved).unwrap();
+                match exit {
+                    "threshold" => assert!(guard.maybe_flush_threshold().is_err()),
+                    "finish" => assert!(guard.flush_and_disable().is_err()),
+                    "shutdown" => assert!(sync_on_shutdown(chain.as_ref(), &lock).is_err()),
+                    _ => {}
+                }
+                drop(guard);
+                assert!(*shutdown.borrow(), "{exit}");
+                fs::rename(moved, blocks).unwrap();
+                assert!(sync_on_shutdown(chain.as_ref(), &lock).is_err());
+                assert!(chain.store().sync().is_err());
+                let Store::Memory(overlay) = chain.store() else {
+                    unreachable!()
+                };
+                assert!(overlay.is_buffering());
+                assert_eq!(overlay.metrics().flush_count, 0);
+                assert!(!overlay
+                    .inner()
+                    .has_prefix(fluxd_storage::Column::BlockIndex, &[])
+                    .unwrap());
+            }
+        }
+
+        fn reopen(dir: &Path) -> Arc<ChainState<Store>> {
+            let db = FjallStore::open(dir.join("db")).unwrap();
+            open(dir, Store::fjall(db)).0
+        }
+
+        fn append(chain: &ChainState<Store>, params: &ChainParams, height: i32) {
+            let coinbase = build_coinbase_tx(height, params, Vec::new());
+            connect_regtest_block(chain, params, height, vec![coinbase]);
+        }
+
+        #[test]
+        fn sigkill_restart_at_tip_and_during_ibd() {
+            const CHILD: &str = "FLUXD_DURABILITY_CHILD";
+            let lock = Mutex::new(());
+            let params = chain_params(Network::Regtest);
+            if let Some(scratch_name) = std::env::var_os(CHILD) {
+                // The parent starts this test binary in its own fresh scratch
+                // directory. Never open a pre-existing node or an argument path.
+                let cwd = std::env::current_dir().unwrap();
+                assert_eq!(cwd.file_name().unwrap(), scratch_name);
+                assert_eq!(
+                    cwd.parent().unwrap(),
+                    std::env::temp_dir().canonicalize().unwrap()
+                );
+                let mode = fs::read_to_string("crash-point").unwrap();
+                assert!(matches!(mode.as_str(), "tip" | "ibd"));
+                let dir = Path::new("node");
+                fs::create_dir(dir).unwrap();
+                let chain = reopen(dir);
+                ensure_genesis(&chain, &params, &ValidationFlags::default(), None, &lock).unwrap();
+                let mut guard = IbdBatchGuard::enter(&chain, &lock, true, 1).unwrap();
+                for height in 1..=12 {
+                    append(&chain, &params, height);
+                    if height == 6 {
+                        guard.maybe_flush_threshold().unwrap();
+                    }
+                }
+                assert_eq!(chain.store().ibd_overlay_metrics().flush_count, 1);
+                if mode == "tip" {
+                    guard.flush_and_disable().unwrap();
+                    append(&chain, &params, 13);
+                } else {
+                    assert!(chain.store().ibd_dirty_bytes() > 0);
+                }
+                File::create_new("ready").unwrap();
+                // EOF also releases the child if the parent unexpectedly exits.
+                std::io::stdin().read_line(&mut String::new()).unwrap();
+                panic!("parent closed pipe without killing child");
+            }
+
+            for (mode, expected) in [("ibd", 6), ("tip", 13)] {
+                let scratch = tempfile::tempdir().unwrap();
+                fs::write(scratch.path().join("crash-point"), mode).unwrap();
+                let mut child = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::durability::sigkill_restart_at_tip_and_during_ibd",
+                    ])
+                    .current_dir(scratch.path())
+                    .env(CHILD, scratch.path().file_name().unwrap())
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let started = Instant::now();
+                let ready = scratch.path().join("ready");
+                while !ready.exists() && started.elapsed() < Duration::from_secs(60) {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        panic!("regtest child exited before crash point: {status}");
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                // Only the owned, unreaped child handle can be signalled.
+                child.kill().unwrap();
+                assert_eq!(child.wait().unwrap().signal(), Some(9));
+                assert!(ready.exists(), "regtest child timed out");
+
+                let dir = scratch.path().join("node");
+                let chain = reopen(&dir);
+                let recovered = chain.recover_flatfiles_on_startup().unwrap();
+                if mode == "ibd" {
+                    assert!(recovered.block_files_recovered > 0);
+                    assert!(recovered.undo_files_recovered > 0);
+                }
+                assert_eq!(chain.best_block().unwrap().unwrap().height, expected);
+                assert!(chain.height_hash(expected + 1).unwrap().is_none());
+                for height in 0..=expected {
+                    let hash = chain.height_hash(height).unwrap().unwrap();
+                    let loc = chain.block_location(&hash).unwrap().unwrap();
+                    let block = Block::consensus_decode(&chain.read_block(loc).unwrap()).unwrap();
+                    assert_eq!(block.header.hash(), hash);
+                    if height > 0 {
+                        assert!(chain
+                            .read_block_undo(&hash, &block.header.prev_block)
+                            .unwrap()
+                            .is_some());
+                    }
+                }
+                append(&chain, &params, expected + 1);
+                sync_on_shutdown(chain.as_ref(), &lock).unwrap();
+                drop(chain);
+                let chain = reopen(&dir);
+                chain.recover_flatfiles_on_startup().unwrap();
+                assert_eq!(chain.best_block().unwrap().unwrap().height, expected + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn durability_defaults_and_explicit_fsync_overrides_apply_to_all_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        for profile in ["auto", "balanced", "fast", "low-ram"] {
+            for (argument, expected) in [(None, Some(0)), (Some("0"), None), (Some("75"), Some(75))]
+            {
+                let mut args = vec![
+                    "start",
+                    "--data-dir",
+                    dir.path().to_str().unwrap(),
+                    "--network",
+                    "regtest",
+                    "--profile",
+                    profile,
+                ];
+                if let Some(ms) = argument {
+                    args.extend(["--db-fsync-ms", ms]);
+                }
+                let action = parse_args_from(args.into_iter().map(String::from), false).unwrap();
+                let CliAction::Run(config) = action else {
+                    panic!("expected node config");
+                };
+                assert_eq!(config.db_fsync_ms, expected, "{profile} {argument:?}");
+            }
+        }
+    }
+
     #[test]
     fn connect_pending_batches_ibd_writes_via_overlay_and_restores_sync() {
         let nanos = SystemTime::now()
@@ -18096,6 +18339,7 @@ mod tests {
 
     #[test]
     fn simple_cli_subcommands_route_cleanly() {
+        assert_eq!(resolve_default_data_dir(), test_config_root().join(".fluxd-rust"));
         let parse = |items: &[&str]| parse_args_from(items.iter().map(|s| s.to_string()), false);
 
         assert!(matches!(parse(&["--help"]), Ok(CliAction::PrintHelp)));
@@ -18237,8 +18481,10 @@ mod tests {
         }
 
         // C++ `fluxd` single-dash drop-in flags (used by FluxOS / ArcaneOS / systemd).
+        let datadir = test_config_root().join("dropin");
+        let datadir_arg = format!("-datadir={}", datadir.display());
         match parse(&[
-            "-datadir=/tmp/flux-dropin-test",
+            &datadir_arg,
             "-testnet",
             "-server",
             "-txindex=1",
@@ -18250,7 +18496,7 @@ mod tests {
         .expect("cpp single-dash flags")
         {
             CliAction::Run(cfg) => {
-                assert_eq!(cfg.data_dir, PathBuf::from("/tmp/flux-dropin-test"));
+                assert_eq!(cfg.data_dir, datadir);
                 assert_eq!(cfg.network, Network::Testnet);
                 assert!(cfg.index_tx);
                 assert!(cfg.active_fluxnode.enabled);
@@ -19799,7 +20045,8 @@ mod tests {
             ensure_db_schema_version(&store, NodeMode::Full).expect("db schema"),
             DB_SCHEMA_VERSION
         );
-        ensure_secondary_index_versions(&store).expect("secondary index versions");
+        ensure_secondary_index_versions(&store, ChainStateOptions::standard())
+            .expect("secondary index versions");
         assert_eq!(
             meta_u32(&store, BLOCKFILTERINDEX_VERSION_KEY).expect("bf version"),
             Some(BLOCKFILTERINDEX_VERSION)
@@ -20434,6 +20681,7 @@ mod tests {
             value: 100_000,
             script_pubkey: vec![0x51], // OP_TRUE
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         batch.put(
@@ -21137,6 +21385,10 @@ mod tests {
             .expect("anchored");
         let metrics = HeaderMetrics::default();
         commit_headers_batch(&chainstate, &params, &ready, 1, &metrics).expect("commit forged");
+        // A claimed checkpoint on a network without a segment commitment
+        // cannot authorize the transparent script shortcut, even for its prefix.
+        assert!(!chainstate.is_checkpoint_ancestor(&hash1, 1, &params.consensus).unwrap());
+        assert!(!chainstate.is_checkpoint_ancestor(&hash4, 4, &params.consensus).unwrap());
 
         let mut bb = WriteBatch::new();
         bb.put(

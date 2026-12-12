@@ -4,17 +4,19 @@ import contextlib
 import io
 import sys
 import unittest
+from decimal import Decimal
 from unittest.mock import patch
 
 import shadow_sync_compare as shadow
 
 
 class Node:
-    def __init__(self, height=20, total=0, moved=None, utxo_hash=None):
+    def __init__(self, height=20, total=0, moved=None, utxo_hash=None, **utxo):
         self.height = height
         self.total = total
         self.moved = moved
         self.utxo_hash = utxo_hash
+        self.utxo = utxo
         self.hash = f"{height:064x}"
 
     def call(self, method, params=None):
@@ -36,7 +38,7 @@ class Node:
             return {}
         if method == "gettxoutsetinfo":
             return dict(height=self.height, bestblock=self.utxo_hash or self.hash,
-                        txouts=0, total_amount=0, hash_serialized="1" * 64)
+                        txouts=0, total_amount=0, hash_serialized="1" * 64) | self.utxo
         raise AssertionError(method)
 
 
@@ -78,3 +80,56 @@ class CompareTest(unittest.TestCase):
     def test_rpc_failure_is_inconclusive(self):
         with patch.object(Node, "call", side_effect=TimeoutError()):
             self.assertEqual(self.run_once(Node()), 2)
+
+    def test_one_zatoshi_difference_survives_rpc_decoding(self):
+        rpc = shadow.RpcClient("http://unused.invalid/", "test", "")
+
+        def read_amount(raw):
+            reply = io.BytesIO(b'{"result": {"total_amount": ' + raw + b'}}')
+            with patch.object(shadow.urllib.request, "urlopen", return_value=reply):
+                return rpc.call("gettxoutsetinfo")["total_amount"]
+
+        higher = read_amount(b"433239414.08141937")
+        lower = read_amount(b"433239414.08141936")
+        self.assertIsInstance(higher, Decimal)
+        self.assertEqual(self.run_once(Node(total_amount=lower), cpp=Node(total_amount=higher)), 1)
+        exact = Node(total_amount=lower, total_amount_zat=43_323_941_408_141_937)
+        wrong = Node(total_amount=higher, total_amount_zat=43_323_941_408_141_936)
+        self.assertEqual(self.run_once(exact, cpp=Node(total_amount=higher)), 0)
+        self.assertEqual(self.run_once(wrong, cpp=Node(total_amount=higher)), 1)
+        self.assertEqual(self.run_once(wrong, cpp=exact), 1)
+
+    def test_exact_amount_validation(self):
+        self.assertEqual(shadow.total_amount_zat({"total_amount": Decimal("1.200000000")}), 120000000)
+        self.assertEqual(shadow.total_amount_zat({"total_amount": Decimal("1e-8")}), 1)
+        exact = 2**53 + 1
+        self.assertEqual(shadow.total_amount_zat({"total_amount_zat": exact}), exact)
+        for value in (None, False, -1, Decimal("1e-9"), Decimal("1.00000000000000000000000000001"),
+                      Decimal("NaN"), Decimal("Infinity"), Decimal("1e999999")):
+            with self.subTest(value=value):
+                self.assertEqual(self.run_once(Node(total_amount=value)), 2)
+        for value in (None, False, -1, 2**63, Decimal("1.1"), "0"):
+            with self.subTest(value=value):
+                self.assertEqual(self.run_once(Node(total_amount_zat=value)), 2)
+
+    def test_commitment_is_checked_whenever_both_nodes_supply_it(self):
+        full = Node(utxo_commitment_v1="a" * 64)
+        self.assertEqual(self.run_once(full), 0)  # Legacy C++ peer.
+        self.assertEqual(self.run_once(full, "--require-utxo-commitment"), 2)
+        self.assertEqual(self.run_once(full, "--require-utxo-commitment", cpp=full), 0)
+        self.assertEqual(self.run_once(full, cpp=Node(utxo_commitment_v1="b" * 64)), 1)
+        for bad in (None, "", "x" * 64):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_once(Node(utxo_commitment_v1=bad)), 2)
+
+    def test_legacy_and_full_checks_are_labeled(self):
+        full = Node(utxo_commitment_v1="0" * 64)
+        for peer, label in ((Node(), "utxo=legacy"), (full, "utxo=full-v1")):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(shadow.compare_once(peer, peer, True, 0), (True, 20))
+            self.assertIn(label, output.getvalue())
+
+    def test_rejects_fractional_pool_zatoshis(self):
+        pool = {"id": "sprout", "chainValueZat": Decimal("0.1")}
+        with self.assertRaises(ValueError):
+            shadow.extract_value_pools({"valuePools": [pool]})

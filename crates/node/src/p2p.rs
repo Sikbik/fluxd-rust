@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Instant as StdInstant, SystemTime, UNIX_EPOCH};
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
+use fluxd_chainstate::state::ChainState;
 use fluxd_consensus::constants::{PROTOCOL_VERSION, SENDHEADERS_VERSION};
 use fluxd_primitives::block::{BlockHeader, CompactBlockHeader};
 use fluxd_primitives::compact_block::{BlockTransactions, BlockTransactionsRequest, CompactBlock};
@@ -129,6 +131,7 @@ struct V2HintCache {
 pub struct PeerRegistry {
     next_id: AtomicU64,
     local_services: AtomicU64,
+    filter_chain: OnceLock<Weak<ChainState<crate::Store>>>,
     v2_only: bool,
     recent_local_nonces: Mutex<VecDeque<u64>>,
     peers: Mutex<HashMap<u64, PeerEntry>>,
@@ -155,6 +158,7 @@ impl PeerRegistry {
         Self {
             next_id: AtomicU64::new(0),
             local_services: AtomicU64::new(local_services),
+            filter_chain: OnceLock::new(),
             v2_only,
             recent_local_nonces: Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOCAL_NONCES)),
             peers: Mutex::new(HashMap::new()),
@@ -164,8 +168,23 @@ impl PeerRegistry {
         }
     }
 
+    pub(crate) fn track_filter_index(&self, chain: &Arc<ChainState<crate::Store>>) {
+        let _ = self.filter_chain.set(Arc::downgrade(chain));
+    }
+
     pub fn local_services(&self) -> u64 {
-        self.local_services.load(Ordering::Relaxed)
+        let services = self.local_services.load(Ordering::Relaxed) & !NODE_COMPACT_FILTERS;
+        if services & NODE_NETWORK != 0
+            && self
+                .filter_chain
+                .get()
+                .and_then(Weak::upgrade)
+                .is_some_and(|chain| chain.index_ready(SecondaryIndex::BlockFilter))
+        {
+            services | NODE_COMPACT_FILTERS
+        } else {
+            services
+        }
     }
 
     /// A snapshot contains neither historical bodies nor the compact filter chain.
@@ -180,7 +199,7 @@ impl PeerRegistry {
     }
 
     pub fn v2_transport_enabled(&self) -> bool {
-        (self.local_services() & NODE_P2P_V2) != 0
+        (self.local_services.load(Ordering::Relaxed) & NODE_P2P_V2) != 0
     }
 
     pub fn v2_only(&self) -> bool {

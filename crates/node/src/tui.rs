@@ -51,6 +51,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use fluxd_log as logging;
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::metrics::ConnectMetrics;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationFlags;
@@ -4344,7 +4345,7 @@ fn submit_pq_recover(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
             let idx_note = if summary.address_index_enabled {
                 ""
             } else {
-                " · Note: -addressindex disabled (spent history unavailable)"
+                " · Address history unavailable"
             };
             state.wallet_status = Some(format!(
                 "✓ Recovered {} PQ vault(s) ({} funded · {} FLUX) across {}/{} scanned indices.{idx_note}",
@@ -4490,9 +4491,11 @@ fn submit_import_key(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
                 indexed_txids.insert(delta.txid);
                 Ok(())
             };
-            let _ = ops
-                .chainstate
-                .for_each_address_delta(&imported.script_pubkey, &mut visitor);
+            if ops.chainstate.index_ready(SecondaryIndex::Address) {
+                let _ = ops
+                    .chainstate
+                    .for_each_address_delta(&imported.script_pubkey, &mut visitor);
+            }
             if !indexed_txids.is_empty() {
                 if let Ok(mut guard) = ops.wallet.lock() {
                     let _ = guard.record_txids(indexed_txids);
@@ -12919,7 +12922,7 @@ fn collect_wallet_utxos(
 
     let mut seen: HashSet<OutPoint> = HashSet::new();
     let mut out = Vec::new();
-    if chainstate.options().index_address {
+    if chainstate.index_ready(SecondaryIndex::Address) {
         for script_pubkey in scripts {
             let outpoints = chainstate
                 .address_outpoints(script_pubkey)
@@ -18193,7 +18196,7 @@ fn draw_stats_chain(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             let filters_str = if snapshot.block_filter_index_enabled {
                 match snapshot.block_filter_index_height {
                     Some(h) => format!("BIP157 #{}", fmt_int(i64::from(h))),
-                    None => "BIP157 indexing".to_string(),
+                    None => "BIP157 unavailable".to_string(),
                 }
             } else {
                 "BIP157 off".to_string()
@@ -18931,7 +18934,7 @@ fn draw_db_engine(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState, are
                 style_ok(),
             ),
             None => (
-                "◐ BIP 157/158 enabled (awaiting tip)".to_string(),
+                "◐ BIP 157/158 incomplete (--reindex-blockfilterindex)".to_string(),
                 style_warn(),
             ),
         }
