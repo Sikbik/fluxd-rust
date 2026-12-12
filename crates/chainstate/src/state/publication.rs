@@ -39,16 +39,94 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         cache: &'a Mutex<T>,
     ) -> Result<(u64, MutexGuard<'a, T>), ChainStateError> {
-        loop {
-            let guard = consensus_lock(cache);
-            let generation = self.generation();
-            if generation & 1 == 0 {
-                self.store.check_health()?;
-                return Ok((generation, guard));
+        let guard = consensus_lock(cache);
+        let generation = self.generation();
+        if generation & 1 == 0 {
+            self.store.check_health()?;
+            return Ok((generation, guard));
+        }
+        drop(guard);
+        // Lock in writer order so another incoming writer cannot send
+        // this reader spinning back around the slow path.
+        let _writer = consensus_lock(&self.commit_lock);
+        self.store.check_health()?;
+        Ok((self.generation(), consensus_lock(cache)))
+    }
+
+    /// Keep ordinary fills concurrent with header sync. After two lost
+    /// publications, serialize one cold load so it can finish under continuous
+    /// commits. Neither path holds a cache mutex during storage I/O.
+    pub(super) fn fill_derived_cache<'a, T>(
+        &self,
+        cache: &'a Mutex<T>,
+        ready: impl Fn(&T) -> bool,
+        load: impl Fn() -> Result<T, ChainStateError>,
+    ) -> Result<MutexGuard<'a, T>, ChainStateError> {
+        for _ in 0..2 {
+            let (generation, guard) = self.published_cache(cache)?;
+            if ready(&guard) {
+                return Ok(guard);
             }
             drop(guard);
-            drop(consensus_lock(&self.commit_lock));
+            let result = load();
+            if let Some(mut guard) = self.cache_at(cache, generation) {
+                if !ready(&guard) {
+                    *guard = result?;
+                }
+                return Ok(guard);
+            }
         }
+        let _writer = consensus_lock(&self.commit_lock);
+        self.store.check_health()?;
+        let guard = consensus_lock(cache);
+        if ready(&guard) {
+            return Ok(guard);
+        }
+        drop(guard);
+        let loaded = load()?;
+        self.store.check_health()?;
+        let mut guard = consensus_lock(cache);
+        if !ready(&guard) {
+            *guard = loaded;
+        }
+        Ok(guard)
+    }
+
+    /// Rebuild missing aggregate metadata from a snapshot. A header-only
+    /// write may invalidate an optimistic scan, but must never make startup
+    /// retry forever. Never reacquire commit_lock in the serialized pass.
+    pub(super) fn ensure_aggregate<T: Copy>(
+        &self,
+        key: &[u8],
+        read: impl Fn() -> Result<Option<T>, ChainStateError>,
+        compute: impl Fn() -> Result<T, ChainStateError>,
+        encode: impl Fn(T) -> Vec<u8>,
+    ) -> Result<T, ChainStateError> {
+        let publish = |value| {
+            let mut batch = WriteBatch::new();
+            batch.put(Column::Meta, key, encode(value));
+            self.commit_batch_inner(batch)?;
+            Ok(value)
+        };
+        for _ in 0..2 {
+            let generation = self.generation();
+            if generation & 1 != 0 {
+                break;
+            }
+            if let Some(value) = read()? {
+                return Ok(value);
+            }
+            let result = compute();
+            let _writer = consensus_lock(&self.commit_lock);
+            if self.generation() == generation {
+                return publish(result?);
+            }
+        }
+        let _writer = consensus_lock(&self.commit_lock);
+        if let Some(value) = read()? {
+            return Ok(value);
+        }
+        publish(compute()?)
     }
 
     // Called under commit_lock. Decode fallible cache inputs before the write.

@@ -3708,33 +3708,25 @@ impl<S: KeyValueStore> ChainState<S> {
     fn payments_cache(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, FluxnodePaymentsCache>, ChainStateError> {
-        loop {
-            let (generation, cache) = self.published_cache(&self.fluxnode_payments)?;
-            if cache.initialized {
-                return Ok(cache);
-            }
-
-            drop(cache);
-            // A failed scan must never leave a partially populated cache marked ready.
-            let mut loaded = FluxnodePaymentsCache::new();
-            self.store
-                .for_each_prefix(Column::Fluxnode, &[], &mut |key, value| {
-                    let record = FluxnodeRecord::decode(value)
-                        .map_err(|err| StoreError::Backend(err.to_string()))?;
-                    if outpoint_key_bytes(&record.collateral).as_bytes() != key {
-                        return Err(StoreError::Backend("fluxnode key mismatch".to_string()));
-                    }
-                    loaded.upsert_record(&record);
-                    Ok(())
-                })?;
-            if let Some(mut cache) = self.cache_at(&self.fluxnode_payments, generation) {
-                if !cache.initialized {
-                    loaded.initialized = true;
-                    *cache = loaded;
-                }
-                return Ok(cache);
-            }
-        }
+        self.fill_derived_cache(
+            &self.fluxnode_payments,
+            |cache| cache.initialized,
+            || {
+                let mut loaded = FluxnodePaymentsCache::new();
+                self.store
+                    .for_each_prefix(Column::Fluxnode, &[], &mut |key, value| {
+                        let record = FluxnodeRecord::decode(value)
+                            .map_err(|err| StoreError::Backend(err.to_string()))?;
+                        if outpoint_key_bytes(&record.collateral).as_bytes() != key {
+                            return Err(StoreError::Backend("fluxnode key mismatch".to_string()));
+                        }
+                        loaded.upsert_record(&record);
+                        Ok(())
+                    })?;
+                loaded.initialized = true;
+                Ok(loaded)
+            },
+        )
     }
 
     fn fluxnode_payee_script(
@@ -7135,27 +7127,12 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn ensure_utxo_stats(&self) -> Result<UtxoStats, ChainStateError> {
-        loop {
-            let generation = self.generation();
-            if let Some(current) = self.utxo_stats()? {
-                return Ok(current);
-            }
-            if generation & 1 != 0 {
-                drop(consensus_lock(&self.commit_lock));
-                continue;
-            }
-            let result = self.compute_utxo_stats();
-            let _writer = consensus_lock(&self.commit_lock);
-            if self.generation() != generation {
-                // An unrelated header write is not evidence of corruption.
-                continue;
-            }
-            let current = result?;
-            let mut batch = WriteBatch::new();
-            batch.put(Column::Meta, UTXO_STATS_KEY, current.encode());
-            self.commit_batch_inner(batch)?;
-            return Ok(current);
-        }
+        self.ensure_aggregate(
+            UTXO_STATS_KEY,
+            || self.utxo_stats(),
+            || self.compute_utxo_stats(),
+            UtxoStats::encode,
+        )
     }
 
     pub fn utxo_stats_or_compute(&self) -> Result<UtxoStats, ChainStateError> {
@@ -7186,27 +7163,12 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn ensure_value_pools(&self) -> Result<ValuePools, ChainStateError> {
-        loop {
-            let generation = self.generation();
-            if let Some(current) = self.value_pools()? {
-                return Ok(current);
-            }
-            if generation & 1 != 0 {
-                drop(consensus_lock(&self.commit_lock));
-                continue;
-            }
-            let result = self.compute_value_pools();
-            let _writer = consensus_lock(&self.commit_lock);
-            if self.generation() != generation {
-                // An unrelated header write is not evidence of corruption.
-                continue;
-            }
-            let current = result?;
-            let mut batch = WriteBatch::new();
-            batch.put(Column::Meta, VALUE_POOLS_KEY, current.encode());
-            self.commit_batch_inner(batch)?;
-            return Ok(current);
-        }
+        self.ensure_aggregate(
+            VALUE_POOLS_KEY,
+            || self.value_pools(),
+            || self.compute_value_pools(),
+            ValuePools::encode,
+        )
     }
 
     pub fn value_pools_or_compute(&self) -> Result<ValuePools, ChainStateError> {
@@ -7609,17 +7571,10 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         read: impl FnOnce(&ShieldedTreesCache) -> T,
     ) -> Result<T, ChainStateError> {
-        loop {
-            let (generation, cache) = self.published_cache(&self.shielded_cache)?;
-            if let Some(trees) = cache.as_ref() {
-                return Ok(read(trees));
-            }
-            drop(cache);
-            let trees = ShieldedTreesCache::load(&self.store)?;
-            if let Some(mut cache) = self.cache_at(&self.shielded_cache, generation) {
-                return Ok(read(cache.get_or_insert(trees)));
-            }
-        }
+        let cache = self.fill_derived_cache(&self.shielded_cache, Option::is_some, || {
+            ShieldedTreesCache::load(&self.store).map(Some)
+        })?;
+        Ok(read(cache.as_ref().expect("initialized shielded cache")))
     }
 
     pub fn sapling_root(&self) -> Result<Hash256, ChainStateError> {

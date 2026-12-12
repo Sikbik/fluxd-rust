@@ -655,3 +655,50 @@ fn unrelated_header_publication_during_a_cold_scan_is_retriable() {
         .during(Pause::Read(Column::Meta), || cs.sapling_root(), write)
         .unwrap();
 }
+
+#[test]
+fn concurrent_publications_cannot_starve_cold_loads_or_aggregate_rebuilds() {
+    use std::cell::Cell;
+    let (_dir, cs) = test_state(TestStore::default());
+    let scans = Cell::new(0);
+    let scan = || {
+        scans.set(scans.get() + 1);
+        if scans.get() <= 2 {
+            // An unrelated write lands during every optimistic load.
+            assert!(cs.commit_lock.try_lock().is_ok());
+            let mut batch = WriteBatch::new();
+            batch.put(Column::Meta, b"new_header", b"1");
+            cs.commit_batch(batch).unwrap();
+        } else {
+            assert_eq!(scans.get(), 3);
+            assert!(matches!(
+                cs.commit_lock.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        }
+        Ok(scans.get())
+    };
+    let cache = Mutex::new(0u32);
+    assert_eq!(
+        *cs.fill_derived_cache(&cache, |v| *v != 0, scan).unwrap(),
+        3
+    );
+    assert_eq!(
+        *cs.fill_derived_cache(&cache, |v| *v != 0, scan).unwrap(),
+        3
+    );
+    scans.set(0);
+    let current = cs
+        .ensure_aggregate(
+            b"rebuild_test",
+            || Ok(None),
+            scan,
+            |n| n.to_le_bytes().to_vec(),
+        )
+        .unwrap();
+    assert_eq!(current, 3);
+    assert_eq!(
+        cs.store().get(Column::Meta, b"rebuild_test").unwrap(),
+        Some(3u32.to_le_bytes().to_vec())
+    );
+}
