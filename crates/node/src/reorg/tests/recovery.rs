@@ -18,7 +18,6 @@ impl Fixture {
     }
 
     #[cfg(feature = "operator")]
-
     fn submit(&self, block: &Block) -> serde_json::Value {
         let hex = crate::bytes_to_hex(&block.consensus_encode().unwrap());
         crate::rpc::rpc_submitblock(
