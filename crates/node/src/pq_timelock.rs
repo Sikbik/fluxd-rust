@@ -493,6 +493,40 @@ impl Drop for PqTimelockVaultRecord {
 }
 
 impl PqTimelockVaultRecord {
+    /// A hot wallet stores only the public half of the emergency branch,
+    /// even when the separate recovery kit was generated on this machine.
+    pub(crate) fn hot_clawback(
+        spec: &PqClawbackVaultSpec,
+        hot_wif: String,
+        label: Option<String>,
+        created_at: u64,
+    ) -> Self {
+        Self {
+            kind: PqTimelockVaultKind::Clawback,
+            address: spec.address.clone(),
+            label,
+            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
+            locktime: spec.unlock_locktime,
+            locktime_kind: LocktimeKind::BlockHeight,
+            creation_height: Some(spec.creation_height),
+            delay_blocks: Some(spec.delay_blocks),
+            immediate_pubkey_hex: crate::ssp::hex_encode(&spec.emergency_pubkey),
+            immediate_commit_hex: crate::ssp::hex_encode(&spec.emergency_commit),
+            immediate_privkey_wif: None,
+            immediate_preimage_hex: None,
+            delayed_pubkey_hex: crate::ssp::hex_encode(&spec.hot_pubkey),
+            delayed_commit_hex: crate::ssp::hex_encode(&spec.hot_commit),
+            delayed_privkey_wif: Some(hot_wif),
+            delayed_preimage_hex: Some(crate::ssp::hex_encode(&spec.hot_preimage)),
+            created_at,
+            archived: false,
+            spent_txid: None,
+            spent_branch: None,
+            pending_spend_txid: None,
+            pending_spend_branch: None,
+        }
+    }
+
     fn secret_fields(&self) -> [&Option<String>; 4] {
         [
             &self.immediate_privkey_wif,

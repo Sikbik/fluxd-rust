@@ -1,6 +1,9 @@
 use super::*;
+use crate::pq_timelock::{self, PqTimelockVaultRecord, TimelockSpendBranch};
+use crate::pq_vault::{VaultInput, VaultSpend, VaultSpendHint};
 use crate::rpc::backup_wallet_with_sidecars;
 use fluxd_primitives::address::secret_key_to_wif;
+use fluxd_primitives::hash::{hex_decode, hex_encode, sha256};
 use fluxd_primitives::outpoint::OutPoint;
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -30,6 +33,93 @@ fn assert_private(dir: &Path) {
                 0o600
             );
         }
+    }
+}
+
+fn clawback_fixture() -> PqTimelockVaultRecord {
+    let (_, emergency_pk) = pq_timelock::generate_fresh_keypair().unwrap();
+    let (hot_sk, hot_pk) = pq_timelock::generate_fresh_keypair().unwrap();
+    let emergency = pq_timelock::generate_fresh_preimage().unwrap();
+    let hot = pq_timelock::generate_fresh_preimage().unwrap();
+    let spec = pq_timelock::build_pq_clawback_vault_with_secrets(
+        &emergency_pk,
+        sha256(&*emergency),
+        Some(*emergency),
+        &hot_pk,
+        *hot,
+        2,
+        10,
+        NETWORK,
+    )
+    .unwrap();
+    PqTimelockVaultRecord::hot_clawback(
+        &spec,
+        pq_timelock::encode_secret_key_wif(&hot_sk, NETWORK),
+        None,
+        2,
+    )
+}
+
+fn opening_hash(opening: &str) -> [u8; 32] {
+    let bytes = Zeroizing::new(hex_decode(opening).unwrap());
+    assert_eq!(bytes.len(), 32);
+    sha256(&bytes)
+}
+
+fn assert_commitments(pq: &PqVaultStore, tl: &PqTimelockVaultStore) {
+    assert_eq!(pq.vaults.len(), 2);
+    for v in &pq.vaults {
+        let script = hex_decode(&v.redeem_script_hex).unwrap();
+        let hashes: Vec<_> = v.preimages_hex.iter().map(|s| opening_hash(s)).collect();
+        let commitments = match v.kind.as_str() {
+            "pq_1of1" => vec![
+                crate::pq_vault::parse_pq_vault_redeem_script(&script)
+                    .unwrap()
+                    .0,
+            ],
+            "pq_2of2_multisig" => crate::pq_vault::parse_pq_multisig_redeem_script(&script)
+                .unwrap()
+                .commits
+                .to_vec(),
+            _ => panic!("unexpected vault kind"),
+        };
+        assert_eq!(commitments, hashes);
+        assert_eq!(
+            v.commits_hex,
+            hashes.iter().map(|h| hex_encode(h)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            v.address,
+            crate::pq_vault::pq_vault_address(&script, NETWORK).unwrap()
+        );
+    }
+    for v in &tl.vaults {
+        let script = hex_decode(&v.redeem_script_hex).unwrap();
+        let parsed = pq_timelock::parse_pq_timelock_redeem_script(&script).unwrap();
+        assert_eq!(
+            v.address,
+            crate::pq_vault::pq_vault_address(&script, NETWORK).unwrap()
+        );
+        assert_eq!(parsed.locktime, v.locktime);
+        assert_eq!(hex_encode(&parsed.immediate_commit), v.immediate_commit_hex);
+        assert_eq!(hex_encode(&parsed.delayed_commit), v.delayed_commit_hex);
+        assert_eq!(
+            opening_hash(v.delayed_preimage_hex.as_deref().unwrap()),
+            parsed.delayed_commit
+        );
+        match v.kind {
+            pq_timelock::PqTimelockVaultKind::Inheritance => {
+                assert!(v.immediate_privkey_wif.is_some());
+                assert_eq!(
+                    opening_hash(v.immediate_preimage_hex.as_deref().unwrap()),
+                    parsed.immediate_commit
+                );
+            }
+            pq_timelock::PqTimelockVaultKind::Clawback => {
+                assert!(v.immediate_privkey_wif.is_none() && v.immediate_preimage_hex.is_none());
+            }
+        }
+        assert!(v.delayed_privkey_wif.is_some());
     }
 }
 
@@ -88,11 +178,42 @@ fn clean_machine_restores_locked_wallet_all_sidecars_and_rotation_history() {
 
         let mut pq = PqVaultStore::load_or_create_with_wallet(dir, &w).unwrap();
         pq.allocate_deterministic_single(NETWORK, 1).unwrap();
+        pq.allocate_deterministic_multisig(NETWORK, 2).unwrap();
+        let mut hash_history = VaultSpend {
+            attempt_height: Some(40),
+            attempted_txid: Some("32".repeat(32)),
+            verification_hint: Some(VaultSpendHint {
+                txid: "32".repeat(32),
+                height: 41,
+                block_hash: "51".repeat(32),
+                archived: true,
+            }),
+            inputs: vec![VaultInput {
+                txid: "14".repeat(32),
+                index: 1,
+                height: Some(3),
+            }],
+            ..Default::default()
+        };
+        hash_history.expose(None);
+        pq.spends.insert(pq.vaults[0].address.clone(), hash_history);
         pq.save_with_wallet(dir, &w).unwrap();
         let vault = pq.vaults[0].address.clone();
         let pq_seed = Zeroizing::new(pq.master_seed_bytes().unwrap());
         let openings = Zeroizing::new(pq.vaults[0].preimages_hex.clone());
-        let tl = crate::wallet::tests::populated_timelock_store();
+        let mut tl = crate::wallet::tests::populated_timelock_store();
+        let mut clawback = clawback_fixture();
+        clawback.spent_txid = Some("71".repeat(32));
+        clawback.spent_branch = Some(TimelockSpendBranch::HotDelayed);
+        clawback.archived = true;
+        let mut history = VaultSpend {
+            confirmed_height: Some(43),
+            confirmed_block_hash: Some("31".repeat(32)),
+            ..Default::default()
+        };
+        history.expose(clawback.spent_branch);
+        tl.spends.insert(clawback.address.clone(), history);
+        tl.vaults.push(clawback);
         tl.save_with_wallet(dir, &w).unwrap();
         let tl_secrets = Zeroizing::new(serde_json::to_vec(&tl.vaults).unwrap());
         let mut ssp = SspVaultState::load_or_create_with_wallet(dir, None, &w).unwrap();
@@ -208,9 +329,36 @@ fn clean_machine_restores_locked_wallet_all_sidecars_and_rotation_history() {
     assert!(Zeroizing::new(pq.master_seed_bytes().unwrap()) == pq_seed);
     assert!(!openings.is_empty() && pq.vaults[0].preimages_hex == *openings);
     let tl = PqTimelockVaultStore::load_or_create_with_wallet(&dest, &w).unwrap();
-    assert_eq!(tl.vaults.len(), 1);
-    assert!(tl.vaults[0].immediate_privkey_wif.is_some());
-    assert!(tl.vaults[0].delayed_privkey_wif.is_some());
+    assert_eq!(tl.vaults.len(), 2);
+    assert_commitments(&pq, &tl);
+    let disclosure = &pq.spends[&vault];
+    assert!(disclosure.preimage_exposed);
+    assert_eq!(disclosure.attempt_height, Some(40));
+    assert_eq!(disclosure.attempted_txid, Some("32".repeat(32)));
+    assert_eq!(
+        disclosure.inputs,
+        [VaultInput {
+            txid: "14".repeat(32),
+            index: 1,
+            height: Some(3)
+        }]
+    );
+    assert_eq!(
+        disclosure.verification_hint,
+        Some(VaultSpendHint {
+            txid: "32".repeat(32),
+            height: 41,
+            block_hash: "51".repeat(32),
+            archived: true,
+        })
+    );
+    let record = &tl.vaults[1];
+    assert_eq!(record.kind, pq_timelock::PqTimelockVaultKind::Clawback);
+    let history = &tl.spends[&record.address];
+    assert!(history.preimage_exposed && record.archived);
+    assert_eq!(history.exposed_branches, [TimelockSpendBranch::HotDelayed]);
+    assert_eq!(history.confirmed_height, Some(43));
+    assert_eq!(history.confirmed_block_hash, Some("31".repeat(32)));
     assert!(Zeroizing::new(serde_json::to_vec(&tl.vaults).unwrap()) == tl_secrets);
     let ssp = SspVaultState::load_unsealed_with_wallet(&dest, &w)
         .unwrap()

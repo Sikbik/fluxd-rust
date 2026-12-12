@@ -15254,32 +15254,12 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
     let hot_backup =
         crate::pq_timelock::build_hot_recovery_backup(&spec, hot_wif.clone(), chain_params.network);
 
-    // Security invariant (anti-theft separation): NEVER persist emergency WIF or emergency
-    // preimage to pq_timelock_vaults.json on the hot node. Store ONLY public emergency metadata.
-    let record = crate::pq_timelock::PqTimelockVaultRecord {
-        kind: crate::pq_timelock::PqTimelockVaultKind::Clawback,
-        address: spec.address.clone(),
-        label: label.clone(),
-        redeem_script_hex: hex_bytes(&spec.redeem_script),
-        locktime: spec.unlock_locktime,
-        locktime_kind: crate::pq_timelock::LocktimeKind::BlockHeight,
-        creation_height: Some(spec.creation_height),
-        delay_blocks: Some(spec.delay_blocks),
-        immediate_pubkey_hex: hex_bytes(&spec.emergency_pubkey),
-        immediate_commit_hex: hex_bytes(&spec.emergency_commit),
-        immediate_privkey_wif: None,
-        immediate_preimage_hex: None,
-        delayed_pubkey_hex: hex_bytes(&spec.hot_pubkey),
-        delayed_commit_hex: hex_bytes(&spec.hot_commit),
-        delayed_privkey_wif: Some(hot_wif.clone()),
-        delayed_preimage_hex: Some(hex_bytes(&spec.hot_preimage)),
-        created_at: unix_now_secs(),
-        archived: false,
-        spent_txid: None,
-        spent_branch: None,
-        pending_spend_txid: None,
-        pending_spend_branch: None,
-    };
+    let record = crate::pq_timelock::PqTimelockVaultRecord::hot_clawback(
+        &spec,
+        hot_wif.clone(),
+        label.clone(),
+        unix_now_secs(),
+    );
 
     {
         let _pq_lock = crate::pq_vault::pq_vault_lock()
