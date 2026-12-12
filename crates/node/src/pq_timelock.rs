@@ -1221,13 +1221,26 @@ pub fn detect_timelock_spend_branch(
     kind: PqTimelockVaultKind,
 ) -> Option<TimelockSpendBranch> {
     let items = parse_push_only_items(script_sig)?;
-    if items.len() < 2 {
+    timelock_branch_from_items(&items, kind)
+}
+
+pub(crate) fn timelock_branch_from_items(
+    items: &[Vec<u8>],
+    kind: PqTimelockVaultKind,
+) -> Option<TimelockSpendBranch> {
+    if items.len() < 4 {
         return None;
     }
-    let redeem = items.last()?;
-    parse_pq_timelock_redeem_script(redeem)?;
-    let selector = &items[items.len() - 2];
-    let immediate = cast_to_bool(selector);
+    let parsed = parse_pq_timelock_redeem_script(items.last()?)?;
+    let immediate = cast_to_bool(&items[items.len() - 2]);
+    let commit = if immediate {
+        parsed.immediate_commit
+    } else {
+        parsed.delayed_commit
+    };
+    if sha256(&items[items.len() - 3]) != commit {
+        return None;
+    }
     Some(match (kind, immediate) {
         (PqTimelockVaultKind::Inheritance, true) => TimelockSpendBranch::Owner,
         (PqTimelockVaultKind::Inheritance, false) => TimelockSpendBranch::Heir,
@@ -1276,31 +1289,22 @@ where
                 .clone()
                 .or_else(|| lookup_prevout(&input.prevout));
 
-            let matched_from_prevout = prevout_info
-                .as_ref()
-                .and_then(|(spk, _)| spk_to_vault.get(spk).copied());
-
-            let items = parse_push_only_items(&input.script_sig);
-            let matched_from_script =
-                items
-                    .as_ref()
-                    .and_then(|pushes| pushes.last())
-                    .and_then(|redeem| {
-                        let spk = pq_vault_script_pubkey(redeem);
-                        spk_to_vault.get(&spk).copied()
-                    });
-
-            let Some(vault) = matched_from_prevout.or(matched_from_script) else {
+            let Some(items) = parse_push_only_items(&input.script_sig) else {
                 continue;
             };
-
-            let branch =
-                detect_timelock_spend_branch(&input.script_sig, vault.kind).unwrap_or(match vault
-                    .kind
-                {
-                    PqTimelockVaultKind::Inheritance => TimelockSpendBranch::Heir,
-                    PqTimelockVaultKind::Clawback => TimelockSpendBranch::HotDelayed,
-                });
+            let Some(redeem) = items.last() else {
+                continue;
+            };
+            let script = pq_vault_script_pubkey(redeem);
+            if prevout_info.as_ref().is_some_and(|(spk, _)| *spk != script) {
+                continue;
+            }
+            let Some(vault) = spk_to_vault.get(&script) else {
+                continue;
+            };
+            let Some(branch) = timelock_branch_from_items(&items, vault.kind) else {
+                continue;
+            };
 
             let (severity, message) = match branch {
                 TimelockSpendBranch::HotDelayed => (
@@ -1513,6 +1517,12 @@ pub struct PqTimelockVaultStore {
     pub version: u32,
     #[serde(default)]
     pub vaults: Vec<PqTimelockVaultRecord>,
+    /// Mutable spend evidence is kept separate from the authenticated keys.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::pq_vault::VaultSpends::is_empty"
+    )]
+    pub(crate) spends: crate::pq_vault::VaultSpends,
     /// DEK-derived HMAC-SHA256 tag authenticating the sealed timelock vault store against
     /// tampering or plaintext downgrade attacks (M1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1530,6 +1540,7 @@ impl PqTimelockVaultStore {
         Self {
             version: default_timelock_store_version(),
             vaults: Vec::new(),
+            spends: crate::pq_vault::VaultSpends::new(),
             integrity_mac_hex: None,
         }
     }

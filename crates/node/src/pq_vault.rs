@@ -1087,6 +1087,43 @@ pub fn parse_pq_seed_input(input: &str) -> Result<Vec<u8>, String> {
 
 const PQ_VAULT_MAC_DOMAIN: &[u8] = b"fluxd-pq-vault-mac-v1";
 
+/// Non-secret, mutable bookkeeping shared by both vault stores. Like pending
+/// txids this is outside the key MAC so a locked wallet can update it. Treat
+/// every locator as a hint and verify the actual spend against chainstate.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct VaultSpend {
+    pub preimage_exposed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exposed_branches: Vec<crate::pq_timelock::TimelockSpendBranch>,
+    /// Retain the input set across eviction and disconnect so a later
+    /// replacement can be identified independently of the local txid.
+    pub attempted_txid: Option<String>,
+    pub inputs: Vec<VaultInput>,
+    pub confirmed_height: Option<u32>,
+    pub confirmed_block_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VaultInput {
+    pub txid: String,
+    pub index: u32,
+    pub height: Option<u32>,
+}
+
+impl VaultSpend {
+    pub fn expose(&mut self, branch: Option<crate::pq_timelock::TimelockSpendBranch>) {
+        self.preimage_exposed = true;
+        if let Some(branch) = branch {
+            if !self.exposed_branches.contains(&branch) {
+                self.exposed_branches.push(branch);
+            }
+        }
+    }
+}
+
+pub(crate) type VaultSpends = std::collections::BTreeMap<String, VaultSpend>;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PqVaultStore {
     #[serde(default = "default_pq_store_version")]
@@ -1102,6 +1139,8 @@ pub struct PqVaultStore {
     pub next_multisig_index: u32,
     #[serde(default)]
     pub vaults: Vec<crate::ssp::PqVaultRecord>,
+    #[serde(default, skip_serializing_if = "VaultSpends::is_empty")]
+    pub(crate) spends: VaultSpends,
     /// DEK-derived HMAC-SHA256 tag authenticating the sealed store against tampering and
     /// plaintext downgrade attacks (M1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1167,6 +1206,7 @@ impl PqVaultStore {
             next_single_index: 0,
             next_multisig_index: 0,
             vaults: Vec::new(),
+            spends: VaultSpends::new(),
             integrity_mac_hex: None,
         })
     }
@@ -1299,6 +1339,9 @@ impl PqVaultStore {
         self.next_single_index = 0;
         self.next_multisig_index = 0;
         self.vaults.retain(|v| v.derivation_index.is_none());
+        let retained: std::collections::HashSet<_> =
+            self.vaults.iter().map(|v| &v.address).collect();
+        self.spends.retain(|address, _| retained.contains(address));
         Ok(())
     }
 
@@ -1342,6 +1385,7 @@ impl PqVaultStore {
             next_single_index: ssp.next_pq_single_index,
             next_multisig_index: ssp.next_pq_multisig_index,
             vaults: std::mem::take(&mut ssp.pq_vaults),
+            spends: VaultSpends::new(),
             integrity_mac_hex: None,
         }))
     }

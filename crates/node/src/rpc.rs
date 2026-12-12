@@ -12346,6 +12346,16 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
         .txid()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to hash signed PQ vault tx"))?;
     let hex = hex_bytes(&raw);
+    let address = script_pubkey_to_address(&expected_spk, chain_params.network)
+        .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "invalid vault address"))?;
+    let txid_hex = hash256_to_hex(&spend_txid);
+    let input = vault_spends::input(&tx.vin[0].prevout, Some(utxo.height));
+    let inputs = if sibling_count == 0 {
+        std::slice::from_ref(&input)
+    } else {
+        &[]
+    };
+    vault_spends::record(wallet, &address, &txid_hex, inputs, None, false).map_err(map_internal)?;
 
     if broadcast {
         let _ = submit_raw_transaction(
@@ -12362,9 +12372,7 @@ fn rpc_spendpqvault<S: fluxd_storage::KeyValueStore>(
             raw,
         )?;
         if sibling_count == 0 {
-            if let Some(addr) = script_pubkey_to_address(&expected_spk, chain_params.network) {
-                mark_pq_vault_pending_spend_in_store(wallet, &addr, &hash256_to_hex(&spend_txid));
-            }
+            vault_spends::submitted(wallet, &address, &txid_hex, inputs, None);
         }
     }
 
@@ -12476,60 +12484,10 @@ fn verify_pq_timelock_bookkeeping_write(
     Ok(())
 }
 
-/// Records a broadcast PQ vault spend as pending confirmation without archiving the vault yet.
-/// Archiving (`archived = true`, `spent_txid = Some(...)`) occurs only after on-chain confirmation
-/// is verified during reconciliation.
-pub(crate) fn mark_pq_vault_pending_spend_in_store(
-    wallet: &Mutex<Wallet>,
-    address: &str,
-    txid: &str,
-) {
-    let Ok(_lock) = crate::pq_vault::pq_vault_lock().lock() else {
-        return;
-    };
-    let Ok(_ssp_lock) = crate::ssp::ssp_vault_lock().lock() else {
-        return;
-    };
-    let Ok(mut guard) = wallet.lock() else {
-        return;
-    };
-    let data_dir = guard.data_dir();
-    let Ok(Some(mut store)) = crate::pq_vault::PqVaultStore::load(&data_dir) else {
-        return;
-    };
-    if verify_pq_vault_bookkeeping_write(&mut guard, &store).is_err() {
-        return;
-    }
-    let mut changed = false;
-    for vault in &mut store.vaults {
-        if vault.address == address {
-            vault.pending_spend_txid = Some(txid.to_string());
-            changed = true;
-        }
-    }
-    if changed {
-        // Operational spend bookkeeping fields are excluded from the MAC payload (H2), so
-        // sealed wallets persist via raw `save` without ever sealing or re-MACing (NEW-1).
-        let save_res =
-            if guard.is_encrypted() && !guard.sidecars_sealed() && store.has_unsealed_secrets() {
-                if guard.require_unlocked_ref().is_ok() {
-                    store.save_with_wallet(&data_dir, &guard)
-                } else {
-                    store.save(&data_dir)
-                }
-            } else {
-                store.save(&data_dir)
-            };
-        if let Err(err) = save_res {
-            log_warn!(
-                "Failed to persist pending sweep txid {} for PQ vault {}: {}",
-                txid,
-                address,
-                err
-            );
-        }
-    }
-}
+mod vault_spends;
+pub(crate) use vault_spends::{
+    reconcile_pq_timelock_pending_spends, reconcile_pq_vault_pending_spends,
+};
 
 /// Counts all confirmed on-chain UTXOs per `scriptPubKey` directly from chainstate (ignoring
 /// unconfirmed mempool spends) so confirmation reconciliation and alarm checks see exact on-chain state.
@@ -12573,217 +12531,6 @@ fn confirmed_chainstate_utxos_for_scripts<S: fluxd_storage::KeyValueStore>(
         }
     }
     Ok(out)
-}
-
-/// Reconciles `pending_spend_txid` on tracked PQ hash vaults against live chainstate UTXOs and
-/// mempool state. Promotes to `spent_txid` + `archived = true` once all confirmed UTXOs are spent
-/// on-chain, or clears `pending_spend_txid` if dropped from mempool while confirmed UTXOs remain.
-pub(crate) fn reconcile_pq_vault_pending_spends<S: fluxd_storage::KeyValueStore>(
-    chainstate: &ChainState<S>,
-    mempool: &Mutex<Mempool>,
-    wallet: &Mutex<Wallet>,
-    network: Network,
-) -> Result<bool, String> {
-    let (data_dir, pending_vaults): (PathBuf, Vec<(String, String, Vec<u8>)>) = {
-        let _pq_lock = crate::pq_vault::pq_vault_lock()
-            .lock()
-            .map_err(|_| "pq vault lock poisoned".to_string())?;
-        let data_dir = wallet
-            .lock()
-            .map_err(|_| "wallet lock poisoned".to_string())?
-            .data_dir();
-        let Some(store) = crate::pq_vault::PqVaultStore::load(&data_dir)? else {
-            return Ok(false);
-        };
-        let pending = store
-            .vaults
-            .iter()
-            .filter_map(|v| {
-                let txid = v.pending_spend_txid.as_ref()?;
-                let spk = address_to_script_pubkey(&v.address, network).ok()?;
-                Some((v.address.clone(), txid.clone(), spk))
-            })
-            .collect();
-        (data_dir, pending)
-    };
-    if pending_vaults.is_empty() {
-        return Ok(false);
-    }
-
-    let scripts: Vec<Vec<u8>> = pending_vaults
-        .iter()
-        .map(|(_, _, spk)| spk.clone())
-        .collect();
-    let confirmed_map = confirmed_chainstate_utxos_for_scripts(chainstate, &scripts)?;
-    let mempool_present: HashSet<String> = {
-        let mp_guard = mempool
-            .lock()
-            .map_err(|_| "mempool lock poisoned".to_string())?;
-        pending_vaults
-            .iter()
-            .filter_map(|(_, txid_hex, _)| {
-                let h = hash256_from_hex(txid_hex).ok()?;
-                mp_guard.contains(&h).then(|| txid_hex.clone())
-            })
-            .collect()
-    };
-
-    let mut transitions: HashMap<String, (String, bool)> = HashMap::new();
-    for (addr, txid_hex, spk) in pending_vaults {
-        let confirmed_count = confirmed_map.get(&spk).map(|(c, _)| *c).unwrap_or(0);
-        if confirmed_count == 0 {
-            transitions.insert(addr, (txid_hex, true));
-        } else if !mempool_present.contains(&txid_hex) {
-            transitions.insert(addr, (txid_hex, false));
-        }
-    }
-    if transitions.is_empty() {
-        return Ok(false);
-    }
-
-    let _pq_lock = crate::pq_vault::pq_vault_lock()
-        .lock()
-        .map_err(|_| "pq vault lock poisoned".to_string())?;
-    let _ssp_lock = crate::ssp::ssp_vault_lock()
-        .lock()
-        .map_err(|_| "ssp vault lock poisoned".to_string())?;
-    let mut guard = wallet
-        .lock()
-        .map_err(|_| "wallet lock poisoned".to_string())?;
-    let Some(mut store) = crate::pq_vault::PqVaultStore::load(&data_dir)? else {
-        return Ok(false);
-    };
-    verify_pq_vault_bookkeeping_write(&mut guard, &store)?;
-    let mut changed = false;
-    for vault in &mut store.vaults {
-        if let Some((expected_txid, confirmed_all)) = transitions.get(&vault.address) {
-            if vault.pending_spend_txid.as_deref() == Some(expected_txid.as_str()) {
-                vault.pending_spend_txid = None;
-                if *confirmed_all {
-                    vault.spent_txid = Some(expected_txid.clone());
-                    vault.archived = true;
-                }
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        if guard.is_encrypted() && !guard.sidecars_sealed() && store.has_unsealed_secrets() {
-            if guard.require_unlocked_ref().is_ok() {
-                store.save_with_wallet(&data_dir, &guard)?;
-            } else {
-                store.save(&data_dir)?;
-            }
-        } else {
-            store.save(&data_dir)?;
-        }
-    }
-    Ok(changed)
-}
-
-/// Reconciles `pending_spend_txid` on tracked PQ timelock vaults against live chainstate UTXOs and
-/// mempool state. Promotes to `spent_txid` + `spent_branch` + `archived = true` once confirmed
-/// on-chain with zero remaining confirmed UTXOs, or clears pending state if dropped from mempool.
-pub(crate) fn reconcile_pq_timelock_pending_spends<S: fluxd_storage::KeyValueStore>(
-    chainstate: &ChainState<S>,
-    mempool: &Mutex<Mempool>,
-    wallet: &Mutex<Wallet>,
-    network: Network,
-) -> Result<bool, String> {
-    let (data_dir, pending_vaults): (PathBuf, Vec<(String, String, Vec<u8>)>) = {
-        let _pq_lock = crate::pq_vault::pq_vault_lock()
-            .lock()
-            .map_err(|_| "pq vault lock poisoned".to_string())?;
-        let data_dir = wallet
-            .lock()
-            .map_err(|_| "wallet lock poisoned".to_string())?
-            .data_dir();
-        let Some(store) = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)? else {
-            return Ok(false);
-        };
-        let pending = store
-            .vaults
-            .iter()
-            .filter_map(|v| {
-                let txid = v.pending_spend_txid.as_ref()?;
-                let spk = address_to_script_pubkey(&v.address, network).ok()?;
-                Some((v.address.clone(), txid.clone(), spk))
-            })
-            .collect();
-        (data_dir, pending)
-    };
-    if pending_vaults.is_empty() {
-        return Ok(false);
-    }
-
-    let scripts: Vec<Vec<u8>> = pending_vaults
-        .iter()
-        .map(|(_, _, spk)| spk.clone())
-        .collect();
-    let confirmed_map = confirmed_chainstate_utxos_for_scripts(chainstate, &scripts)?;
-    let mempool_present: HashSet<String> = {
-        let mp_guard = mempool
-            .lock()
-            .map_err(|_| "mempool lock poisoned".to_string())?;
-        pending_vaults
-            .iter()
-            .filter_map(|(_, txid_hex, _)| {
-                let h = hash256_from_hex(txid_hex).ok()?;
-                mp_guard.contains(&h).then(|| txid_hex.clone())
-            })
-            .collect()
-    };
-
-    let mut transitions: HashMap<String, (String, bool)> = HashMap::new();
-    for (addr, txid_hex, spk) in pending_vaults {
-        let confirmed_count = confirmed_map.get(&spk).map(|(c, _)| *c).unwrap_or(0);
-        if confirmed_count == 0 {
-            transitions.insert(addr, (txid_hex, true));
-        } else if !mempool_present.contains(&txid_hex) {
-            transitions.insert(addr, (txid_hex, false));
-        }
-    }
-    if transitions.is_empty() {
-        return Ok(false);
-    }
-
-    let _pq_lock = crate::pq_vault::pq_vault_lock()
-        .lock()
-        .map_err(|_| "pq vault lock poisoned".to_string())?;
-    let mut guard = wallet
-        .lock()
-        .map_err(|_| "wallet lock poisoned".to_string())?;
-    let Some(mut store) = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)? else {
-        return Ok(false);
-    };
-    verify_pq_timelock_bookkeeping_write(&mut guard, &store)?;
-    let mut changed = false;
-    for vault in &mut store.vaults {
-        if let Some((expected_txid, confirmed_all)) = transitions.get(&vault.address) {
-            if vault.pending_spend_txid.as_deref() == Some(expected_txid.as_str()) {
-                vault.pending_spend_txid = None;
-                let branch = vault.pending_spend_branch.take();
-                if *confirmed_all {
-                    vault.spent_txid = Some(expected_txid.clone());
-                    vault.spent_branch = branch;
-                    vault.archived = true;
-                }
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        if guard.is_encrypted() && !guard.sidecars_sealed() && store.has_unsealed_secrets() {
-            if guard.require_unlocked_ref().is_ok() {
-                store.save_with_wallet(&data_dir, &guard)?;
-            } else {
-                store.save(&data_dir)?;
-            }
-        } else {
-            store.save(&data_dir)?;
-        }
-    }
-    Ok(changed)
 }
 
 /// Computes total satoshis still owned on-chain or in-mempool across `vaults`, INCLUDING
@@ -12997,15 +12744,14 @@ fn plan_pq_vault_sweep_internal<S: fluxd_storage::KeyValueStore>(
         return Err("PQ vault has no confirmed spendable UTXOs yet".to_string());
     }
     // Anti-dust-griefing: prioritize largest confirmed UTXOs first and bound inputs per tx.
-    const MAX_PQ_SWEEP_INPUTS: usize = 64;
     spendable.sort_by(|a, b| {
         b.value
             .cmp(&a.value)
             .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
             .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
     });
-    if spendable.len() > MAX_PQ_SWEEP_INPUTS {
-        spendable.truncate(MAX_PQ_SWEEP_INPUTS);
+    if spendable.len() > vault_spends::MAX_SWEEP_INPUTS {
+        spendable.truncate(vault_spends::MAX_SWEEP_INPUTS);
     }
     let remaining_utxos = all_utxo_count.saturating_sub(spendable.len());
     let will_archive = remaining_utxos == 0;
@@ -13360,6 +13106,8 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
         .txid()
         .map_err(|_| "failed to hash signed PQ sweep tx".to_string())?;
     let txid_hex = hash256_to_hex(&spend_txid);
+    let inputs = vault_spends::sweep_inputs(&spendable, swept_all_utxos);
+    vault_spends::record(wallet, &record.address, &txid_hex, &inputs, None, false)?;
 
     submit_raw_transaction(
         chainstate,
@@ -13377,7 +13125,7 @@ pub(crate) fn sweep_pq_vault_record_with_plan<S: fluxd_storage::KeyValueStore>(
     .map_err(|e| e.message)?;
 
     if swept_all_utxos {
-        mark_pq_vault_pending_spend_in_store(wallet, &record.address, &txid_hex);
+        vault_spends::submitted(wallet, &record.address, &txid_hex, &inputs, None);
     }
 
     Ok(PqSweepOutcome {
@@ -13821,6 +13569,16 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
         .txid()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to hash PQ multisig tx"))?;
     let hex = hex_bytes(&raw);
+    let address = script_pubkey_to_address(&expected_spk, chain_params.network)
+        .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "invalid vault address"))?;
+    let txid_hex = hash256_to_hex(&spend_txid);
+    let input = vault_spends::input(&tx.vin[0].prevout, Some(utxo.height));
+    let inputs = if sibling_count == 0 {
+        std::slice::from_ref(&input)
+    } else {
+        &[]
+    };
+    vault_spends::record(wallet, &address, &txid_hex, inputs, None, false).map_err(map_internal)?;
 
     if broadcast {
         let _ = submit_raw_transaction(
@@ -13837,9 +13595,7 @@ fn rpc_spendpqmultisigvault<S: fluxd_storage::KeyValueStore>(
             raw,
         )?;
         if sibling_count == 0 {
-            if let Some(addr) = script_pubkey_to_address(&expected_spk, chain_params.network) {
-                mark_pq_vault_pending_spend_in_store(wallet, &addr, &hash256_to_hex(&spend_txid));
-            }
+            vault_spends::submitted(wallet, &address, &txid_hex, inputs, None);
         }
     }
 
@@ -14457,6 +14213,9 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                     for legacy in &prev.vaults {
                         if legacy.derivation_index.is_none() {
                             fresh.vaults.push(legacy.clone());
+                            if let Some(spend) = prev.spends.get(&legacy.address) {
+                                fresh.spends.insert(legacy.address.clone(), spend.clone());
+                            }
                         }
                     }
                     (fresh, true)
@@ -14489,7 +14248,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
     let mut derived_single: Vec<(u32, crate::pq_vault::PqVaultSpec)> = Vec::new();
     let mut derived_multisig: Vec<(u32, crate::pq_vault::PqMultisigVaultSpec)> = Vec::new();
     let mut balances_by_addr: HashMap<String, PqVaultBalance> = HashMap::new();
-    let mut spent_history_addrs: HashSet<String> = HashSet::new();
+    let mut has_address_history = false;
 
     // Never reset deterministic derivation indices below any already-known spent, archived, or
     // existing vault record even when historical addressindex lookups are unavailable.
@@ -14570,23 +14329,23 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
         // Check historical spends via addressindex when available so spent indices are never reused.
         if has_address_index {
             for spk in &batch_scripts {
-                let deltas = chainstate.address_deltas(spk).map_err(|e| e.to_string())?;
-                if !deltas.is_empty() {
-                    if let Some((is_multisig, idx, addr)) = spk_to_slot.get(spk) {
-                        spent_history_addrs.insert(addr.clone());
-                        if *is_multisig {
-                            highest_used_multisig =
-                                Some(highest_used_multisig.map_or(*idx, |prev| prev.max(*idx)));
-                            target_multisig = target_multisig
-                                .max(idx.saturating_add(1).saturating_add(gap_limit))
-                                .min(MAX_SCAN_INDICES);
-                        } else {
-                            highest_used_single =
-                                Some(highest_used_single.map_or(*idx, |prev| prev.max(*idx)));
-                            target_single = target_single
-                                .max(idx.saturating_add(1).saturating_add(gap_limit))
-                                .min(MAX_SCAN_INDICES);
-                        }
+                let Some((is_multisig, idx, addr)) = spk_to_slot.get(spk) else {
+                    continue;
+                };
+                if vault_spends::recover_usage(chainstate, spk, addr, &mut candidate)? {
+                    has_address_history = true;
+                    if *is_multisig {
+                        highest_used_multisig =
+                            Some(highest_used_multisig.map_or(*idx, |prev| prev.max(*idx)));
+                        target_multisig = target_multisig
+                            .max(idx.saturating_add(1).saturating_add(gap_limit))
+                            .min(MAX_SCAN_INDICES);
+                    } else {
+                        highest_used_single =
+                            Some(highest_used_single.map_or(*idx, |prev| prev.max(*idx)));
+                        target_single = target_single
+                            .max(idx.saturating_add(1).saturating_add(gap_limit))
+                            .min(MAX_SCAN_INDICES);
                     }
                 }
             }
@@ -14651,9 +14410,6 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
             prev.commits_hex = std::mem::take(&mut rec.commits_hex);
             prev.pubkeys_hex = std::mem::take(&mut rec.pubkeys_hex);
             prev.preimages_hex = std::mem::take(&mut rec.preimages_hex);
-            if rec.archived {
-                prev.archived = true;
-            }
         } else {
             vaults.push(rec);
         }
@@ -14672,7 +14428,6 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
             total_confirmed_zat = total_confirmed_zat.saturating_add(bal.confirmed_zat);
             total_unconfirmed_zat = total_unconfirmed_zat.saturating_add(bal.unconfirmed_zat);
         }
-        let was_spent_only = bal.total_zat() == 0 && spent_history_addrs.contains(&spec.address);
         redeem_scripts_to_import.push(spec.redeem_script.clone());
         recovered_rows.push(PqRecoveredVaultRow {
             kind: "pq_1of1".to_string(),
@@ -14692,7 +14447,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                 pubkeys_hex: vec![hex_bytes(&spec.pubkey)],
                 preimages_hex: vec![hex_bytes(&spec.preimage)],
                 created_at: now,
-                archived: was_spent_only,
+                archived: false,
                 spent_txid: None,
                 pending_spend_txid: None,
                 derivation_index: Some(idx),
@@ -14713,7 +14468,6 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
             total_confirmed_zat = total_confirmed_zat.saturating_add(bal.confirmed_zat);
             total_unconfirmed_zat = total_unconfirmed_zat.saturating_add(bal.unconfirmed_zat);
         }
-        let was_spent_only = bal.total_zat() == 0 && spent_history_addrs.contains(&spec.address);
         redeem_scripts_to_import.push(spec.redeem_script.clone());
         recovered_rows.push(PqRecoveredVaultRow {
             kind: "pq_2of2_multisig".to_string(),
@@ -14733,7 +14487,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
                 pubkeys_hex: spec.pubkeys_sorted.iter().map(|p| hex_bytes(p)).collect(),
                 preimages_hex: spec.preimages_sorted.iter().map(|p| hex_bytes(p)).collect(),
                 created_at: now,
-                archived: was_spent_only,
+                archived: false,
                 spent_txid: None,
                 pending_spend_txid: None,
                 derivation_index: Some(idx),
@@ -14743,7 +14497,7 @@ pub(crate) fn recover_pq_vaults_from_seed<S: fluxd_storage::KeyValueStore>(
 
     // Non-destructive guard: never clobber an existing active seed when a candidate scan
     // finds zero funds/history and force_count == 0.
-    let has_matches = funded_count > 0 || !spent_history_addrs.is_empty() || force_count > 0;
+    let has_matches = funded_count > 0 || has_address_history || force_count > 0;
     if replacing_different_seed && !has_matches {
         crate::trim_process_memory();
         return Ok(PqRecoverSummary {
@@ -14913,7 +14667,8 @@ fn rpc_listpqvaults<S: fluxd_storage::KeyValueStore>(
             RpcError::new(RPC_INVALID_PARAMETER, "include_archived must be a boolean")
         })?,
     };
-    let _ = reconcile_pq_vault_pending_spends(chainstate, mempool, wallet, chain_params.network);
+    reconcile_pq_vault_pending_spends(chainstate, mempool, wallet, chain_params.network)
+        .map_err(map_internal)?;
     let _pq_lock = crate::pq_vault::pq_vault_lock()
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
@@ -14934,6 +14689,7 @@ fn rpc_listpqvaults<S: fluxd_storage::KeyValueStore>(
         let balances = pq_vault_balances(chainstate, mempool, &store.vaults, chain_params.network)
             .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
         for v in &store.vaults {
+            let tracking = store.spends.get(&v.address);
             let is_arch = v.archived || v.spent_txid.is_some();
             if is_arch {
                 archived_count = archived_count.saturating_add(1);
@@ -14952,6 +14708,9 @@ fn rpc_listpqvaults<S: fluxd_storage::KeyValueStore>(
                 "derivationIndex": v.derivation_index,
                 "archived": is_arch,
                 "spentTxid": v.spent_txid,
+                "spentHeight": tracking.and_then(|s| s.confirmed_height),
+                "spentBlockHash": tracking.and_then(|s| s.confirmed_block_hash.as_deref()),
+                "preimageExposed": tracking.is_some_and(|s| s.preimage_exposed),
                 "pendingSpendTxid": v.pending_spend_txid,
                 "createdAt": v.created_at,
                 "confirmed": amount_to_value(bal.confirmed_zat),
@@ -15899,7 +15658,8 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
         })?,
     };
 
-    let _ = reconcile_pq_timelock_pending_spends(chainstate, mempool, wallet, chain_params.network);
+    reconcile_pq_timelock_pending_spends(chainstate, mempool, wallet, chain_params.network)
+        .map_err(map_internal)?;
     let store = {
         let _pq_lock = crate::pq_vault::pq_vault_lock()
             .lock()
@@ -15974,6 +15734,7 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
         }
 
         for v in &store.vaults {
+            let tracking = store.spends.get(&v.address);
             let is_arch = v.archived || v.spent_txid.is_some();
             if is_arch {
                 archived_count = archived_count.saturating_add(1);
@@ -16036,7 +15797,12 @@ fn rpc_listpqtimelockvaults<S: fluxd_storage::KeyValueStore>(
                 "warning": warning,
                 "archived": is_arch,
                 "spentTxid": v.spent_txid,
+                "spentHeight": tracking.and_then(|s| s.confirmed_height),
+                "spentBlockHash": tracking.and_then(|s| s.confirmed_block_hash.as_deref()),
+                "preimageExposed": tracking.is_some_and(|s| s.preimage_exposed),
                 "spentBranch": v.spent_branch.map(|b| b.as_str()),
+                "exposedBranches": tracking.into_iter().flat_map(|s| &s.exposed_branches)
+                    .map(|b| b.as_str()).collect::<Vec<_>>(),
                 "pendingSpendTxid": v.pending_spend_txid,
                 "pendingSpendBranch": v.pending_spend_branch.map(|b| b.as_str()),
                 "createdAt": v.created_at,
@@ -16509,15 +16275,14 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
             "PQ timelock vault has no confirmed spendable UTXOs",
         ));
     }
-    const MAX_TIMELOCK_SWEEP_INPUTS: usize = 64;
     spendable.sort_by(|a, b| {
         b.value
             .cmp(&a.value)
             .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
             .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
     });
-    if spendable.len() > MAX_TIMELOCK_SWEEP_INPUTS {
-        spendable.truncate(MAX_TIMELOCK_SWEEP_INPUTS);
+    if spendable.len() > vault_spends::MAX_SWEEP_INPUTS {
+        spendable.truncate(vault_spends::MAX_SWEEP_INPUTS);
     }
     let swept_all_confirmed = spendable.len() == total_confirmed_utxos;
 
@@ -16619,6 +16384,9 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "failed to hash signed PQ timelock tx"))?;
     let hex = hex_bytes(&raw);
     let txid_hex = hash256_to_hex(&spend_txid);
+    let inputs = vault_spends::sweep_inputs(&spendable, swept_all_confirmed);
+    vault_spends::record(wallet, &vault_addr, &txid_hex, &inputs, Some(branch), false)
+        .map_err(map_internal)?;
 
     let _ = submit_raw_transaction(
         chainstate,
@@ -16634,42 +16402,8 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         raw,
     )?;
 
-    // Record broadcast txid as pending confirmation instead of archiving immediately; the vault
-    // transitions to archived/spent only once the spend confirms on-chain during reconciliation.
     if swept_all_confirmed {
-        if let Ok(_pq_lock) = crate::pq_vault::pq_vault_lock().lock() {
-            if let Ok(mut guard) = wallet.lock() {
-                let data_dir = guard.data_dir();
-                if let Ok(Some(mut store)) =
-                    crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)
-                {
-                    if verify_pq_timelock_bookkeeping_write(&mut guard, &store).is_ok() {
-                        let mut changed = false;
-                        for v in &mut store.vaults {
-                            if v.address == vault_addr {
-                                v.pending_spend_txid = Some(txid_hex.clone());
-                                v.pending_spend_branch = Some(branch);
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            if guard.is_encrypted()
-                                && !guard.sidecars_sealed()
-                                && store.has_unsealed_secrets()
-                            {
-                                if guard.require_unlocked_ref().is_ok() {
-                                    let _ = store.save_with_wallet(&data_dir, &guard);
-                                } else {
-                                    let _ = store.save(&data_dir);
-                                }
-                            } else {
-                                let _ = store.save(&data_dir);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        vault_spends::submitted(wallet, &vault_addr, &txid_hex, &inputs, Some(branch));
     }
 
     Ok(json!({
@@ -16690,161 +16424,6 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     }))
 }
 
-fn scan_confirmed_timelock_spends<S: fluxd_storage::KeyValueStore>(
-    chainstate: &ChainState<S>,
-    vaults: &[crate::pq_timelock::PqTimelockVaultRecord],
-    tip_height: u32,
-) -> Vec<crate::pq_timelock::PqVaultSpendAlert> {
-    if vaults.is_empty() {
-        return Vec::new();
-    }
-    let mut spk_to_vault: HashMap<Vec<u8>, &crate::pq_timelock::PqTimelockVaultRecord> =
-        HashMap::with_capacity(vaults.len());
-    for v in vaults {
-        if let Ok(redeem) = bytes_from_hex(&v.redeem_script_hex).ok_or(()) {
-            let spk = crate::pq_vault::pq_vault_script_pubkey(&redeem);
-            spk_to_vault.insert(spk, v);
-        }
-    }
-    if spk_to_vault.is_empty() {
-        return Vec::new();
-    }
-
-    let mut alerts = Vec::new();
-    let mut seen: HashSet<(String, Hash256, usize)> = HashSet::new();
-    let mut block_cache: HashMap<u32, fluxd_primitives::block::Block> = HashMap::new();
-
-    if chainstate.index_ready(SecondaryIndex::Address) {
-        for (spk, vault) in &spk_to_vault {
-            let Ok(deltas) = chainstate.address_deltas(spk) else {
-                continue;
-            };
-            for delta in deltas {
-                if !delta.spending {
-                    continue;
-                }
-                let height = delta.height;
-                let block = match block_cache.entry(height) {
-                    std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let loaded = (|| -> Option<fluxd_primitives::block::Block> {
-                            let bh = chainstate.height_hash(height as i32).ok()??;
-                            let loc = chainstate.block_location(&bh).ok()??;
-                            let raw = chainstate.read_block(loc).ok()?;
-                            fluxd_primitives::block::Block::consensus_decode(&raw).ok()
-                        })();
-                        loaded.map(|b| e.insert(b))
-                    }
-                };
-                let Some(block) = block else {
-                    continue;
-                };
-                let Some(tx) = block.transactions.get(delta.tx_index as usize) else {
-                    continue;
-                };
-                let input_index = delta.index as usize;
-                let Some(txin) = tx.vin.get(input_index) else {
-                    continue;
-                };
-                if !seen.insert((vault.address.clone(), delta.txid, input_index)) {
-                    continue;
-                }
-                let branch =
-                    crate::pq_timelock::detect_timelock_spend_branch(&txin.script_sig, vault.kind)
-                        .unwrap_or(match vault.kind {
-                            crate::pq_timelock::PqTimelockVaultKind::Inheritance => {
-                                crate::pq_timelock::TimelockSpendBranch::Heir
-                            }
-                            crate::pq_timelock::PqTimelockVaultKind::Clawback => {
-                                crate::pq_timelock::TimelockSpendBranch::HotDelayed
-                            }
-                        });
-                let value_zat = delta.satoshis.checked_abs();
-                alerts.push(crate::pq_timelock::build_confirmed_vault_spend_alert(
-                    vault,
-                    &delta.txid,
-                    height,
-                    input_index,
-                    &txin.prevout,
-                    value_zat,
-                    tx.lock_time,
-                    branch,
-                ));
-            }
-        }
-    } else {
-        // Without addressindex, scan confirmed blocks from the oldest tracked vault creation
-        // height (bounded to the most recent 500 blocks) to detect confirmed branch spends.
-        const MAX_CONFIRMED_SCAN_BLOCKS: u32 = 500;
-        let min_creation = vaults
-            .iter()
-            .filter_map(|v| v.creation_height)
-            .min()
-            .unwrap_or(0);
-        let scan_start = tip_height
-            .saturating_sub(MAX_CONFIRMED_SCAN_BLOCKS)
-            .max(min_creation);
-        for h in scan_start..=tip_height {
-            let Some(bh) = chainstate.height_hash(h as i32).ok().flatten() else {
-                continue;
-            };
-            let Some(loc) = chainstate.block_location(&bh).ok().flatten() else {
-                continue;
-            };
-            let Ok(raw) = chainstate.read_block(loc) else {
-                continue;
-            };
-            let Ok(block) = fluxd_primitives::block::Block::consensus_decode(&raw) else {
-                continue;
-            };
-            for (tx_idx, tx) in block.transactions.iter().enumerate() {
-                if tx_idx == 0 {
-                    continue;
-                }
-                let Ok(txid) = tx.txid() else {
-                    continue;
-                };
-                for (input_index, txin) in tx.vin.iter().enumerate() {
-                    let Some(spk) =
-                        crate::pq_timelock::p2sh_script_pubkey_from_script_sig(&txin.script_sig)
-                    else {
-                        continue;
-                    };
-                    let Some(vault) = spk_to_vault.get(&spk).copied() else {
-                        continue;
-                    };
-                    if !seen.insert((vault.address.clone(), txid, input_index)) {
-                        continue;
-                    }
-                    let branch = crate::pq_timelock::detect_timelock_spend_branch(
-                        &txin.script_sig,
-                        vault.kind,
-                    )
-                    .unwrap_or(match vault.kind {
-                        crate::pq_timelock::PqTimelockVaultKind::Inheritance => {
-                            crate::pq_timelock::TimelockSpendBranch::Heir
-                        }
-                        crate::pq_timelock::PqTimelockVaultKind::Clawback => {
-                            crate::pq_timelock::TimelockSpendBranch::HotDelayed
-                        }
-                    });
-                    alerts.push(crate::pq_timelock::build_confirmed_vault_spend_alert(
-                        vault,
-                        &txid,
-                        h,
-                        input_index,
-                        &txin.prevout,
-                        None,
-                        tx.lock_time,
-                        branch,
-                    ));
-                }
-            }
-        }
-    }
-    alerts
-}
-
 fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     mempool: &Mutex<Mempool>,
@@ -16858,7 +16437,8 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
         (guard.data_dir(), guard.network())
     };
-    let _ = reconcile_pq_timelock_pending_spends(chainstate, mempool, wallet, network);
+    reconcile_pq_timelock_pending_spends(chainstate, mempool, wallet, network)
+        .map_err(map_internal)?;
     let vaults = {
         let _pq_lock = crate::pq_vault::pq_vault_lock()
             .lock()
@@ -16937,7 +16517,7 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
         crate::pq_timelock::snapshot_mempool_for_vault_alerts(&mp_guard)
     };
     let mempool_tx_count = mempool_snapshot.tx_count;
-    let mut alerts = crate::pq_timelock::scan_mempool_snapshot_for_vault_alerts(
+    let mempool_alerts = crate::pq_timelock::scan_mempool_snapshot_for_vault_alerts(
         &vaults,
         &mempool_snapshot,
         |outpoint| {
@@ -16948,19 +16528,17 @@ fn rpc_checkpqvaultalarms<S: fluxd_storage::KeyValueStore>(
                 .map(|u| (u.script_pubkey, u.value))
         },
     );
-    let mut seen_alert_keys: HashSet<(String, String, usize)> = alerts
+    // A connected spend takes precedence over a stale mempool copy.
+    let mut alerts =
+        vault_spends::confirmed_alerts(chainstate, &vaults, network).map_err(map_internal)?;
+    let confirmed_keys: HashSet<_> = alerts
         .iter()
         .map(|a| (a.vault_address.clone(), a.txid.clone(), a.input_index))
         .collect();
-    for confirmed_alert in scan_confirmed_timelock_spends(chainstate, &vaults, tip_height) {
-        if seen_alert_keys.insert((
-            confirmed_alert.vault_address.clone(),
-            confirmed_alert.txid.clone(),
-            confirmed_alert.input_index,
-        )) {
-            alerts.push(confirmed_alert);
-        }
-    }
+    alerts.extend(mempool_alerts.into_iter().filter(|a| {
+        !confirmed_keys.contains(&(a.vault_address.clone(), a.txid.clone(), a.input_index))
+    }));
+    vault_spends::remember_alerts(wallet, &alerts).map_err(map_internal)?;
     alerts.sort_by(|a, b| {
         a.vault_address
             .cmp(&b.vault_address)
@@ -17949,6 +17527,8 @@ fn rpc_sspstatus<S: fluxd_storage::KeyValueStore>(
             "sspstatus takes no parameters",
         ));
     }
+    reconcile_pq_vault_pending_spends(chainstate, mempool, wallet, chain_params.network)
+        .map_err(map_internal)?;
     // Read both stores in the same lock order as passphrase rotation. PQ
     // metadata exists independently of pairing or initializing the SSP wallet.
     let (vault, pq_vaults, pq_present, archived, wallet_locked) = {
@@ -44697,8 +44277,7 @@ mod hardening_tests {
             assert!(outcome.sent_zat > 0);
         }
 
-        // Confirm both vaults record pending_spend_txid at broadcast and remain unarchived until
-        // on-chain confirmation, then archive cleanly once confirmed UTXOs are spent on-chain.
+        // Both broadcasts have disclosed secrets, but neither is mined yet.
         let after = crate::pq_vault::PqVaultStore::load(&dir_fresh)
             .unwrap()
             .unwrap();
@@ -44707,7 +44286,7 @@ mod hardening_tests {
             .iter()
             .all(|v| !v.archived && v.spent_txid.is_none() && v.pending_spend_txid.is_some()));
 
-        // Simulate on-chain confirmation removing both vault UTXOs from chainstate.
+        // Removing both UTXOs without a connected block is not proof of either spend.
         let mut spend_batch = fluxd_storage::WriteBatch::new();
         spend_batch.delete(
             fluxd_storage::Column::Utxo,
@@ -44718,17 +44297,17 @@ mod hardening_tests {
             fluxd_chainstate::utxo::OutPointKey::new(&op2).as_bytes(),
         );
         chainstate.commit_batch(spend_batch).unwrap();
-        let reconciled =
-            reconcile_pq_vault_pending_spends(&chainstate, &mempool, &wallet_fresh, params.network)
-                .expect("reconcile confirmed sweeps");
-        assert!(reconciled);
-        let after_confirm = crate::pq_vault::PqVaultStore::load(&dir_fresh)
+        reconcile_pq_vault_pending_spends(&chainstate, &mempool, &wallet_fresh, params.network)
+            .expect("reconcile without a block");
+        let unproven = crate::pq_vault::PqVaultStore::load(&dir_fresh)
             .unwrap()
             .unwrap();
-        assert!(after_confirm
-            .vaults
-            .iter()
-            .all(|v| v.archived && v.spent_txid.is_some() && v.pending_spend_txid.is_none()));
+        assert!(unproven.vaults.iter().all(|v| {
+            !v.archived
+                && v.spent_txid.is_none()
+                && v.pending_spend_txid.is_some()
+                && unproven.spends[&v.address].preimage_exposed
+        }));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -50306,7 +49885,7 @@ mod hardening_tests {
 
         // Lock wallet and update spend bookkeeping without the DEK.
         rpc_walletlock(&wallet, vec![]).unwrap();
-        mark_pq_vault_pending_spend_in_store(&wallet, &pq_addr, &"11".repeat(32));
+        vault_spends::record(&wallet, &pq_addr, &"11".repeat(32), &[], None, true).unwrap();
         {
             let mut tl = crate::pq_timelock::PqTimelockVaultStore::load(&data_dir)
                 .unwrap()
@@ -50598,13 +50177,16 @@ mod hardening_tests {
             after_reconcile.master_seed_hex, attacker_seed_hex,
             "NEW-1: reconcile must NOT seal attacker's plaintext seed"
         );
-        mark_pq_vault_pending_spend_in_store(&wallet, &victim_pq_addr, &"44".repeat(32));
+        assert!(
+            vault_spends::record(&wallet, &victim_pq_addr, &"44".repeat(32), &[], None, true)
+                .is_err()
+        );
         let after_mark = crate::pq_vault::PqVaultStore::load(&data_dir)
             .unwrap()
             .unwrap();
         assert_eq!(
             after_mark.master_seed_hex, attacker_seed_hex,
-            "NEW-1: mark_pq_vault_pending_spend_in_store must NOT seal attacker's plaintext seed"
+            "NEW-1: spend bookkeeping must NOT seal attacker's plaintext seed"
         );
 
         // Same test on pq_timelock_vaults.json: plant plaintext preimage + pending_spend_txid.
