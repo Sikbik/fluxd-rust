@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationFlags;
-use fluxd_consensus::constants::{CMPHEADERS_VERSION, MAX_CMPCTBLOCK_DEPTH};
+use fluxd_consensus::constants::CMPHEADERS_VERSION;
 use fluxd_consensus::params::ChainParams;
 use fluxd_consensus::Hash256;
 use fluxd_primitives::block::{Block, BlockHeader, CompactBlockHeader};
@@ -31,6 +31,8 @@ use crate::p2p::{
 };
 use crate::peer_book::{canonical_ip, peer_netgroup, MisbehaviorOutcome, PeerNetgroup};
 use crate::stats::MempoolMetrics;
+
+mod getdata;
 
 /// Optional Tor onion mesh context passed to the inbound P2P server ONLY when Tor/proxy mode is
 /// active. Clearnet runs pass `None` so `.onion` peers are never read, stored, or gossiped.
@@ -1013,6 +1015,21 @@ async fn handle_inbound_peer<S: KeyValueStore + Send + Sync + 'static>(
                     tokio::time::Instant::now() + Duration::from_secs(INBOUND_READ_TIMEOUT_SECS);
                 limiter.note_recv(wire_len.max(payload.len().saturating_add(24)))?;
 
+                if command == "getdata" {
+                    // A request can entail many sequential reads. Stop queuing them
+                    // as soon as the connection is evicted or the node shuts down.
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.wait_for(|stop| *stop) => break,
+                        _ = &mut evict_rx => return Err("evicted to make room for inbound peer".into()),
+                        _ = tokio::time::sleep_until(read_deadline) => return Err("getdata timed out".into()),
+                        result = handle_getdata(
+                            &mut peer, &mut limiter, &mut misbehavior, &chainstate, &mempool, &payload,
+                        ) => result?,
+                    }
+                    continue;
+                }
+
                 handle_inbound_message(
                     &mut peer,
                     &mut limiter,
@@ -1361,17 +1378,6 @@ async fn handle_inbound_message<S: KeyValueStore + Send + Sync + 'static>(
                 misbehavior.record(20, "malformed feefilter payload")?;
             }
         },
-        "getdata" => {
-            handle_getdata(
-                peer,
-                limiter,
-                misbehavior,
-                chainstate.as_ref(),
-                mempool.as_ref(),
-                payload,
-            )
-            .await?
-        }
         "notfound" => {
             if let Ok(vectors) = parse_inv(payload) {
                 for vector in vectors {
@@ -1909,11 +1915,11 @@ async fn handle_getheaders<S: KeyValueStore + Send + Sync + 'static>(
     Ok(())
 }
 
-async fn handle_getdata<S: KeyValueStore>(
+async fn handle_getdata<S: KeyValueStore + 'static>(
     peer: &mut Peer,
     limiter: &mut InboundRateLimiter,
     misbehavior: &mut InboundMisbehavior,
-    chainstate: &ChainState<S>,
+    chainstate: &Arc<ChainState<S>>,
     mempool: &Mutex<mempool::Mempool>,
     payload: &[u8],
 ) -> Result<(), String> {
@@ -1926,58 +1932,21 @@ async fn handle_getdata<S: KeyValueStore>(
     };
     let mut missing_blocks: Vec<Hash256> = Vec::new();
     let mut missing_txs: Vec<Hash256> = Vec::new();
+    let mut seen = HashSet::new();
     for inv in invs.into_iter().take(MAX_INBOUND_GETDATA) {
+        if !seen.insert((inv.inv_type, inv.hash)) {
+            continue;
+        }
         match inv.inv_type {
             MSG_BLOCK | MSG_CMPCT_BLOCK => {
-                let location = match chainstate
-                    .block_location(&inv.hash)
-                    .map_err(|err| err.to_string())?
+                match getdata::block_response(chainstate, inv.hash, inv.inv_type == MSG_CMPCT_BLOCK)
+                    .await?
                 {
-                    Some(location) => location,
-                    None => {
-                        missing_blocks.push(inv.hash);
-                        continue;
+                    Some((command, bytes)) => {
+                        send_message_limited(peer, limiter, command, &bytes).await?;
                     }
-                };
-                let block_bytes = match chainstate.read_block(location) {
-                    Ok(bytes) => bytes,
-                    Err(fluxd_chainstate::state::ChainStateError::FlatFile(
-                        fluxd_chainstate::flatfiles::FlatFileError::Io(err),
-                    )) if err.kind() == std::io::ErrorKind::NotFound => {
-                        missing_blocks.push(inv.hash);
-                        continue;
-                    }
-                    Err(err) => return Err(err.to_string()),
-                };
-                if inv.inv_type == MSG_CMPCT_BLOCK {
-                    let tip_height = chainstate
-                        .best_block()
-                        .ok()
-                        .flatten()
-                        .map(|t| t.height)
-                        .unwrap_or(0);
-                    let block_height = chainstate
-                        .header_entry(&inv.hash)
-                        .ok()
-                        .flatten()
-                        .map(|e| e.height)
-                        .unwrap_or(-1);
-                    let within_depth = block_height >= 0
-                        && tip_height.saturating_sub(block_height) <= MAX_CMPCTBLOCK_DEPTH;
-                    if within_depth {
-                        if let Ok(block) = Block::consensus_decode(&block_bytes) {
-                            let nonce: u64 = rand::random();
-                            if let Ok(cmpct) = CompactBlock::from_block(&block, nonce) {
-                                if let Ok(payload) = build_cmpctblock_payload(&cmpct) {
-                                    send_message_limited(peer, limiter, "cmpctblock", &payload)
-                                        .await?;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
+                    None => missing_blocks.push(inv.hash),
                 }
-                send_message_limited(peer, limiter, "block", &block_bytes).await?;
             }
             MSG_TX => {
                 let raw = {

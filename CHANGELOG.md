@@ -11,6 +11,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 
 ### Fixed
 
+- After a chain reorganization, the node rechecks transactions and restores eligible parents before their children. Block recovery and peer reads run outside the network event loop.
 - The node only serves optional indexes that cover the active tip. Rebuild older indexes once to establish their coverage.
 - gettxout works without a transaction index. An older coin whose origin was already pruned reports a null transaction version.
 - The node checks the full sequence of compact mainnet headers before saving them and keeps recent rollback data even when headers are far ahead of blocks.

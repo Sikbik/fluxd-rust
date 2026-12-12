@@ -64,6 +64,7 @@ mod peer_book;
 mod pon_minter;
 pub mod pq_timelock;
 pub mod pq_vault;
+mod reorg;
 mod rpc;
 mod secondary_indexes;
 mod sixel;
@@ -4498,6 +4499,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         block_peers_target,
         Arc::clone(&chainstate),
         Arc::clone(&mempool),
+        mempool_policy,
         Arc::clone(&fee_estimator),
         Arc::clone(&sync_metrics),
         Arc::clone(&params),
@@ -6070,7 +6072,7 @@ fn persist_mempool_loop(
                 }
             };
             let revision = guard.revision();
-            if revision == last_revision {
+            if revision == last_revision || guard.is_reconciling() {
                 continue;
             }
             let snapshot = guard.snapshot_topological();
@@ -10127,6 +10129,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     block_peers_target: usize,
     chainstate: Arc<ChainState<S>>,
     mempool: Arc<Mutex<mempool::Mempool>>,
+    policy: Arc<mempool::MempoolPolicy>,
     fee_estimator: Arc<Mutex<fee_estimator::FeeEstimator>>,
     metrics: Arc<SyncMetrics>,
     params: Arc<ChainParams>,
@@ -10176,18 +10179,10 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         }
     }
     let mut ibd_memory_dirty = !trimmed_at_startup;
-    if chainstate.has_unconnected_blocks() {
-        if let Err(err) = connect_stored_unconnected_blocks(
-            chainstate.as_ref(),
-            write_lock.as_ref(),
-            mempool.as_ref(),
-            fee_estimator.as_ref(),
-            params.as_ref(),
-            flags,
-        ) {
-            log_warn!("startup unconnected block drain failed: {err}");
-        }
-    }
+    let recovery = Arc::new(reorg::Settings {
+        policy,
+        shutdown: shutdown.clone(),
+    });
     loop {
         if *shutdown.borrow() {
             log_info!("Shutdown requested; stopping sync loop.");
@@ -10217,45 +10212,6 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 write_lock.as_ref(),
                 &header_cursor,
             )?;
-            let pre_reorg_tip = chainstate.best_block().map_err(|err| err.to_string())?;
-            if let Some((ancestor_hash, ancestor_height)) = reorg_to_best_header_info(
-                chainstate.as_ref(),
-                write_lock.as_ref(),
-                &params.consensus,
-            )? {
-                connect_stored_unconnected_blocks(
-                    chainstate.as_ref(),
-                    write_lock.as_ref(),
-                    mempool.as_ref(),
-                    fee_estimator.as_ref(),
-                    params.as_ref(),
-                    flags,
-                )?;
-                if let (Some(old_tip), Ok(Some(new_tip))) = (pre_reorg_tip, chainstate.best_block())
-                {
-                    if new_tip.hash != old_tip.hash {
-                        if let Some(zmq) = zmq_publisher() {
-                            zmq.notify_chain_reorg(
-                                &old_tip.hash,
-                                old_tip.height,
-                                &new_tip.hash,
-                                new_tip.height,
-                                &ancestor_hash,
-                                ancestor_height,
-                            );
-                        }
-                    }
-                }
-            } else if chainstate.has_unconnected_blocks() {
-                connect_stored_unconnected_blocks(
-                    chainstate.as_ref(),
-                    write_lock.as_ref(),
-                    mempool.as_ref(),
-                    fee_estimator.as_ref(),
-                    params.as_ref(),
-                    flags,
-                )?;
-            }
         }
         let best_block_height = chainstate
             .best_block()
@@ -10375,12 +10331,35 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         );
         // Walk forward past in-flight and already-buffered competing-fork blocks so deep
         // forks cannot stall when more than `max_fetch` blocks are buffered on disk.
-        let missing = collect_missing_blocks_filtered(chainstate.as_ref(), max_fetch, |hash| {
-            let in_flight_has = in_flight_connect
-                .as_ref()
-                .is_some_and(|job| job.hashes.contains(hash));
-            !in_flight_has && !chainstate.has_unconnected_block(hash).unwrap_or(false)
-        })?;
+        let missing = if let Some(job) = &in_flight_connect {
+            collect_missing_blocks_filtered(chainstate.as_ref(), max_fetch, false, |hash, _| {
+                Ok(!job.hashes.contains(hash)
+                    && !chainstate
+                        .has_unconnected_block(hash)
+                        .map_err(|err| err.to_string())?)
+            })?
+            .ok_or("unexpected deferred download scan")?
+        } else if let Some(missing) =
+            collect_missing_blocks_filtered(chainstate.as_ref(), max_fetch, true, |_, _| Ok(true))?
+        {
+            missing
+        } else {
+            let missing = reorg::recover(
+                &chainstate,
+                &write_lock,
+                &mempool,
+                &fee_estimator,
+                &params,
+                flags,
+                &recovery,
+                max_fetch,
+            )
+            .await?;
+            if *shutdown.borrow() {
+                break;
+            }
+            missing
+        };
         if !missing.is_empty() {
             if gap > 0 && last_progress_at.elapsed() > Duration::from_secs(BLOCK_STALL_SECS) {
                 consecutive_stalls = consecutive_stalls.saturating_add(1);
@@ -10532,7 +10511,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                         Arc::clone(&verify_pool),
                         Arc::clone(&connect_metrics),
                         Arc::clone(&write_lock),
-                        Arc::clone(&header_cursor),
+                        Arc::clone(&recovery),
                         missing,
                         received,
                     );
@@ -11024,33 +11003,39 @@ fn collect_missing_blocks<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     max_count: usize,
 ) -> Result<Vec<fluxd_consensus::Hash256>, String> {
-    collect_missing_blocks_filtered(chainstate, max_count, |_| true)
+    collect_missing_blocks_filtered(chainstate, max_count, false, |_, _| Ok(true))?
+        .ok_or_else(|| "unexpected deferred block scan".to_string())
 }
 
 fn collect_missing_blocks_filtered<S: KeyValueStore, F>(
     chainstate: &ChainState<S>,
     max_count: usize,
+    defer_recovery: bool,
     mut include: F,
-) -> Result<Vec<fluxd_consensus::Hash256>, String>
+) -> Result<Option<Vec<fluxd_consensus::Hash256>>, String>
 where
-    F: FnMut(&fluxd_consensus::Hash256) -> bool,
+    F: FnMut(&fluxd_consensus::Hash256, bool) -> Result<bool, String>,
 {
     if max_count == 0 {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     let best_header = match chainstate.best_header().map_err(|err| err.to_string())? {
         Some(tip) => tip,
-        None => return Ok(Vec::new()),
+        None => return Ok(Some(Vec::new())),
     };
 
     let best_block = match chainstate.best_block().map_err(|err| err.to_string())? {
         Some(tip) => tip,
-        None => return Ok(Vec::new()),
+        None => return Ok(Some(Vec::new())),
     };
 
     if best_header.hash == best_block.hash {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
+    }
+
+    if defer_recovery && chainstate.has_unconnected_blocks() {
+        return Ok(None);
     }
 
     let (anchor_hash, anchor_height) = if header_descends_from(
@@ -11061,6 +11046,9 @@ where
     )? {
         (best_block.hash, best_block.height)
     } else {
+        if defer_recovery {
+            return Ok(None);
+        }
         find_common_ancestor(
             chainstate,
             best_header.hash,
@@ -11072,7 +11060,7 @@ where
 
     let mut window_start = anchor_height.saturating_add(1);
     if window_start > best_header.height {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     const SCAN_WINDOW: i32 = 512;
@@ -11088,7 +11076,7 @@ where
             .map_err(|err| err.to_string())?
             .ok_or_else(|| "missing header entry while scanning for blocks".to_string())?;
 
-        let mut window_hashes: Vec<(Hash256, bool)> = Vec::new();
+        let mut window_hashes: Vec<(Hash256, bool, bool)> = Vec::new();
         let mut hash = end_hash;
         loop {
             if hash == prev_anchor_hash {
@@ -11098,7 +11086,10 @@ where
                 .header_entry(&hash)
                 .map_err(|err| err.to_string())?
                 .ok_or_else(|| "missing header entry while scanning for blocks".to_string())?;
-            window_hashes.push((hash, entry.is_failed()));
+            if defer_recovery && entry.has_block() {
+                return Ok(None);
+            }
+            window_hashes.push((hash, entry.is_failed(), entry.has_block()));
             if entry.height <= window_start || entry.height <= 0 {
                 break;
             }
@@ -11107,12 +11098,12 @@ where
         window_hashes.reverse();
 
         let mut hit_failed = false;
-        for (h, is_failed) in window_hashes {
+        for (h, is_failed, has_block) in window_hashes {
             if is_failed {
                 hit_failed = true;
                 break;
             }
-            if include(&h) {
+            if include(&h, has_block)? {
                 missing.push(h);
                 if missing.len() >= max_count {
                     break;
@@ -11126,7 +11117,7 @@ where
         window_start = window_end.saturating_add(1);
     }
 
-    Ok(missing)
+    Ok(Some(missing))
 }
 
 fn build_locator<S: KeyValueStore>(
@@ -11226,336 +11217,6 @@ fn find_common_ancestor<S: KeyValueStore>(
         .map_err(|err| err.to_string())?
         .ok_or_else(|| "missing header entry while finding ancestor".to_string())?;
     Ok((ancestor, low))
-}
-
-fn reorg_to_best_header<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    write_lock: &Mutex<()>,
-    params: &fluxd_consensus::params::ConsensusParams,
-) -> Result<bool, String> {
-    let empty = HashSet::new();
-    Ok(reorg_to_best_header_with_available_info(chainstate, write_lock, params, &empty)?.is_some())
-}
-
-fn reorg_to_best_header_info<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    write_lock: &Mutex<()>,
-    params: &fluxd_consensus::params::ConsensusParams,
-) -> Result<Option<(Hash256, i32)>, String> {
-    let empty = HashSet::new();
-    reorg_to_best_header_with_available_info(chainstate, write_lock, params, &empty)
-}
-
-fn reorg_to_best_header_with_available_info<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    write_lock: &Mutex<()>,
-    params: &fluxd_consensus::params::ConsensusParams,
-    available: &HashSet<Hash256>,
-) -> Result<Option<(Hash256, i32)>, String> {
-    let _guard = write_lock
-        .lock()
-        .map_err(|_| "write lock poisoned".to_string())?;
-
-    let best_block = match chainstate.best_block().map_err(|err| err.to_string())? {
-        Some(tip) => tip,
-        None => return Ok(None),
-    };
-    let best_header = match chainstate.best_header().map_err(|err| err.to_string())? {
-        Some(tip) => tip,
-        None => return Ok(None),
-    };
-
-    if best_header.hash == best_block.hash {
-        return Ok(None);
-    }
-    if best_header.chainwork <= best_block.chainwork {
-        return Ok(None);
-    }
-    if header_descends_from(
-        chainstate,
-        best_header.hash,
-        best_block.hash,
-        best_block.height,
-    )? {
-        return Ok(None);
-    }
-
-    let (ancestor_hash, ancestor_height) = find_common_ancestor(
-        chainstate,
-        best_header.hash,
-        best_header.height,
-        best_block.hash,
-        best_block.height,
-    )?;
-
-    if chainstate
-        .snapshot_base()
-        .map_err(|err| err.to_string())?
-        .is_some_and(|(height, _)| ancestor_height < height)
-    {
-        log_warn!("Reorg requires history before the snapshot base. Full replay is required.");
-        return Ok(None);
-    }
-    let reorg_depth = (best_block.height as i64).saturating_sub(ancestor_height as i64);
-    if reorg_depth >= fluxd_consensus::constants::max_reorg_depth(best_block.height as i64) {
-        log_warn!(
-            "Refusing reorg deeper than max_reorg_depth (depth={} tip={} ancestor={})",
-            reorg_depth,
-            best_block.height,
-            ancestor_height
-        );
-        return Ok(None);
-    }
-
-    // Never unwind past a verified checkpoint on the active chain.
-    for checkpoint in params.checkpoints.iter().rev() {
-        if checkpoint.height <= best_block.height {
-            if let Ok(Some(hash_at_cp)) = chainstate.height_hash(checkpoint.height) {
-                if hash_at_cp == checkpoint.hash {
-                    if ancestor_height < checkpoint.height {
-                        log_warn!(
-                            "Refusing reorg past checkpoint height {} (ancestor={})",
-                            checkpoint.height,
-                            ancestor_height
-                        );
-                        return Ok(None);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    // Verify undo data is available for every active block that would be disconnected before mutating tip.
-    let mut active_walk = best_block.hash;
-    while active_walk != ancestor_hash {
-        if !chainstate
-            .has_block_undo(&active_walk)
-            .map_err(|err| err.to_string())?
-        {
-            log_warn!(
-                "Refusing reorg: missing undo data for active block {}",
-                hash256_to_hex(&active_walk)
-            );
-            return Ok(None);
-        }
-        let entry = chainstate
-            .header_entry(&active_walk)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| "missing header entry while checking undo availability".to_string())?;
-        active_walk = entry.prev_hash;
-    }
-
-    // Walk competing branch from best_header back to ancestor and require block data locally
-    // available (and non-failed) up to the first competing block whose work beats best_block.
-    let mut competing: Vec<(Hash256, fluxd_chainstate::index::HeaderEntry)> = Vec::new();
-    let mut fork_walk = best_header.hash;
-    while fork_walk != ancestor_hash {
-        let entry = chainstate
-            .header_entry(&fork_walk)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| "missing header entry on competing branch".to_string())?;
-        if entry.is_failed() {
-            return Ok(None);
-        }
-        let prev = entry.prev_hash;
-        competing.push((fork_walk, entry));
-        fork_walk = prev;
-    }
-    competing.reverse();
-
-    let mut reached_higher_work = false;
-    for (hash, entry) in &competing {
-        let has_data = entry.has_block()
-            || available.contains(hash)
-            || chainstate
-                .unconnected_block_bytes(hash)
-                .map_err(|err| err.to_string())?
-                .is_some();
-        if !has_data {
-            return Ok(None);
-        }
-        if entry.chainwork > best_block.chainwork {
-            reached_higher_work = true;
-            break;
-        }
-    }
-    if !reached_higher_work {
-        return Ok(None);
-    }
-
-    let mut disconnected: usize = 0;
-    loop {
-        let tip = chainstate
-            .best_block()
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| "missing best block during reorg".to_string())?;
-        if tip.hash == ancestor_hash {
-            break;
-        }
-        let batch = chainstate
-            .disconnect_block(&tip.hash)
-            .map_err(|err| err.to_string())?;
-        chainstate
-            .commit_batch(batch)
-            .map_err(|err| err.to_string())?;
-        disconnected += 1;
-    }
-
-    if disconnected > 0 {
-        log_info!(
-            "Reorg: disconnected {} block(s) to height {} ({})",
-            disconnected,
-            ancestor_height,
-            hash256_to_hex(&ancestor_hash)
-        );
-        return Ok(Some((ancestor_hash, ancestor_height)));
-    }
-    Ok(None)
-}
-
-fn connect_stored_unconnected_blocks<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    write_lock: &Mutex<()>,
-    mempool: &Mutex<mempool::Mempool>,
-    fee_estimator: &Mutex<fee_estimator::FeeEstimator>,
-    params: &ChainParams,
-    flags: &ValidationFlags,
-) -> Result<(), String> {
-    const MAX_CONNECT_PER_CALL: usize = 256;
-    let missing = collect_missing_blocks(chainstate, MAX_CONNECT_PER_CALL)?;
-    for hash in missing {
-        let Some(bytes) = chainstate
-            .unconnected_block_bytes(&hash)
-            .map_err(|err| err.to_string())?
-        else {
-            break;
-        };
-        let block = match Block::consensus_decode(&bytes) {
-            Ok(block) => block,
-            Err(_) => {
-                if let Ok(_guard) = write_lock.lock() {
-                    let mut del_batch = WriteBatch::new();
-                    chainstate.delete_unconnected_block(&mut del_batch, &hash);
-                    let _ = chainstate.commit_batch(del_batch);
-                }
-                break;
-            }
-        };
-        let Some(entry) = chainstate
-            .header_entry(&hash)
-            .map_err(|err| err.to_string())?
-        else {
-            break;
-        };
-        let txids = match fluxd_chainstate::validation::validate_block_with_txids(
-            &block,
-            entry.height,
-            &params.consensus,
-            flags,
-        ) {
-            Ok(txids) => txids,
-            Err(err) => {
-                let failure_class = ChainStateError::from(err).failure_class();
-                if failure_class == BlockFailureClass::LocalError {
-                    return Err(format!(
-                        "local error validating stored block at height {} ({})",
-                        entry.height,
-                        hash256_to_hex(&hash)
-                    ));
-                }
-                if let Ok(_guard) = write_lock.lock() {
-                    let mut clean_batch = WriteBatch::new();
-                    chainstate.delete_unconnected_block(&mut clean_batch, &hash);
-                    if failure_class == BlockFailureClass::ConsensusInvalid {
-                        let _ = chainstate.mark_header_failed(&mut clean_batch, &hash);
-                    }
-                    let _ = chainstate.commit_batch(clean_batch);
-                }
-                break;
-            }
-        };
-        let mut batch = match chainstate.connect_block(
-            &block,
-            entry.height,
-            params,
-            flags,
-            true,
-            Some(txids.as_slice()),
-            None,
-            Some(bytes.as_slice()),
-            None,
-        ) {
-            Ok(batch) => batch,
-            Err(err) => {
-                let failure_class = err.failure_class();
-                if failure_class == BlockFailureClass::LocalError {
-                    if matches!(
-                        err,
-                        ChainStateError::InvalidHeader(
-                            "block does not extend best block tip"
-                                | "block height does not match header index"
-                        )
-                    ) {
-                        break;
-                    }
-                    return Err(err.to_string());
-                }
-                if let Ok(_guard) = write_lock.lock() {
-                    let mut clean_batch = WriteBatch::new();
-                    chainstate.delete_unconnected_block(&mut clean_batch, &hash);
-                    if failure_class == BlockFailureClass::ConsensusInvalid {
-                        let _ = chainstate.mark_header_failed(&mut clean_batch, &hash);
-                    }
-                    let _ = chainstate.commit_batch(clean_batch);
-                }
-                break;
-            }
-        };
-        chainstate.delete_unconnected_block(&mut batch, &hash);
-        {
-            let _guard = write_lock
-                .lock()
-                .map_err(|_| "write lock poisoned".to_string())?;
-            let tip = chainstate.best_block().map_err(|err| err.to_string())?;
-            if let Some(tip) = tip {
-                if tip.hash != block.header.prev_block {
-                    break;
-                }
-            }
-            chainstate
-                .commit_batch(batch)
-                .map_err(|err| err.to_string())?;
-        }
-        let purge = purge_mempool_for_connected_block(mempool, entry.height, &block, &txids)?;
-        if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
-            let current_estimate = current_fee_estimate(chainstate);
-            if let Ok(mut estimator) = fee_estimator.lock() {
-                for txid in &purge.removed_txids {
-                    estimator.remove_transaction(txid);
-                }
-                estimator.process_block(
-                    u32::try_from(entry.height.max(0)).unwrap_or(0),
-                    purge.mined_entries.as_slice(),
-                    current_estimate,
-                );
-            }
-        }
-        if let Some(zmq) = zmq_publisher() {
-            zmq.notify_block_committed(&hash, entry.height, Some(bytes.as_slice()));
-            if zmq.has_topic(zmq::ZmqTopic::HashTx) || zmq.has_topic(zmq::ZmqTopic::RawTx) {
-                for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
-                    let raw = if zmq.has_topic(zmq::ZmqTopic::RawTx) {
-                        tx.consensus_encode().ok()
-                    } else {
-                        None
-                    };
-                    zmq.notify_tx(txid, raw.as_deref());
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 const MAX_UNSOLICITED_TIP_PUSHES: usize = 4;
@@ -11785,7 +11446,7 @@ fn spawn_connect_batch<S: KeyValueStore + IbdBatchControl + 'static>(
     verify_pool: Arc<VerifyPool>,
     connect_metrics: Arc<ConnectMetrics>,
     write_lock: Arc<Mutex<()>>,
-    header_cursor: Arc<Mutex<HeaderCursor>>,
+    recovery: Arc<reorg::Settings>,
     hashes: Vec<fluxd_consensus::Hash256>,
     mut received: HashMap<fluxd_consensus::Hash256, ReceivedBlock>,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
@@ -11802,7 +11463,7 @@ fn spawn_connect_batch<S: KeyValueStore + IbdBatchControl + 'static>(
             verify_pool.as_ref(),
             connect_metrics.as_ref(),
             write_lock.as_ref(),
-            &header_cursor,
+            &recovery,
             &mut pending,
             &mut received,
         )
@@ -12864,7 +12525,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
     verify_pool: &VerifyPool,
     connect_metrics: &ConnectMetrics,
     write_lock: &Mutex<()>,
-    _header_cursor: &Arc<Mutex<HeaderCursor>>,
+    recovery: &reorg::Settings,
     pending: &mut VecDeque<fluxd_consensus::Hash256>,
     received: &mut HashMap<fluxd_consensus::Hash256, ReceivedBlock>,
 ) -> Result<(), String> {
@@ -12872,6 +12533,18 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         return Ok(());
     }
 
+    let recover = |hash, bytes: &[u8]| {
+        reorg::Activation {
+            chainstate,
+            write_lock,
+            mempool,
+            fee_estimator,
+            params,
+            flags,
+            policy: &recovery.policy,
+        }
+        .stage_and_run(hash, bytes, &|| recovery.cancelled())
+    };
     let (event_tx, event_rx) = unbounded::<PipelineEvent>();
 
     let mut pre_flags = flags.clone();
@@ -12999,56 +12672,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                 )) => {
                     // Flush any buffered IBD blocks cleanly before handling a competing fork.
                     ibd_guard.flush_and_disable()?;
-                    // Buffer pre-validated competing-fork block so reorg_to_best_header only
-                    // disconnects once enough competing blocks exist to beat active chainwork.
-                    {
-                        let _guard = write_lock
-                            .lock()
-                            .map_err(|_| "write lock poisoned".to_string())?;
-                        let mut store_batch = WriteBatch::new();
-                        chainstate.store_unconnected_block_bytes(
-                            &mut store_batch,
-                            &hash,
-                            verified_block.bytes.as_slice(),
-                        );
-                        chainstate
-                            .commit_batch(store_batch)
-                            .map_err(|err| err.to_string())?;
-                    }
-                    let available: HashSet<Hash256> = verified.keys().copied().collect();
-                    let pre_reorg_tip = chainstate.best_block().map_err(|err| err.to_string())?;
-                    if let Some((ancestor_hash, ancestor_height)) =
-                        reorg_to_best_header_with_available_info(
-                            chainstate,
-                            write_lock,
-                            &params.consensus,
-                            &available,
-                        )?
-                    {
-                        connect_stored_unconnected_blocks(
-                            chainstate,
-                            write_lock,
-                            mempool,
-                            fee_estimator,
-                            params,
-                            flags,
-                        )?;
-                        if let (Some(old_tip), Ok(Some(new_tip))) =
-                            (pre_reorg_tip, chainstate.best_block())
-                        {
-                            if new_tip.hash != old_tip.hash {
-                                if let Some(zmq) = zmq_publisher() {
-                                    zmq.notify_chain_reorg(
-                                        &old_tip.hash,
-                                        old_tip.height,
-                                        &new_tip.hash,
-                                        new_tip.height,
-                                        &ancestor_hash,
-                                        ancestor_height,
-                                    );
-                                }
-                            }
-                        }
+                    if recover(hash, verified_block.bytes.as_slice())?.disconnected {
                         return Ok(());
                     }
                     pending.pop_front();
@@ -13090,71 +12714,39 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
             metrics.record_verify(1, verify_start.elapsed());
 
             let commit_start = Instant::now();
-            let should_reorg = {
+            let purge = {
                 let _guard = write_lock
                     .lock()
                     .map_err(|_| "write lock poisoned".to_string())?;
-                let tip = chainstate.best_block().map_err(|err| err.to_string())?;
-                if let Some(tip) = tip {
-                    if tip.hash == hash {
-                        false
-                    } else if tip.hash != verified_block.block.header.prev_block {
-                        true
-                    } else {
+                match chainstate.best_block().map_err(|err| err.to_string())? {
+                    Some(tip) if tip.hash == hash => Some(MempoolPurgeOutcome::default()),
+                    Some(tip) if tip.hash == verified_block.block.header.prev_block => {
                         chainstate
                             .commit_batch(batch)
                             .map_err(|err| err.to_string())?;
-                        false
+                        metrics.record_commit(1, commit_start.elapsed());
+                        // Finish the purge before a competing writer can disconnect
+                        // and replay this block. Reuse the existing writer guard.
+                        Some(purge_mempool_for_connected_block(
+                            mempool,
+                            verified_block.height,
+                            verified_block.block.as_ref(),
+                            verified_block.txids.as_slice(),
+                        )?)
                     }
-                } else {
-                    true
+                    _ => None,
                 }
             };
-            if should_reorg {
+            let Some(purge) = purge else {
                 ibd_guard.flush_and_disable()?;
                 log_warn!(
                     "block commit tip moved at height {} ({}); attempting reorg",
                     verified_block.height,
                     hash256_to_hex(&hash)
                 );
-                let pre_reorg_tip = chainstate.best_block().map_err(|err| err.to_string())?;
-                if let Some((ancestor_hash, ancestor_height)) =
-                    reorg_to_best_header_info(chainstate, write_lock, &params.consensus)?
-                {
-                    connect_stored_unconnected_blocks(
-                        chainstate,
-                        write_lock,
-                        mempool,
-                        fee_estimator,
-                        params,
-                        flags,
-                    )?;
-                    if let (Some(old_tip), Ok(Some(new_tip))) =
-                        (pre_reorg_tip, chainstate.best_block())
-                    {
-                        if new_tip.hash != old_tip.hash {
-                            if let Some(zmq) = zmq_publisher() {
-                                zmq.notify_chain_reorg(
-                                    &old_tip.hash,
-                                    old_tip.height,
-                                    &new_tip.hash,
-                                    new_tip.height,
-                                    &ancestor_hash,
-                                    ancestor_height,
-                                );
-                            }
-                        }
-                    }
-                }
+                recover(hash, verified_block.bytes.as_slice())?;
                 return Ok(());
-            }
-            metrics.record_commit(1, commit_start.elapsed());
-            let purge = purge_mempool_for_connected_block(
-                mempool,
-                verified_block.height,
-                verified_block.block.as_ref(),
-                verified_block.txids.as_slice(),
-            )?;
+            };
             if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
                 let current_estimate = current_fee_estimate(chainstate);
                 if let Ok(mut estimator) = fee_estimator.lock() {
@@ -17391,7 +16983,7 @@ mod tests {
         sha256d(&buf)
     }
 
-    fn merkle_root(txids: &[Hash256]) -> Hash256 {
+    pub(super) fn merkle_root(txids: &[Hash256]) -> Hash256 {
         if txids.is_empty() {
             return [0u8; 32];
         }
@@ -17883,8 +17475,16 @@ mod tests {
             .expect("commit fork headers");
 
         // Must NOT disconnect tip_before because fork block bodies are absent.
-        let did_reorg =
-            reorg_to_best_header(&chainstate, &write_lock, &params.consensus).expect("reorg check");
+        let activation = reorg::Activation {
+            chainstate: &chainstate,
+            write_lock: &write_lock,
+            mempool: &Mutex::new(mempool::Mempool::new(0)),
+            fee_estimator: &Mutex::new(fee_estimator::FeeEstimator::new(0)),
+            params: &params,
+            flags: &flags,
+            policy: &mempool::MempoolPolicy::standard(0, false),
+        };
+        let did_reorg = activation.run(&|| false).expect("reorg check").disconnected;
         assert!(!did_reorg);
         let tip_after = chainstate.best_block().expect("best").expect("tip");
         assert_eq!(tip_after.hash, tip_before.hash);
@@ -17896,8 +17496,10 @@ mod tests {
         chainstate.store_unconnected_block_bytes(&mut ubatch, &fork2.hash(), &[2u8]);
         chainstate.commit_batch(ubatch).expect("commit unconnected");
 
-        let did_reorg = reorg_to_best_header(&chainstate, &write_lock, &params.consensus)
-            .expect("reorg with data");
+        let did_reorg = activation
+            .run(&|| false)
+            .expect("reorg with data")
+            .disconnected;
         assert!(did_reorg);
         let tip_rewound = chainstate.best_block().expect("best").expect("tip");
         assert_eq!(tip_rewound.hash, genesis_hash);
@@ -18378,7 +17980,11 @@ mod tests {
         let metrics = SyncMetrics::default();
         let connect_metrics = ConnectMetrics::default();
         let write_lock = Mutex::new(());
-        let header_cursor = Arc::new(Mutex::new(HeaderCursor::default()));
+        let (_stop, shutdown) = watch::channel(false);
+        let recovery = reorg::Settings {
+            policy: Arc::new(mempool::MempoolPolicy::standard(1000, false)),
+            shutdown,
+        };
 
         // A missing verifier must fail before draining the pending batch,
         // even when the entire batch is eligible for the script shortcut.
@@ -18397,7 +18003,7 @@ mod tests {
             &verify_pool,
             &connect_metrics,
             &write_lock,
-            &header_cursor,
+            &recovery,
             &mut pending,
             &mut received,
         )
@@ -18418,7 +18024,7 @@ mod tests {
             &verify_pool,
             &connect_metrics,
             &write_lock,
-            &header_cursor,
+            &recovery,
             &mut pending,
             &mut received,
         )
@@ -21120,14 +20726,16 @@ mod tests {
                 shielded_params: None,
                 metrics: None,
             };
-            let res = connect_stored_unconnected_blocks(
-                &cs,
-                &write_lock,
-                &mempool,
-                &fee_estimator,
-                &params,
-                &flags,
-            );
+            let res = reorg::Activation {
+                chainstate: &cs,
+                write_lock: &write_lock,
+                mempool: &mempool,
+                fee_estimator: &fee_estimator,
+                params: &params,
+                flags: &flags,
+                policy: &mempool::MempoolPolicy::standard(0, false),
+            }
+            .run(&|| false);
             assert!(res.is_err(), "LocalError must propagate as Err");
             assert!(
                 !cs.header_entry(&h1).unwrap().unwrap().is_failed(),
@@ -21184,14 +20792,16 @@ mod tests {
                 check_shielded: false,
                 ..Default::default()
             };
-            connect_stored_unconnected_blocks(
-                &cs,
-                &write_lock,
-                &mempool,
-                &fee_estimator,
-                &params,
-                &flags,
-            )
+            reorg::Activation {
+                chainstate: &cs,
+                write_lock: &write_lock,
+                mempool: &mempool,
+                fee_estimator: &fee_estimator,
+                params: &params,
+                flags: &flags,
+                policy: &mempool::MempoolPolicy::standard(0, false),
+            }
+            .run(&|| false)
             .expect("NonCommitted handled cleanly");
             assert!(
                 !cs.header_entry(&h1).unwrap().unwrap().is_failed(),
@@ -21297,14 +20907,16 @@ mod tests {
             cs.store_unconnected_block_bytes(&mut batch, &h3, &raw3);
             cs.commit_batch(batch).unwrap();
 
-            connect_stored_unconnected_blocks(
-                &cs,
-                &write_lock,
-                &mempool,
-                &fee_estimator,
-                &params,
-                &flags,
-            )
+            reorg::Activation {
+                chainstate: &cs,
+                write_lock: &write_lock,
+                mempool: &mempool,
+                fee_estimator: &fee_estimator,
+                params: &params,
+                flags: &flags,
+                policy: &mempool::MempoolPolicy::standard(0, false),
+            }
+            .run(&|| false)
             .expect("ConsensusInvalid handled cleanly");
             assert!(
                 cs.header_entry(&h3).unwrap().unwrap().is_failed(),

@@ -2162,6 +2162,8 @@ fn dispatch_method<S: fluxd_storage::KeyValueStore + 'static>(
             params,
             chain_params,
             mempool_flags,
+            mempool_policy,
+            &|| *ctx.shutdown_tx.borrow(),
         ),
         "getnetworkhashps" => rpc_getnetworkhashps(chainstate, params, chain_params),
         "getnetworksolps" => rpc_getnetworksolps(chainstate, params, chain_params),
@@ -25129,161 +25131,7 @@ fn rpc_getmininginfo<S: fluxd_storage::KeyValueStore>(
     }))
 }
 
-fn try_activate_best_header_from_unconnected<S: fluxd_storage::KeyValueStore>(
-    chainstate: &ChainState<S>,
-    write_lock: &Mutex<()>,
-    mempool: &Mutex<Mempool>,
-    fee_estimator: &Mutex<FeeEstimator>,
-    chain_params: &ChainParams,
-    flags: &ValidationFlags,
-) -> Result<Option<String>, RpcError> {
-    let _ = crate::reorg_to_best_header(chainstate, write_lock, &chain_params.consensus)
-        .map_err(map_internal)?;
-
-    const MAX_CONNECT_PER_CALL: usize = 512;
-    loop {
-        let missing = crate::collect_missing_blocks(chainstate, MAX_CONNECT_PER_CALL)
-            .map_err(map_internal)?;
-        if missing.is_empty() {
-            return Ok(None);
-        }
-
-        let mut progressed = false;
-        for hash in missing {
-            let bytes = match chainstate
-                .unconnected_block_bytes(&hash)
-                .map_err(map_internal)?
-            {
-                Some(bytes) => bytes,
-                None => return Ok(None),
-            };
-            let block = Block::consensus_decode(&bytes)
-                .map_err(|_| RpcError::new(RPC_DESERIALIZATION_ERROR, "Block decode failed"))?;
-            let header_entry = chainstate
-                .header_entry(&hash)
-                .map_err(map_internal)?
-                .ok_or_else(|| map_internal("missing header entry for unconnected block"))?;
-
-            let txids = match fluxd_chainstate::validation::validate_block_with_txids(
-                &block,
-                header_entry.height,
-                &chain_params.consensus,
-                flags,
-            ) {
-                Ok(txids) => txids,
-                Err(err) => {
-                    let reason = err.to_string();
-                    return Ok(Some(if reason.is_empty() {
-                        "rejected".to_string()
-                    } else {
-                        reason
-                    }));
-                }
-            };
-
-            let mut batch = match chainstate.connect_block(
-                &block,
-                header_entry.height,
-                chain_params,
-                flags,
-                true,
-                Some(txids.as_slice()),
-                None,
-                Some(bytes.as_slice()),
-                None,
-            ) {
-                Ok(batch) => batch,
-                Err(ChainStateError::InvalidHeader("block does not extend best block tip"))
-                | Err(ChainStateError::InvalidHeader("block height does not match header index")) =>
-                {
-                    let _ = crate::reorg_to_best_header(
-                        chainstate,
-                        write_lock,
-                        &chain_params.consensus,
-                    )
-                    .map_err(map_internal)?;
-                    return Ok(None);
-                }
-                Err(ChainStateError::InvalidHeader(message)) => {
-                    return Ok(Some(message.to_string()));
-                }
-                Err(ChainStateError::Validation(err)) => {
-                    let reason = err.to_string();
-                    return Ok(Some(if reason.is_empty() {
-                        "rejected".to_string()
-                    } else {
-                        reason
-                    }));
-                }
-                Err(ChainStateError::MissingInput) => {
-                    return Ok(Some("missing input".to_string()));
-                }
-                Err(ChainStateError::MissingHeader) => {
-                    return Ok(Some("missing header".to_string()));
-                }
-                Err(ChainStateError::ValueOutOfRange) => {
-                    return Ok(Some("value out of range".to_string()));
-                }
-                Err(err) => return Err(map_internal(err.to_string())),
-            };
-            chainstate.delete_unconnected_block(&mut batch, &hash);
-
-            let should_reorg = {
-                let _guard = write_lock
-                    .lock()
-                    .map_err(|_| map_internal("write lock poisoned"))?;
-                let tip = chainstate.best_block().map_err(map_internal)?;
-                if let Some(tip) = tip {
-                    if tip.hash == hash {
-                        false
-                    } else if tip.hash != block.header.prev_block {
-                        true
-                    } else {
-                        chainstate.commit_batch(batch).map_err(map_internal)?;
-                        false
-                    }
-                } else {
-                    true
-                }
-            };
-            if should_reorg {
-                let _ =
-                    crate::reorg_to_best_header(chainstate, write_lock, &chain_params.consensus)
-                        .map_err(map_internal)?;
-                return Ok(None);
-            }
-
-            let purge = crate::purge_mempool_for_connected_block(
-                mempool,
-                header_entry.height,
-                &block,
-                txids.as_slice(),
-            )
-            .map_err(map_internal)?;
-            if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
-                let current_estimate = crate::current_fee_estimate(chainstate);
-                if let Ok(mut estimator) = fee_estimator.lock() {
-                    for txid in &purge.removed_txids {
-                        estimator.remove_transaction(txid);
-                    }
-                    estimator.process_block(
-                        u32::try_from(header_entry.height.max(0)).unwrap_or(0),
-                        purge.mined_entries.as_slice(),
-                        current_estimate,
-                    );
-                }
-            }
-
-            progressed = true;
-        }
-
-        if !progressed {
-            return Ok(None);
-        }
-    }
-}
-
-fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
+pub(super) fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
     chainstate: &ChainState<S>,
     write_lock: &Mutex<()>,
     mempool: &Mutex<Mempool>,
@@ -25291,6 +25139,8 @@ fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
     params: Vec<Value>,
     chain_params: &ChainParams,
     flags: &ValidationFlags,
+    policy: &MempoolPolicy,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Value, RpcError> {
     if params.is_empty() || params.len() > 2 {
         return Err(RpcError::new(
@@ -25438,7 +25288,7 @@ fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
         };
         chainstate.delete_unconnected_block(&mut batch, &hash);
 
-        {
+        let purge = {
             let _guard = write_lock
                 .lock()
                 .map_err(|_| map_internal("write lock poisoned"))?;
@@ -25452,11 +25302,10 @@ fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
                 }
             }
             chainstate.commit_batch(batch).map_err(map_internal)?;
-        }
-
-        let purge =
+            // A competing activation must not replay this block before its purge.
             crate::purge_mempool_for_connected_block(mempool, height, &block, txids.as_slice())
-                .map_err(map_internal)?;
+                .map_err(map_internal)?
+        };
         if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
             let current_estimate = crate::current_fee_estimate(chainstate);
             if let Ok(mut estimator) = fee_estimator.lock() {
@@ -25555,14 +25404,18 @@ fn rpc_submitblock<S: fluxd_storage::KeyValueStore>(
         chainstate.commit_batch(batch).map_err(map_internal)?;
     }
 
-    if let Some(reason) = try_activate_best_header_from_unconnected(
+    let activated = crate::reorg::Activation {
         chainstate,
         write_lock,
         mempool,
         fee_estimator,
-        chain_params,
+        params: chain_params,
         flags,
-    )? {
+        policy,
+    }
+    .run(cancelled)
+    .map_err(map_internal)?;
+    if let Some(reason) = activated.rejection {
         return Ok(map_result(Value::String(reason)));
     }
     Ok(map_result(Value::Null))
@@ -32488,6 +32341,8 @@ mod tests {
             vec![Value::String(block_hex)],
             &params,
             &flags,
+            &MempoolPolicy::standard(0, false),
+            &|| false,
         )
         .expect("rpc");
         assert_eq!(value.as_str(), Some("duplicate"));
@@ -32610,6 +32465,8 @@ mod tests {
             vec![Value::String(block_hex)],
             &params,
             &flags,
+            &MempoolPolicy::standard(0, false),
+            &|| false,
         )
         .expect("rpc");
         assert_eq!(value.as_str(), Some("duplicate"));
@@ -32698,6 +32555,8 @@ mod tests {
             vec![Value::String(block_hex)],
             &params,
             &flags,
+            &MempoolPolicy::standard(0, false),
+            &|| false,
         )
         .expect("rpc");
         assert_eq!(value.as_str(), Some("block version too low"));
@@ -32826,6 +32685,8 @@ mod tests {
             vec![Value::String(mutated_hex)],
             &params,
             &flags,
+            &MempoolPolicy::standard(0, false),
+            &|| false,
         )
         .expect("rpc");
         assert_eq!(value.as_str(), Some("duplicate"));
@@ -32882,6 +32743,8 @@ mod tests {
             vec![Value::String(bad_block_hex.clone())],
             &params,
             &flags,
+            &MempoolPolicy::standard(0, false),
+            &|| false,
         )
         .expect("rpc");
         assert_eq!(value2.as_str(), Some("duplicate"));
@@ -32894,6 +32757,8 @@ mod tests {
             vec![Value::String(bad_block_hex)],
             &params,
             &flags,
+            &MempoolPolicy::standard(0, false),
+            &|| false,
         )
         .expect("rpc");
         assert_eq!(dup.as_str(), Some("duplicate-invalid"));
@@ -33027,6 +32892,8 @@ mod tests {
             vec![Value::String(block_hex.clone())],
             &params,
             &flags,
+            &MempoolPolicy::standard(0, false),
+            &|| false,
         )
         .expect("rpc");
         assert_eq!(value.as_str(), Some("duplicate"));
@@ -33057,6 +32924,8 @@ mod tests {
             vec![Value::String(block_hex)],
             &params,
             &flags,
+            &MempoolPolicy::standard(0, false),
+            &|| false,
         )
         .expect("rpc");
         assert_eq!(dup.as_str(), Some("duplicate-inconclusive"));
@@ -33187,6 +33056,8 @@ mod tests {
             vec![Value::String(fork_hex_1)],
             &params,
             &flags,
+            &MempoolPolicy::standard(0, false),
+            &|| false,
         )
         .expect("rpc");
         assert_eq!(submitted_1.as_str(), Some("duplicate"));
@@ -33309,6 +33180,8 @@ mod tests {
             vec![Value::String(fork_hex_2)],
             &params,
             &flags,
+            &MempoolPolicy::standard(0, false),
+            &|| false,
         )
         .expect("rpc");
         assert_eq!(submitted_2.as_str(), Some("duplicate"));
