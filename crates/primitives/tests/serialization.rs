@@ -7,6 +7,7 @@ use fluxd_primitives::transaction::{
     SAPLING_ENC_CIPHERTEXT_SIZE, SAPLING_OUT_CIPHERTEXT_SIZE, SAPLING_VERSION_GROUP_ID,
     ZC_NOTE_CIPHERTEXT_SIZE,
 };
+use fluxd_primitives::{siphash24_uint256, BlockTransactionsRequest};
 
 fn seq_array<const N: usize>(start: u8) -> [u8; N] {
     std::array::from_fn(|i| start.wrapping_add(i as u8))
@@ -20,6 +21,30 @@ fn push_hash_le(buffer: &mut Vec<u8>, start: u8) {
     for byte in 0u8..=0x1f {
         buffer.push(start.wrapping_add(byte));
     }
+}
+
+#[test]
+fn compact_block_siphash_matches_the_32_byte_reference_vector() {
+    let hash = siphash24_uint256(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908, &seq_hash(0));
+    assert_eq!(hash, 0x7127_512f_72f2_7cce);
+}
+
+#[test]
+fn getblocktxn_uses_absolute_compactsize_indexes() {
+    // Flux blockencodings.h serializes each index as an absolute uint16_t.
+    let request = BlockTransactionsRequest {
+        block_hash: seq_hash(0),
+        indexes: vec![1, 252, 253, 256, 65_535],
+    };
+    let mut wire = request.block_hash.to_vec();
+    wire.extend_from_slice(&[
+        5, 1, 0xfc, 0xfd, 0xfd, 0x00, 0xfd, 0x00, 0x01, 0xfd, 0xff, 0xff,
+    ]);
+    assert_eq!(request.consensus_encode(), wire);
+    assert_eq!(
+        BlockTransactionsRequest::consensus_decode(&wire).unwrap(),
+        request
+    );
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Complete public mainnet headers from either side of both Equihash upgrades.
 //! Each row contains height, display hash, and the full wire header.
 use fluxd_consensus::params::{hash256_from_hex, Network};
+use fluxd_pow::difficulty::block_proof;
 use fluxd_pow::validation::{
     validate_pow_header, validate_pow_header_with_solution, CheckedSolution,
 };
@@ -22,6 +23,25 @@ fn vectors() -> impl Iterator<Item = (i32, BlockHeader)> {
             assert_eq!(header.hash(), hash256_from_hex(hash).unwrap());
             (height, header)
         })
+}
+
+#[test]
+fn mainnet_headers_contribute_exact_chain_work() {
+    // GetBlockProof for each header, computed as floor(2^256 / (target + 1)).
+    let expected = [
+        (1, 8_192u64),
+        (125_099, 209_281_610),
+        (125_100, 217_041_615),
+        (125_111, 8_192),
+        (372_499, 45_172_271),
+        (372_500, 45_305_363),
+        (372_511, 14_801_658),
+        (2_019_999, 91_624_209),
+    ];
+    let actual: Vec<_> = vectors()
+        .map(|(height, header)| (height, block_proof(header.bits).unwrap()))
+        .collect();
+    assert_eq!(actual, expected.map(|(height, work)| (height, work.into())));
 }
 
 #[test]

@@ -1,11 +1,13 @@
 use fluxd_consensus::Hash256;
-use fluxd_primitives::encoding::{DecodeError, Decoder, Encoder};
+use fluxd_primitives::encoding::{decode, encode, DecodeError, Decoder, Encoder};
+use fluxd_primitives::hash::hash256_to_hex;
 use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{
     JoinSplit, OutputDescription, SpendDescription, SproutProof, Transaction, TxIn, TxOut,
     GROTH_PROOF_SIZE, OVERWINTER_VERSION_GROUP_ID, PHGR_PROOF_SIZE, SAPLING_ENC_CIPHERTEXT_SIZE,
     SAPLING_OUT_CIPHERTEXT_SIZE, SAPLING_VERSION_GROUP_ID, ZC_NOTE_CIPHERTEXT_SIZE,
 };
+use fluxd_primitives::PartialMerkleTree;
 
 const MAX_COMPACT_SIZE: u64 = 0x0200_0000;
 
@@ -183,6 +185,30 @@ fn random_transaction(rng: &mut Lcg) -> Transaction {
         join_split_sig,
         binding_sig,
         fluxnode: None,
+    }
+}
+
+#[test]
+fn partial_merkle_proofs_preserve_block_order_for_every_subset() {
+    // Five leaves require duplicating the final hash at two consecutive levels.
+    let txids = [4, 2, 5, 1, 3].map(|tag| [tag; 32]);
+    for mask in 0..32 {
+        let matches: [bool; 5] = std::array::from_fn(|i| mask & (1 << i) != 0);
+        let tree = PartialMerkleTree::from_txids(&txids, &matches).unwrap();
+        let wire = encode(&tree);
+        let decoded: PartialMerkleTree = decode(&wire).unwrap();
+        assert_eq!(encode(&decoded), wire);
+        let (root, found) = decoded.extract_matches().unwrap();
+        assert_eq!(
+            hash256_to_hex(&root),
+            "64e103eee14a624423d94f2fa510b7f306aaafa595ac83ba3a2073107b32059c"
+        );
+        let expected: Vec<_> = txids
+            .into_iter()
+            .zip(matches)
+            .filter_map(|(txid, selected)| selected.then_some(txid))
+            .collect();
+        assert_eq!(found, expected, "mask {mask:05b}");
     }
 }
 

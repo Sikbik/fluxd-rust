@@ -1,8 +1,38 @@
-use fluxd_consensus::{chain_params, Network};
+use fluxd_consensus::money::COIN;
+use fluxd_consensus::{chain_params, fluxnode_tier_from_collateral, Network};
 use fluxd_fluxnode::validation::{
     benchmarking_key_at, enforced_tiers, p2sh_keys_at, should_enforce_new_collateral,
     start_payments_height, FluxnodeTier,
 };
+
+#[test]
+fn mainnet_collateral_overlap_is_half_open_for_each_tier() {
+    use FluxnodeTier::{Cumulus, Nimbus, Stratus};
+
+    let params = chain_params(Network::Mainnet);
+    // Mainnet transition heights in src/chainparams.cpp.
+    for (tier, name, start, end, old, new) in [
+        (1, Cumulus, 1_076_532, 1_086_612, 10_000, 1_000),
+        (2, Nimbus, 1_081_572, 1_092_372, 25_000, 12_500),
+        (3, Stratus, 1_087_332, 1_097_412, 100_000, 40_000),
+    ] {
+        for (height, expected) in [
+            (start - 1, [Some(tier), None]),
+            (start, [Some(tier), Some(tier)]),
+            (end - 1, [Some(tier), Some(tier)]),
+            (end, [None, Some(tier)]),
+        ] {
+            let tiers = [old, new].map(|amount| {
+                fluxnode_tier_from_collateral(height, amount * COIN, &params.fluxnode)
+            });
+            assert_eq!(tiers, expected, "tier {tier} at height {height}");
+            assert_eq!(
+                enforced_tiers(i64::from(height), &params).contains(&name),
+                height >= end
+            );
+        }
+    }
+}
 
 #[test]
 fn mainnet_schedule_helpers() {
