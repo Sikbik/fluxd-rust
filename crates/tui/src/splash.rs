@@ -14,13 +14,13 @@ use ratatui::Frame;
 
 mod sixel;
 mod wordmark;
-pub(crate) use sixel::{Placement, Sixel};
+pub use sixel::{Placement, Sixel};
 
 /// Total runtime of the startup splash animation before automatic handoff to the dashboard.
-pub(crate) const SPLASH_DURATION: Duration = Duration::from_millis(2350);
+pub const SPLASH_DURATION: Duration = Duration::from_millis(2350);
 
 /// Target redraw cadence during the splash (~30 FPS for silky animation without busy-spinning).
-pub(crate) const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+pub const SPLASH_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Canvas background RGB matching the Emerald-Obsidian TUI theme (`Theme::bg`).
 const CANVAS_BG: [f32; 3] = [8.0, 12.0, 16.0];
@@ -98,7 +98,7 @@ const SHARD_POLYS: [&[(f64, f64)]; 4] = [
 ];
 
 /// Reuse the four original paths for the small, flat mark in the tab bar.
-pub(crate) fn mark_distance(x: f64, y: f64) -> f64 {
+pub fn mark_distance(x: f64, y: f64) -> f64 {
     SHARD_POLYS
         .iter()
         .map(|poly| polygon_sdf_normal(x + SVG_CENTER_X, y + SVG_CENTER_Y, poly).0)
@@ -107,7 +107,7 @@ pub(crate) fn mark_distance(x: f64, y: f64) -> f64 {
 
 /// Color fidelity requested by the TUI renderer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SplashPaletteMode {
+pub enum SplashPaletteMode {
     TrueColor,
     Ansi256,
     Mono,
@@ -118,7 +118,7 @@ pub(crate) enum SplashPaletteMode {
 /// Each terminal cell maps to a 2x2 subpixel block (`sub_w = size * 2`, `sub_h = size`),
 /// doubling horizontal resolution with optimal 2-color Unicode quadrant partitioning (`▀▌▘▝▖▗▞`).
 #[derive(Clone, Debug)]
-pub(crate) struct SplashCache {
+pub struct SplashCache {
     size: usize,
     sub_w: usize,
     pixels: Vec<CachedPixel>,
@@ -145,7 +145,7 @@ struct CachedPixel {
 }
 
 /// Inputs required to render one frame of the startup splash.
-pub(crate) struct SplashRenderParams<'a> {
+pub struct SplashRenderParams<'a> {
     pub progress: f64,
     pub pixels: Option<Placement>,
     pub session: &'a str,
@@ -157,7 +157,7 @@ pub(crate) struct SplashRenderParams<'a> {
 
 impl SplashCache {
     /// Builds (or reuses) the cached geometry for `size` subpixels per side.
-    pub(crate) fn for_size(slot: &mut Option<Self>, size: usize) -> &Self {
+    pub fn for_size(slot: &mut Option<Self>, size: usize) -> &Self {
         let rebuild = slot.as_ref().is_none_or(|cache| cache.size != size);
         if rebuild {
             *slot = Some(Self::build(size));
@@ -166,7 +166,7 @@ impl SplashCache {
     }
 
     /// Evaluates one frame's RGB color for subpixel `(px, py)` (`0..sub_w`, `0..sub_h`) at `progress`.
-    pub(crate) fn sample_rgb(&self, px: usize, py: usize, progress: f64) -> (u8, u8, u8) {
+    pub fn sample_rgb(&self, px: usize, py: usize, progress: f64) -> (u8, u8, u8) {
         let p = progress.clamp(0.0, 1.0) as f32;
         let pix = &self.pixels[py * self.sub_w + px];
 
@@ -652,7 +652,7 @@ fn draw_divider(frame: &mut Frame<'_>, area: Rect, params: &SplashRenderParams<'
     }
 }
 
-pub(crate) fn draw_emerald_splash(
+pub fn draw_emerald_splash(
     frame: &mut Frame<'_>,
     cache_slot: &mut Option<SplashCache>,
     params: &SplashRenderParams<'_>,

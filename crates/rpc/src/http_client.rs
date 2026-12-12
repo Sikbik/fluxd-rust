@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use zeroize::Zeroizing;
 
-pub(crate) fn rpc_post(
+pub fn rpc_post(
     path: &str,
     host: &str,
     body: &str,
@@ -32,7 +32,7 @@ pub(crate) fn rpc_post(
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ResponseLimits {
+pub struct ResponseLimits {
     pub status_line: usize,
     pub headers: usize,
     pub chunk_line: usize,
@@ -57,7 +57,7 @@ impl ResponseLimits {
 }
 
 #[derive(Debug)]
-pub(crate) enum ResponseError {
+pub enum ResponseError {
     // The RPC client must distinguish a lost reply after send from bad framing.
     Io(String),
     Protocol(&'static str),
@@ -93,7 +93,7 @@ impl fmt::Display for ResponseError {
 
 use ResponseError::{Io, Protocol, TooLarge};
 
-pub(crate) fn trim_crlf(line: &[u8]) -> &[u8] {
+pub fn trim_crlf(line: &[u8]) -> &[u8] {
     let without_lf = line.strip_suffix(b"\n").unwrap_or(line);
     without_lf.strip_suffix(b"\r").unwrap_or(without_lf)
 }
@@ -130,7 +130,7 @@ fn read_line(
     }
 }
 
-pub(crate) fn read_status(
+pub fn read_status(
     reader: &mut impl BufRead,
     max: usize,
     require_crlf: bool,
@@ -162,7 +162,7 @@ pub(crate) fn read_status(
 }
 
 #[derive(Debug)]
-pub(crate) struct ResponseHead {
+pub struct ResponseHead {
     limits: ResponseLimits,
     pub status_code: u16,
     content_length: Option<usize>,
@@ -170,7 +170,7 @@ pub(crate) struct ResponseHead {
     unsupported_encoding: bool,
 }
 
-pub(crate) fn read_head(
+pub fn read_head(
     reader: &mut impl BufRead,
     limits: ResponseLimits,
 ) -> Result<ResponseHead, ResponseError> {
@@ -238,7 +238,7 @@ pub(crate) fn read_head(
 }
 
 impl ResponseHead {
-    pub(crate) fn read_body(self, reader: &mut impl BufRead) -> Result<Vec<u8>, ResponseError> {
+    pub fn read_body(self, reader: &mut impl BufRead) -> Result<Vec<u8>, ResponseError> {
         let limits = self.limits;
         if self.content_length.is_some_and(|len| len > limits.body) {
             return Err(TooLarge {
@@ -277,10 +277,7 @@ fn append_exact(reader: &mut impl Read, dst: &mut Vec<u8>, length: usize) -> io:
     Ok(())
 }
 
-pub(crate) fn read_to_end_capped(
-    reader: &mut impl Read,
-    limit: usize,
-) -> Result<Vec<u8>, ResponseError> {
+pub fn read_to_end_capped(reader: &mut impl Read, limit: usize) -> Result<Vec<u8>, ResponseError> {
     let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {

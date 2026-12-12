@@ -7,7 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::{timeout_at, Instant};
 
 #[derive(Debug)]
-pub(crate) enum HeadError {
+pub enum HeadError {
     Empty,
     Incomplete,
     TooLarge,
@@ -16,21 +16,21 @@ pub(crate) enum HeadError {
 }
 
 #[derive(Debug)]
-pub(crate) enum BodyError {
+pub enum BodyError {
     TooLarge,
     Truncated,
     Timeout,
     Io(io::Error),
 }
 
-pub(crate) struct RequestHead {
+pub struct RequestHead {
     buffer: Vec<u8>,
     pub body_start: usize,
 }
 
 /// The budget includes the entire CRLF CRLF delimiter. The only read-ahead is
 /// what shares its final socket read, bounded by the caller's scratch slice.
-pub(crate) async fn read_head(
+pub async fn read_head(
     stream: &mut (impl AsyncRead + Unpin),
     deadline: Instant,
     max_bytes: usize,
@@ -64,15 +64,15 @@ pub(crate) async fn read_head(
 }
 
 impl RequestHead {
-    pub(crate) fn headers(&self) -> &[u8] {
+    pub fn headers(&self) -> &[u8] {
         &self.buffer[..self.body_start - 4]
     }
 
-    pub(crate) fn buffered_body(&self) -> &[u8] {
+    pub fn buffered_body(&self) -> &[u8] {
         &self.buffer[self.body_start..]
     }
 
-    pub(crate) async fn read_body(
+    pub async fn read_body(
         &self,
         stream: &mut (impl AsyncRead + Unpin),
         deadline: Instant,
@@ -100,7 +100,7 @@ impl RequestHead {
     }
 }
 
-pub(crate) fn request_line(line: &str) -> (&str, &str, Option<&str>) {
+pub fn request_line(line: &str) -> (&str, &str, Option<&str>) {
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or("/");
@@ -110,7 +110,7 @@ pub(crate) fn request_line(line: &str) -> (&str, &str, Option<&str>) {
     }
 }
 
-pub(crate) fn response<'a>(
+pub fn response<'a>(
     status: &str,
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
     body: &str,

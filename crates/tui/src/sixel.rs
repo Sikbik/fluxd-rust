@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use std::io::{self, IsTerminal, Write};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CellSize {
+pub struct CellSize {
     pub width: u16,
     pub height: u16,
 }
@@ -36,7 +36,7 @@ impl CellSize {
     }
 }
 
-pub(crate) fn enabled(color: bool) -> bool {
+pub fn enabled(color: bool) -> bool {
     let env = |name| std::env::var(name).unwrap_or_default();
     color
         && io::stdout().is_terminal()
@@ -83,12 +83,7 @@ const COLORS: usize = 256;
 /// Encode an opaque image from color indices. Position is in terminal cells,
 /// extent is in physical pixels. Every pixel in the rectangle is written,
 /// including the background, so that decreasing values erase earlier peaks.
-pub(crate) fn encode_indexed(
-    out: &mut Vec<u8>,
-    rect: Rect,
-    indices: &[u8],
-    palette: &[(u8, u8, u8)],
-) {
+pub fn encode_indexed(out: &mut Vec<u8>, rect: Rect, indices: &[u8], palette: &[(u8, u8, u8)]) {
     let width = usize::from(rect.width);
     let height = usize::from(rect.height);
     debug_assert_eq!(indices.len(), width * height);

@@ -1,4 +1,5 @@
 use fluxd_log as logging;
+use fluxd_tui::{sixel, splash, tui_visuals};
 
 macro_rules! log_at {
     ($level:expr, $($arg:tt)*) => {{
@@ -44,22 +45,20 @@ pub mod airgap_qr;
 mod assumeutxo_bg;
 mod cli;
 pub mod coin_control;
-mod crypto;
-pub mod crypto_rng;
+use fluxd_crypto as crypto;
+pub use fluxd_crypto::crypto_rng;
 mod dashboard;
 mod db_info;
 pub mod electrum;
 pub mod explorer_ui;
 mod fee_estimator;
-pub mod flux_v2;
-pub mod flux_v2_transport;
+pub use fluxd_p2p::{flux_v2, flux_v2_transport};
 pub mod fluxnode_manager;
 pub mod fusion;
 pub mod hd_wallet;
 #[cfg(test)]
 mod historical_validation;
-mod http_client;
-mod http_server;
+use fluxd_rpc::{http_client, http_server};
 mod mempool;
 mod p2p;
 mod p2p_server;
@@ -72,9 +71,7 @@ mod regtest;
 mod reorg;
 mod rpc;
 mod secondary_indexes;
-mod sixel;
-mod socks5;
-mod splash;
+use fluxd_p2p::socks5;
 pub mod ssp;
 pub mod ssp_relay;
 mod stats;
@@ -83,7 +80,6 @@ mod sync_pacing;
 mod tor_control;
 mod tui;
 mod tui_features;
-mod tui_visuals;
 mod tx_relay;
 pub mod tx_sim;
 mod verify_chain;

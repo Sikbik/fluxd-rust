@@ -14,7 +14,7 @@ use secp256k1::ecdh::SharedSecret;
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::crypto::hmac_sha256;
+use fluxd_crypto::hmac_sha256;
 
 /// Flux-specific capability on the Flux network. Never advertise Bitcoin's
 /// NODE_P2P_V2 (bit 11) for this transport.

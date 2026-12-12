@@ -326,7 +326,7 @@ impl P2pTransport {
         self.session_id().map(|id| format_session_id_prefix(&id))
     }
 
-    #[cfg(test)]
+    /// Read cursor, buffered length and capacity, for allocation accounting.
     pub fn read_buf_stats(&self) -> (usize, usize, usize) {
         match self {
             Self::V1 {

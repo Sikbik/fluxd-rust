@@ -1,0 +1,12 @@
+[package]
+name = "fluxd-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

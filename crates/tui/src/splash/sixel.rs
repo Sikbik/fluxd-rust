@@ -2,12 +2,12 @@ use super::*;
 use crate::sixel::{encode_indexed, CellSize};
 
 #[derive(Default)]
-pub(crate) struct Sixel {
+pub struct Sixel {
     shown: Option<Placement>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Placement {
+pub struct Placement {
     viewport: Rect,
     pub(super) fallback: Rect,
     logo: Rect,
@@ -15,7 +15,7 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
-    pub(crate) fn new(viewport: Rect, cell: CellSize) -> Option<Self> {
+    pub fn new(viewport: Rect, cell: CellSize) -> Option<Self> {
         let CellSize {
             width: w,
             height: h,
@@ -61,13 +61,13 @@ impl Placement {
 }
 
 impl Sixel {
-    pub(crate) fn take_visible(&mut self) -> bool {
+    pub fn take_visible(&mut self) -> bool {
         self.shown.take().is_some()
     }
 
     // Prepare bytes before Ratatui flushes the character frame. This avoids a
     // visible low-resolution frame during the initial rasterization.
-    pub(crate) fn prepare(&mut self, target: Placement) -> Vec<u8> {
+    pub fn prepare(&mut self, target: Placement) -> Vec<u8> {
         if self.shown == Some(target) {
             return Vec::new();
         }

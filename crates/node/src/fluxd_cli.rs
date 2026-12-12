@@ -7,7 +7,7 @@
 //! stdlib `TcpStream` HTTP/1.1 transport (with a redirect-disabled `minreq`
 //! fallback for `https://` URLs).
 
-mod http_client;
+use fluxd_rpc::http_client;
 
 use std::collections::HashMap;
 use std::env;

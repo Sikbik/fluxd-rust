@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 
+use fluxd_log::log_warn;
 use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -289,7 +290,7 @@ fn perform_greeting_blocking(
 
 /// Negotiate on the caller's deadline-enforcing stream. Only the caller opens
 /// the proxy socket, so its deadline also covers the subsequent TLS exchange.
-pub(crate) fn connect_host_blocking(
+pub fn connect_host_blocking(
     stream: &mut (impl Read + Write),
     proxy: SocketAddr,
     host: &str,
@@ -322,7 +323,7 @@ pub(crate) fn connect_host_blocking(
 }
 
 /// Blocking no-auth liveness check for the setup wizard and CLI doctor.
-pub(crate) fn probe_socks5_blocking(proxy: SocketAddr, timeout: Duration) -> bool {
+pub fn probe_socks5_blocking(proxy: SocketAddr, timeout: Duration) -> bool {
     let Ok(mut stream) = std::net::TcpStream::connect_timeout(&proxy, timeout) else {
         return false;
     };

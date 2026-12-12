@@ -24,7 +24,7 @@ const QUADRANT_GLYPHS: [&str; 16] = [
 
 /// Linear RGB interpolation returning a color mapped through `map_rgb`.
 #[inline]
-pub(crate) fn lerp_color(
+pub fn lerp_color(
     low: (u8, u8, u8),
     high: (u8, u8, u8),
     t: f64,
@@ -42,7 +42,7 @@ pub(crate) fn lerp_color(
 }
 
 /// Smooth 1/8th-block horizontal gradient gauge with a luminous leading tip over a recessed track.
-pub(crate) fn render_gradient_gauge(
+pub fn render_gradient_gauge(
     ratio: f64,
     width: usize,
     low_rgb: (u8, u8, u8),
@@ -113,7 +113,7 @@ pub(crate) fn render_gradient_gauge(
 }
 
 /// Multi-segment colored horizontal proportion bar (`━━━`).
-pub(crate) fn render_stacked_bar(
+pub fn render_stacked_bar(
     segments: &[(f64, Color)],
     width: usize,
     track_fg: Color,
@@ -179,7 +179,7 @@ pub(crate) fn render_stacked_bar(
 
 /// Single-row high-density zero-gap gradient sparkline using flush 1/8th vertical sub-blocks
 /// (`▁▂▃▄▅▆▇█`), giving 8 vertical levels per row with zero gaps between adjacent pixels.
-pub(crate) fn render_mini_braille_spark(
+pub fn render_mini_braille_spark(
     values: &[f64],
     width: usize,
     low_rgb: (u8, u8, u8),
@@ -250,7 +250,7 @@ pub(crate) fn render_mini_braille_spark(
 ///   (doubling vertical gradient smoothness with zero striping).
 /// - Curve boundary cells render crisp 2x2 Unicode quadrant sub-pixels (`▖▗▘▝▙▚▛▜▞▟▀▄▌▐`)
 ///   in a luminous crest color over the obsidian surface.
-pub(crate) fn render_braille_area_chart(
+pub fn render_braille_area_chart(
     frame: &mut Frame<'_>,
     area: Rect,
     values: &[f64],
@@ -382,7 +382,7 @@ pub(crate) fn render_braille_area_chart(
 }
 
 /// One column item for `render_gradient_bars`.
-pub(crate) struct GradientBarItem {
+pub struct GradientBarItem {
     pub value: u64,
     pub label: String,
     pub badge: String,
@@ -392,12 +392,12 @@ pub(crate) struct GradientBarItem {
 // Each measurement needs three cells plus a separating space. Keep sampling, sizing
 // and painting on the same stride, including when the last badge has three digits.
 const BAR_W: usize = 3;
-pub(crate) fn bar_capacity(width: u16) -> usize {
+pub fn bar_capacity(width: u16) -> usize {
     ((usize::from(width) + 1) / (BAR_W + 1)).max(1)
 }
 
 /// Keep the two ink columns centered under the same height suffix in both renderers.
-pub(crate) fn bar_columns(index: usize) -> std::ops::Range<usize> {
+pub fn bar_columns(index: usize) -> std::ops::Range<usize> {
     let end = index * (BAR_W + 1) + BAR_W;
     end - 2..end
 }
@@ -405,7 +405,7 @@ pub(crate) fn bar_columns(index: usize) -> std::ops::Range<usize> {
 /// Vertical bar chart using 1/8th vertical sub-blocks (`▁▂▃▄▅▆▇█`),
 /// smooth bottom-to-top emerald/mint or emerald/violet gradient shading, optional outlier
 /// amber highlighting, crisp value badges, and an optional dashed horizontal target guide.
-pub(crate) fn render_gradient_bars(
+pub fn render_gradient_bars(
     frame: &mut Frame<'_>,
     area: Rect,
     items: &[GradientBarItem],
@@ -523,7 +523,7 @@ pub(crate) fn render_gradient_bars(
 }
 
 /// Renders one elevated obsidian KPI tile whose border lights up on mouse hover.
-pub(crate) fn render_kpi_tile(
+pub fn render_kpi_tile(
     frame: &mut Frame<'_>,
     area: Rect,
     title: &str,
@@ -595,7 +595,7 @@ pub(crate) fn render_kpi_tile(
     }
 }
 
-pub(crate) fn resample_linear(values: &[f64], target_len: usize) -> Vec<f64> {
+pub fn resample_linear(values: &[f64], target_len: usize) -> Vec<f64> {
     if target_len == 0 {
         return Vec::new();
     }

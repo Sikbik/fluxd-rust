@@ -6,6 +6,7 @@
 
 use std::sync::OnceLock;
 
+use fluxd_log::log_warn;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use secp256k1::ecdsa::{RecoverableSignature, Signature};

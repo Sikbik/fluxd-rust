@@ -2,15 +2,19 @@
 members = [
   "crates/chainstate",
   "crates/consensus",
+  "crates/crypto",
   "crates/fluxnode",
   "crates/log",
   "crates/node",
+  "crates/p2p",
   "crates/pon",
   "crates/pow",
   "crates/primitives",
-  "crates/shielded",
+  "crates/rpc",
   "crates/script",
+  "crates/shielded",
   "crates/storage",
+  "crates/tui",
 ]
 resolver = "2"
 
