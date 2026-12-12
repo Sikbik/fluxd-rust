@@ -89,7 +89,7 @@ mod utxo_info;
 use publication::consensus_lock;
 
 struct ScriptCheck {
-    tx_index: usize,
+    tx_slot: usize,
     input_index: usize,
     spent_index: usize,
     value: i64,
@@ -4403,6 +4403,7 @@ impl<S: KeyValueStore> ChainState<S> {
             HashMap::with_capacity_and_hasher(estimated_outputs, FastKeyBuildHasher::default());
         let mut spent_outpoints: HashSet<OutPointKey, FastKeyBuildHasher> =
             HashSet::with_capacity_and_hasher(estimated_inputs, FastKeyBuildHasher::default());
+        let mut script_tx_indices = Vec::new();
         let mut block_script_checks: Vec<ScriptCheck> = Vec::new();
         let branch_id = current_epoch_branch_id(height, &consensus.upgrades);
         let flux_rebrand_active =
@@ -4541,6 +4542,10 @@ impl<S: KeyValueStore> ChainState<S> {
             }
 
             if !is_coinbase {
+                let tx_slot = script_tx_indices.len();
+                if run_script_checks && !tx.vin.is_empty() {
+                    script_tx_indices.push(index);
+                }
                 let mut transparent_in = 0i64;
                 for (input_index, input) in tx.vin.iter().enumerate() {
                     let outpoint_key = outpoint_key_bytes(&input.prevout);
@@ -4663,7 +4668,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     if run_script_checks {
                         let spent_index = undo.spent.len();
                         block_script_checks.push(ScriptCheck {
-                            tx_index: index,
+                            tx_slot,
                             input_index,
                             spent_index,
                             value: entry.value,
@@ -4919,26 +4924,25 @@ impl<S: KeyValueStore> ChainState<S> {
 
         if run_script_checks && !block_script_checks.is_empty() {
             let script_start = Instant::now();
-            // Precompute ZIP 143 / ZIP 243 transaction digests once per overwintered
-            // transaction so multi-input blocks verify in O(N) instead of O(N^2).
-            let mut tx_has_checks = vec![false; block.transactions.len()];
-            for check in &block_script_checks {
-                tx_has_checks[check.tx_index] = true;
-            }
-            let precomputed: Vec<Option<PrecomputedTransactionData>> = block
-                .transactions
-                .par_iter()
-                .enumerate()
-                .map(|(tx_index, tx)| {
-                    if tx_has_checks[tx_index] && tx.f_overwintered {
-                        PrecomputedTransactionData::new(tx).ok()
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let result = block_script_checks.par_iter().try_for_each(|check| {
-                let tx = &block.transactions[check.tx_index];
+            // Share ZIP 143 / ZIP 243 data across the inputs of each checked transaction.
+            // Small digest batches rarely cover the cost of a separate Rayon dispatch.
+            const PARALLEL_DIGEST_THRESHOLD: usize = 8;
+            let precompute = |&tx_index: &usize| {
+                let tx = &block.transactions[tx_index];
+                if tx.f_overwintered {
+                    PrecomputedTransactionData::new(tx).ok()
+                } else {
+                    None
+                }
+            };
+            let precomputed: Vec<_> = if script_tx_indices.len() < PARALLEL_DIGEST_THRESHOLD {
+                script_tx_indices.iter().map(precompute).collect()
+            } else {
+                script_tx_indices.par_iter().map(precompute).collect()
+            };
+            let verify = |check: &ScriptCheck| {
+                let tx_index = script_tx_indices[check.tx_slot];
+                let tx = &block.transactions[tx_index];
                 let script_sig = &tx.vin[check.input_index].script_sig;
                 let script_pubkey = &undo.spent[check.spent_index].entry.script_pubkey;
                 verify_script_with_precomputed(
@@ -4949,10 +4953,15 @@ impl<S: KeyValueStore> ChainState<S> {
                     check.value,
                     BLOCK_SCRIPT_VERIFY_FLAGS,
                     branch_id,
-                    precomputed[check.tx_index].as_ref(),
+                    precomputed[check.tx_slot].as_ref(),
                 )
-                .map_err(|err| (check.tx_index, check.input_index, err))
-            });
+                .map_err(|err| (tx_index, check.input_index, err))
+            };
+            let result = if let [check] = block_script_checks.as_slice() {
+                verify(check)
+            } else {
+                block_script_checks.par_iter().try_for_each(verify)
+            };
             if let Some(metrics) = flags.metrics.as_ref() {
                 metrics.record_script(script_start.elapsed());
             }
@@ -8503,6 +8512,7 @@ fn fluxnode_benchmark_message(confirm: &FluxnodeConfirmTx) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     mod block_windows;
+    mod script_scheduling;
 
     use super::*;
     use fluxd_consensus::money::COIN;
