@@ -42,10 +42,14 @@ class UpgradeTests(RegtestCase):
             self.assertEqual(self.cli(name, "getbestblockhash"), REGTEST_GENESIS.encode())
             legacy = json.loads(self.cli(name, "gettxoutsetinfo"))
             self.assertEqual(legacy["txouts"], 1)
+            unused = self.cli(name, "getnewaddress").decode()
             self.stop(proc, name)
         responses = {}
         checks = {
             "txindex": ("getrawtransaction", GENESIS_COINBASE, "1"),
+            "addressindex": ("getaddressbalance", unused),
+            "spentindex": ("getspentinfo", GENESIS_COINBASE, "0"),
+            "timestampindex": ("getblockhashes", "4294967295", "0"),
             "blockfilterindex": ("getblockfilter", REGTEST_GENESIS),
         }
         for stage in ("first", "rebuild", "restart"):
@@ -65,10 +69,20 @@ class UpgradeTests(RegtestCase):
                             self.cli(name, *args)
                         self.assertIn(f"{index} unavailable".encode(), error.exception.stderr)
                         continue
+                    if index == "spentindex":
+                        # The index is now available, but genesis has no spend.
+                        with self.assertRaises(subprocess.CalledProcessError) as error:
+                            self.cli(name, *args)
+                        self.assertIn(b"Unable to get spent info", error.exception.stderr)
+                        continue
                     record = json.loads(self.cli(name, *args))
                     if index == "txindex":
                         self.assertEqual(record["txid"], GENESIS_COINBASE)
                         self.assertEqual(record["blockhash"], REGTEST_GENESIS)
+                    elif index == "addressindex":
+                        self.assertEqual(record, {"balance": 0, "received": 0})
+                    elif index == "timestampindex":
+                        self.assertEqual(record, [REGTEST_GENESIS])
                     else:
                         self.assertEqual(len(bytes.fromhex(record["header"])), 32)
                         self.assertTrue(bytes.fromhex(record["filter"]))
@@ -77,6 +91,12 @@ class UpgradeTests(RegtestCase):
                     else:
                         self.assertEqual(record, responses[index])
                 self.stop(proc, name)
+                # Table placement changes on compaction, so do not use an
+                # exact byte count as a proxy for the configured policy.
+                info = self.offline(name, *options, "--db-info")["fjall"]
+                for counter in ("pinned_filter_bytes", "pinned_index_bytes"):
+                    self.assertIs(type(info[counter]), int)
+                    self.assertGreaterEqual(info[counter], 0)
 
     def test_v3_upgrade_and_pinned_snapshot_import(self):
         snapshot = self.root / "legacy.snapshot"

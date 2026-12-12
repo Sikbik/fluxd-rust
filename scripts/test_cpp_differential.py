@@ -86,27 +86,30 @@ class Differential(ReferenceCase):
         self.assertEqual(total_amount_zat(left), total_amount_zat(right))
         return cpp_info, rust_info
 
-    def split_reward(self, cpp, parent, timestamp):
+    def split_reward(self, cpp, parent, height):
         # C++ generate always pays the development address on PoN. Before
         # height 100, regtest permits sharing the 14 FLUX with another payee.
         source = self.cli("rust", "getnewaddress").decode()
         script = bytes.fromhex(json.loads(cpp("validateaddress", source))["scriptPubKey"])
         template = json.loads(self.cli("rust", "getblocktemplate"))
         self.assertEqual(template["previousblockhash"], parent)
-        self.assertEqual(template["height"], 5)
+        self.assertEqual(template["height"], height)
         self.assertFalse(template["transactions"])
         cb = bytes.fromhex(template["coinbasetxn"]["data"])
         self.assertEqual(cb[:5], bytes.fromhex("0100000001"))
         self.assertLess(cb[41], 253)  # One v1 input with a short scriptSig.
         pos = 42 + cb[41] + 4
         coin = 100_000_000
-        self.assertEqual(struct.unpack_from("<Bq", cb, pos), (1, 14 * coin))
+        outputs, amount = struct.unpack_from("<Bq", cb, pos)
+        self.assertEqual(outputs, 1)
+        self.assertEqual(amount, 14 * coin if height == 5 else 1_260_000_000)
         self.assertEqual(len(cb), pos + 10 + cb[pos + 9] + 4)
         self.assertEqual(len(script), 25)
-        reward = (cb[:pos] + struct.pack("<Bq", 2, 12 * coin) + cb[pos + 9:-4]
+        reward = (cb[:pos] + struct.pack("<Bq", 2, amount - 2 * coin) + cb[pos + 9:-4]
                   + struct.pack("<qB", 2 * coin, len(script)) + script + cb[-4:])
         # Use the same on-demand regtest PoN fields as the C++ parent.
         previous = bytes.fromhex(cpp("getblock", parent, "0").decode())
+        timestamp = struct.unpack_from("<I", previous, 100)[0] + 1
         self.assertEqual(previous[144], 64)
         self.assertEqual(previous[209], 1)
         root = sha256d(reward)
@@ -114,8 +117,16 @@ class Differential(ReferenceCase):
                   + bytes.fromhex(template["finalsaplingroothash"])[::-1]
                   + struct.pack("<II", timestamp, int(template["bits"], 16)) + previous[108:209])
         block = (header + b"\x01" + reward).hex()
+        if height == 100:
+            # The same split is disallowed at the payment activation height.
+            for call, reason in ((cpp, b"bad-txns-not-paying-correct-fluxnodes"),
+                                 (lambda *args: self.cli("rust", *args), b"coinbase missing dev fund remainder")):
+                self.assertEqual(call("submitblock", block), reason)
+                self.assertEqual(call("getbestblockhash").decode(), parent)
+            self.assert_snapshot(cpp)
+            return
         self.assertIn(cpp("submitblock", block), (b"", b"null"))
-        self.assertEqual(cpp("getblockcount"), b"5")
+        self.assertEqual(cpp("getblockcount").decode(), str(height))
         self.assertIn(self.cli("rust", "submitblock", block), (b"", b"null"))
         self.assert_snapshot(cpp)
         return source, {"txid": root[::-1].hex(), "vout": 1}
@@ -148,12 +159,56 @@ class Differential(ReferenceCase):
         self.assertEqual(change["address"], source)
         self.assertEqual(change["amount"], Decimal("1.2499"))
         self.assertEqual(change["confirmations"], 1)
-        return tip
+        return tip, txid
+
+    def check_sapling_rpc(self, cpp):
+        def rust(*args):
+            return self.cli("rust", *args)
+
+        for owner in (rust, cpp):
+            address = owner("z_getnewaddress", "sapling").decode()
+            left, right = (json.loads(call("z_validateaddress", address)) for call in (rust, cpp))
+            self.assertTrue(left["isvalid"])
+            for key in ("address", "type", "diversifier", "diversifiedtransmissionkey"):
+                self.assertEqual(left[key], right[key], key)
+            self.assertEqual(left["ismine"], owner is rust)
+            self.assertEqual(right["ismine"], owner is cpp)
+
+        # Decode-only v4 fixture. Each fixed-size field has distinct bytes so
+        # the two RPCs must agree on both field order and byte order.
+        spend = bytes(i % 251 for i in range(384))
+        output = bytes((23 + i) % 251 for i in range(948))
+        raw = (bytes.fromhex("0400008085202f89") + bytes(10) + struct.pack("<q", -123456789)
+               + b"\x01" + spend + b"\x01" + output + b"\x00" + bytes(range(64)))
+        left, right = (json.loads(call("decoderawtransaction", raw.hex()), parse_float=Decimal)
+                       for call in (rust, cpp))
+        self.assertEqual(left["txid"], sha256d(raw)[::-1].hex())
+        for key in ("txid", "vShieldedSpend", "vShieldedOutput", "valueBalance",
+                    "valueBalanceZat", "bindingSig"):
+            self.assertEqual(left[key], right[key], key)
+
+    def check_rebuilt_indexes(self, source, point, payment, tip):
+        # Exercise nonempty records after rebuilding a standard history.
+        indexes = json.loads(self.cli("rust", "getindexinfo"))
+        for name in ("txindex", "spentindex", "addressindex", "timestampindex", "blockfilterindex"):
+            self.assertTrue(indexes[name]["synced"], name)
+            self.assertEqual(indexes[name]["best_block_height"], 106, name)
+        spend = json.loads(self.cli("rust", "getspentinfo", point["txid"], str(point["vout"])))
+        self.assertEqual(spend, {"txid": payment, "index": 0, "height": 106})
+        self.assertEqual(json.loads(self.cli("rust", "getaddressbalance", source)),
+                         {"balance": 124990000, "received": 324990000})
+        hashes = json.loads(self.cli("rust", "getblockhashes", "4294967295", "0"))
+        self.assertEqual(len(hashes), 107)
+        self.assertIn(tip, hashes)
+        tx = json.loads(self.cli("rust", "getrawtransaction", payment, "1"))
+        self.assertEqual(tx["blockhash"], tip)
+        self.assertTrue(bytes.fromhex(json.loads(self.cli("rust", "getblockfilter", tip))["filter"]))
 
     def test_chain_and_reorg(self):
         rust = self.start("rust", "--no-v2transport", "--tx-peers", "0", "--verify-all-scripts", "--regtest-pon")
         reference, cpp = self.start_cpp("reference")
         self.assert_snapshot(cpp)
+        self.check_sapling_rpc(cpp)
         # Regtest Sprout payload bytes 0..63. Each 256-bit key has its own
         # display order in the reference RPC.
         address = ("ztJ1GEq3ss9HyHGpFL7xqGfgjtVQzRLgY8zxw91ngv5QkxCB"
@@ -197,15 +252,18 @@ class Differential(ReferenceCase):
             self.cli("rust", "submitblock", cpp("getblock", block_hash, "0").decode())
         self.assertEqual(self.cli("rust", "getbestblockhash").decode(), replacement[-1])
         self.assert_snapshot(cpp)
-        source, point = self.split_reward(cpp, replacement[-1], base + 40)
+        source, point = self.split_reward(cpp, replacement[-1], 5)
         # Cross the first difficulty window, payment boundary and maturity.
-        extension = json.loads(cpp("generate", "100"))
-        self.assertEqual(len(extension), 100)
-        for height, block_hash in enumerate(extension, 6):
-            raw = cpp("getblock", block_hash, "0").decode()
-            self.assertIn(self.cli("rust", "submitblock", raw), (b"", b"null"), height)
-        self.assertEqual(self.cli("rust", "getbestblockhash").decode(), extension[-1])
-        tip = self.pay_cpp_wallet(cpp, source, point)
+        for first, count in ((6, 94), (100, 6)):
+            extension = json.loads(cpp("generate", str(count)))
+            self.assertEqual(len(extension), count)
+            for height, block_hash in enumerate(extension, first):
+                raw = cpp("getblock", block_hash, "0").decode()
+                self.assertIn(self.cli("rust", "submitblock", raw), (b"", b"null"), height)
+            self.assertEqual(self.cli("rust", "getbestblockhash").decode(), extension[-1])
+            if first == 6:
+                self.split_reward(cpp, extension[-1], 100)
+        tip, payment = self.pay_cpp_wallet(cpp, source, point)
         cpp_info, rust_info = self.assert_snapshot(cpp)
         cpp("stop")
         self.assertEqual(reference.wait(timeout=45), 0)
@@ -219,8 +277,11 @@ class Differential(ReferenceCase):
         peer = f"{HOST}:{self.free_port()}" if os.environ.get("FLUXD_VALIDATOR_BIN") else None
         listen = ["--p2p-addr", peer] if peer else []
         reopened = self.start("rust", *listen, "--regtest-pon", "--verify-all-scripts",
-                              "--no-v2transport", "--tx-peers", "0")
+                              "--no-v2transport", "--tx-peers", "0", "--explorer", "--blockfilterindex",
+                              "--reindex-txindex", "--reindex-addressindex", "--reindex-spentindex",
+                              "--reindex-timestampindex", "--reindex-blockfilterindex")
         self.assertEqual(self.cli("rust", "getbestblockhash").decode(), tip)
+        self.check_rebuilt_indexes(source, point, payment, tip)
         # Keyspace compaction changes allocation at shutdown. Every logical
         # field, including both commitments and the pool balances, must match.
         before = json.loads(rust_info, parse_float=Decimal)

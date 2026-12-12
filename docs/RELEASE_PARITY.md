@@ -8,13 +8,18 @@ Flux v9.1.0, run Clippy and tests without default features, sync a
 validator and spend a Sapling note. Manual **Release parity** runs and independent `v*` tag pushes
 exercise the same checks with a locally built operator.
 
-The regtest comparison follows both daemons through a competing branch,
-a split coinbase before deterministic payments start at height 100 and
-a transparent payment signed in Rust using its local UTXO. Both daemons
-accept the transaction. Rust must remove it from the mempool after mining
-and report the exact change. The C++ wallet must confirm the same transaction
-and amount. A Sprout address also checks key display order. Both ledgers must agree at
-height 106, including an independent read of the stopped C++ database.
+The regtest comparison follows both daemons through a competing branch.
+They must accept a split coinbase at height 5 and reject that split when
+deterministic payments start at height 100. Rust then signs a transparent
+payment using its local UTXO. Both daemons must accept the transaction.
+Rust must remove it from the mempool after mining and report the exact change.
+The C++ wallet must confirm the same transaction and amount. Both ledgers
+must agree at height 106, including an independent read of the stopped C++
+database. Restarting Rust with a selective rebuild checks all five indexes
+against the payment and its chain history.
+
+The comparison also checks Sprout and Sapling address fields, Sapling wallet
+ownership and the decoded fields of a synthetic Sapling v4 transaction.
 The Sapling spend runs separately with real proving parameters. The stock
 v9.1.0 regtest network keeps the Acadia upgrade disabled, so this test
 cannot demonstrate cross-wallet Sapling receipt.
@@ -111,8 +116,8 @@ FLUXD_OLD_BIN_DIR=/path/to/0.4.0 FLUXD_BIN_DIR="$PWD/target/release" \
 ```
 
 The drill checks that old indexes stay unavailable until a rebuild. It queries
-the genesis transaction and compact filter before the rebuild, after the
-rebuild and after a restart. It resumes a pending V3 state verification and
+all five indexes before the rebuild, after the rebuild and after a restart.
+It also checks the offline database counters, resumes a pending V3 state verification and
 imports the same legacy snapshot with both the file checksum and the old
 state commitment pinned. These checks use regtest genesis. A historical
 database also needs a separate replay.
