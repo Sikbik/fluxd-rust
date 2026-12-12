@@ -214,8 +214,10 @@ more than 16 MiB of retained memtables. It defers work while a snapshot, write b
 is active. This preserves the configured read cache and sync budgets. The threshold controls
 when to try a flush and does not cap the memory used by the process.
 
-New UTXO, header index and height index keyspaces keep their filter and index
-blocks resident. This avoids repeated reads of large lookup tables on machines
+New UTXO, header index and height index keyspaces keep unpartitioned filter
+and index blocks resident. Deeper levels can split large tables into smaller
+pieces, keeping the top-level indexes resident and fetching pieces through
+the read cache. This avoids repeated reads of large lookup tables on machines
 with many CPU cores, especially with a small read cache. This metadata consumes
 memory outside `--db-cache-mb` and grows with the database. Existing keyspaces
 keep their original settings when reopened. Upgrading requires no rebuild.

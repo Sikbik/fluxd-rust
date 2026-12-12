@@ -236,8 +236,9 @@ impl FjallOptions {
             Column::Utxo | Column::HeaderIndex | Column::HeightIndex
         ) {
             // A full filter or index can exceed one cache shard and be reread on
-            // each lookup. Keep metadata for the three hot lookup paths resident.
-            // Fjall keeps the original policy when reopening an existing keyspace.
+            // each lookup. Pin full blocks for the three hot lookup paths. Deeper
+            // levels still use Fjall's partitioning policy and cache small pieces.
+            // Existing keyspaces retain their original policy.
             options
                 .filter_block_pinning_policy(PinningPolicy::all(true))
                 .index_block_pinning_policy(PinningPolicy::all(true))
@@ -699,14 +700,29 @@ fn map_err(err: fjall::Error) -> StoreError {
 mod tests {
     use super::*;
 
-    fn temp_store_dir(tag: &str) -> std::path::PathBuf {
+    struct TestDir(std::path::PathBuf);
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_store_dir(tag: &str) -> TestDir {
         let mut dir = std::env::temp_dir();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
         dir.push(format!("fluxd_fjall_{tag}_{}_{nanos}", std::process::id()));
-        dir
+        std::fs::create_dir(&dir).expect("create test directory exclusively");
+        TestDir(dir)
     }
 
     #[test]
@@ -767,7 +783,7 @@ mod tests {
 
             // Exercise real tables on disk, including one created after upgrading.
             // Legacy pinning depends on the table level, which compaction can change.
-            for upgraded in [false, true] {
+            for pass in 0..3 {
                 let store = FjallStore::open(&dir).unwrap();
                 let snapshot = store.telemetry_snapshot();
                 let mut filters = 0;
@@ -795,7 +811,13 @@ mod tests {
                         assert_eq!(snapshot.height_index_segments, ks.table_count() as u64);
                         assert_eq!(snapshot.height_index_sealed_memtables, 0);
                     }
-                    if !legacy {
+                    if pass == 2 {
+                        // The final level uses partitioned tables. Fjall counts
+                        // the top-level block index, but no full Bloom filter.
+                        assert_eq!(ks.tree.level_table_count(0), Some(0));
+                        assert_eq!(ks.tree.pinned_filter_size(), 0);
+                        assert!(ks.tree.pinned_block_index_size() > 0);
+                    } else if !legacy {
                         assert!(ks.tree.pinned_filter_size() > 0);
                         assert!(ks.tree.pinned_block_index_size() > 0);
                     }
@@ -805,17 +827,19 @@ mod tests {
                     );
                     assert_eq!(
                         store.get(column, b"next").unwrap(),
-                        upgraded.then(|| b"later".to_vec())
+                        (pass > 0).then(|| b"later".to_vec())
                     );
-                    if !upgraded {
+                    if pass == 0 {
                         store.put(column, b"next", b"later").unwrap();
                         ks.rotate_memtable_and_wait().unwrap();
+                    } else if pass == 1 {
+                        // Reopen once more after rewriting tables in a lower level.
+                        ks.major_compact().unwrap();
                     }
                 }
                 assert_eq!(snapshot.pinned_filter_bytes, filters);
                 assert_eq!(snapshot.pinned_index_bytes, indexes);
             }
-            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -928,7 +952,6 @@ mod tests {
             );
         }
         drop(reopened);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -953,7 +976,6 @@ mod tests {
             store.sync().unwrap();
             assert_eq!(store.telemetry_snapshot().flushes_completed, expected + 1);
             drop(store);
-            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -983,7 +1005,6 @@ mod tests {
         assert_eq!(store.column_written_bytes[idx].load(Ordering::Relaxed), 0);
 
         drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1048,6 +1069,5 @@ mod tests {
         );
 
         drop(store);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
