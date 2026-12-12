@@ -5075,13 +5075,6 @@ fn rpc_dumpprivkey(
     }
 }
 
-fn sibling_backup_path(base: &Path, suffix: &str) -> PathBuf {
-    let mut os = base.as_os_str().to_os_string();
-    os.push(".");
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
 fn validate_export_basename(raw: &str, field_name: &str) -> Result<String, RpcError> {
     if raw.is_empty() || raw != raw.trim() {
         return Err(RpcError::new(
@@ -5150,61 +5143,7 @@ fn validate_confined_export_dir(dir: &Path, label: &str) -> Result<PathBuf, RpcE
     })
 }
 
-fn ensure_default_backups_dir(data_dir: &Path) -> Result<PathBuf, RpcError> {
-    let backups_dir = data_dir.join("backups");
-    match std::fs::symlink_metadata(&backups_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(RpcError::new(
-                    RPC_INVALID_PARAMETER,
-                    format!(
-                        "default backup directory '{}' must be a real directory (not a symlink)",
-                        backups_dir.display()
-                    ),
-                ));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&backups_dir).map_err(|e| {
-                RpcError::new(
-                    RPC_INTERNAL_ERROR,
-                    format!(
-                        "failed to create backup directory '{}': {e}",
-                        backups_dir.display()
-                    ),
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&backups_dir, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        Err(err) => {
-            return Err(RpcError::new(
-                RPC_INTERNAL_ERROR,
-                format!(
-                    "failed to inspect backup directory '{}': {err}",
-                    backups_dir.display()
-                ),
-            ));
-        }
-    }
-    std::fs::canonicalize(&backups_dir).map_err(|err| {
-        RpcError::new(
-            RPC_INTERNAL_ERROR,
-            format!(
-                "failed to resolve backup directory '{}': {err}",
-                backups_dir.display()
-            ),
-        )
-    })
-}
-
-/// Atomically backs up `wallet.dat` alongside `coin_control.json`, vault sidecars, and
-/// `pq_vault.json.bak.*` under the strict global lock order (`pq_vault_lock -> ssp_vault_lock -> wallet`).
-/// Shared between `rpc_backupwallet` and the TUI backup modal (L6).
+/// Capture a single consistent recovery bundle for RPC, CLI and both TUI entry points.
 pub(crate) fn backup_wallet_with_sidecars(
     wallet: &Mutex<Wallet>,
     destination: &str,
@@ -5223,148 +5162,10 @@ pub(crate) fn backup_wallet_with_sidecars(
         .lock()
         .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
 
-    let data_dir = guard.data_dir();
-    let target_dir = match export_dir {
-        Some(dir) => validate_confined_export_dir(dir, "export")?,
-        None => ensure_default_backups_dir(&data_dir)?,
-    };
-    let resolved = target_dir.join(&basename);
-    if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
-        if meta.file_type().is_symlink() {
-            return Err(RpcError::new(
-                RPC_INVALID_PARAMETER,
-                format!(
-                    "backup destination {} must not be a symlink",
-                    resolved.display()
-                ),
-            ));
-        }
-        return Err(RpcError::new(
-            RPC_INVALID_PARAMETER,
-            format!(
-                "refusing to overwrite existing backup {}",
-                resolved.display()
-            ),
-        ));
-    }
-
-    // Prepare atomic 0600 sibling backups for coin control, vault state files, and PQ vault
-    // rotation backups present beside wallet.dat, preserving their on-disk representation verbatim.
-    let mut sibling_sources: Vec<(PathBuf, String)> = Vec::new();
-    for file_name in [
-        crate::coin_control::COIN_CONTROL_FILE_NAME,
-        crate::pq_timelock::PQ_TIMELOCK_VAULTS_FILE_NAME,
-        crate::pq_vault::PQ_VAULT_FILE_NAME,
-        crate::ssp::SSP_VAULT_FILE_NAME,
-    ] {
-        let src = data_dir.join(file_name);
-        if let Ok(meta) = std::fs::symlink_metadata(&src) {
-            if !meta.file_type().is_symlink() && meta.is_file() {
-                sibling_sources.push((src, file_name.to_string()));
-            }
-        }
-    }
-    let pq_backups = crate::pq_vault::pq_vault_backup_paths(&data_dir).map_err(|err| {
-        RpcError::new(
-            RPC_INTERNAL_ERROR,
-            format!("failed to enumerate PQ vault backups: {err}"),
-        )
-    })?;
-    for bak_path in pq_backups {
-        if let Some(name) = bak_path.file_name().and_then(|n| n.to_str()) {
-            sibling_sources.push((bak_path.clone(), name.to_string()));
-        }
-    }
-
-    let mut staged_siblings: Vec<crate::wallet::StagedPrivateFile> = Vec::new();
-    for (src, file_name) in sibling_sources {
-        let dst = sibling_backup_path(&resolved, &file_name);
-        if let Ok(meta) = std::fs::symlink_metadata(&dst) {
-            if meta.file_type().is_symlink() {
-                return Err(RpcError::new(
-                    RPC_INVALID_PARAMETER,
-                    format!("backup destination {} must not be a symlink", dst.display()),
-                ));
-            }
-            return Err(RpcError::new(
-                RPC_INVALID_PARAMETER,
-                format!(
-                    "refusing to overwrite existing sibling backup {}",
-                    dst.display()
-                ),
-            ));
-        }
-        let src_canonical = std::fs::canonicalize(&src).map_err(|err| {
-            RpcError::new(
-                RPC_INTERNAL_ERROR,
-                format!("failed to resolve {}: {err}", src.display()),
-            )
-        })?;
-        let dst_parent = dst
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if dst_parent.exists() {
-            if let (Ok(canon_parent), Some(fname)) =
-                (std::fs::canonicalize(dst_parent), dst.file_name())
-            {
-                if canon_parent.join(fname) == src_canonical {
-                    return Err(RpcError::new(
-                        RPC_INVALID_PARAMETER,
-                        format!(
-                            "sibling backup destination must differ from {}",
-                            src.display()
-                        ),
-                    ));
-                }
-            }
-        }
-        let bytes = zeroize::Zeroizing::new(std::fs::read(&src_canonical).map_err(|err| {
-            RpcError::new(
-                RPC_INTERNAL_ERROR,
-                format!("failed to read {} for backup: {err}", src.display()),
-            )
-        })?);
-        let staged = crate::wallet::StagedPrivateFile::stage(&dst, &bytes).map_err(|err| {
-            RpcError::new(
-                RPC_INTERNAL_ERROR,
-                format!("failed to stage sibling backup {}: {err}", dst.display()),
-            )
-        })?;
-        staged_siblings.push(staged);
-    }
-
-    // Write wallet.dat backup first; if it fails, all staged sibling temp files drop and clean up.
+    let target_dir = crate::wallet::recovery::backups_dir(&guard.data_dir(), export_dir)
+        .map_err(map_wallet_error)?;
+    let resolved = target_dir.join(basename);
     guard.backup_to(&resolved).map_err(map_wallet_error)?;
-
-    // Commit all staged sibling backups atomically; rollback and surface any rollback errors.
-    let mut committed = Vec::with_capacity(staged_siblings.len());
-    for staged in staged_siblings {
-        match staged.commit() {
-            Ok(done) => committed.push(done),
-            Err(err) => {
-                let mut rollback_errors = Vec::new();
-                for prev in committed {
-                    if let Err(rb_err) = prev.rollback() {
-                        rollback_errors.push(rb_err.to_string());
-                    }
-                }
-                if let Err(rm_err) = std::fs::remove_file(&resolved) {
-                    rollback_errors.push(format!("remove {}: {rm_err}", resolved.display()));
-                }
-                let detail = if rollback_errors.is_empty() {
-                    format!("failed to commit sibling vault backup: {err}")
-                } else {
-                    format!(
-                        "failed to commit sibling vault backup: {err} (rollback errors: {})",
-                        rollback_errors.join("; ")
-                    )
-                };
-                return Err(RpcError::new(RPC_INTERNAL_ERROR, detail));
-            }
-        }
-    }
-
     Ok(resolved)
 }
 
@@ -5376,7 +5177,7 @@ fn rpc_backupwallet(
     if params.len() != 1 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "backupwallet expects 1 parameter",
+            "backupwallet expects a new bundle directory name in backups/ or --export-dir",
         ));
     }
     let destination = params[0]
@@ -37509,8 +37310,9 @@ mod tests {
 
         let original =
             std::fs::read(data_dir.join(crate::wallet::WALLET_FILE_NAME)).expect("read wallet.dat");
-        let backup = std::fs::read(&backup_path).expect("read backup");
-        assert_eq!(backup, original);
+        let backup =
+            std::fs::read(backup_path.join(crate::wallet::WALLET_FILE_NAME)).expect("read backup");
+        assert!(backup == original);
     }
 
     #[test]
@@ -47544,7 +47346,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn backupwallet_backs_up_sibling_vault_files_and_preserves_encryption() {
+    fn backupwallet_restores_vault_files_and_preserves_encryption() {
         let (chainstate, mut params, data_dir) = super::tests::setup_regtest_chainstate();
         for upgrade in &mut params.consensus.upgrades {
             upgrade.activation_height = 0;
@@ -47552,7 +47354,7 @@ mod hardening_tests {
         let wallet = Mutex::new(Wallet::load_or_create(&data_dir, params.network).expect("wallet"));
 
         // Create PQ timelock vault, PQ hash vault, and SSP vault state in data_dir.
-        let _ = rpc_createpqinheritancevault(
+        let original = rpc_createpqinheritancevault(
             &chainstate,
             &wallet,
             vec![json!(1_000), Value::Null, Value::Null, json!("backup-tl")],
@@ -47569,7 +47371,7 @@ mod hardening_tests {
         assert!(pq_path.exists());
         assert!(ssp_path.exists());
 
-        // 1. Plaintext backup writes wallet.bak AND all sibling vault backups atomically with 0600!
+        // 1. All vault files are in the same owner-only bundle.
         let backup_dir = super::tests::temp_data_dir("fluxd-wallet-sibling-backup");
         fs::create_dir_all(&backup_dir).unwrap();
         let backup_1 = backup_dir.join("wallet1.bak");
@@ -47582,9 +47384,9 @@ mod hardening_tests {
             (&pq_path, crate::pq_vault::PQ_VAULT_FILE_NAME),
             (&ssp_path, crate::ssp::SSP_VAULT_FILE_NAME),
         ] {
-            let dst = sibling_backup_path(&backup_1, suffix);
+            let dst = backup_1.join(suffix);
             assert!(dst.exists(), "expected sibling backup {}", dst.display());
-            assert_eq!(fs::read(&dst).unwrap(), fs::read(src).unwrap());
+            assert!(fs::read(&dst).unwrap() == fs::read(src).unwrap());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -47593,7 +47395,7 @@ mod hardening_tests {
             }
         }
 
-        // Refuses overwrite if backup or sibling already exists.
+        // Refuses to overwrite the existing bundle.
         assert!(rpc_backupwallet(&wallet, vec![json!("wallet1.bak")], Some(&backup_dir)).is_err());
 
         // 2. Encrypt wallet -> seals vault secrets at rest; second backup preserves encrypted state!
@@ -47608,13 +47410,27 @@ mod hardening_tests {
         let backup_2 = backup_dir.join("wallet2.bak");
         rpc_backupwallet(&wallet, vec![json!("wallet2.bak")], Some(&backup_dir))
             .expect("backupwallet encrypted");
-        let backed_tl = fs::read_to_string(sibling_backup_path(
-            &backup_2,
-            crate::pq_timelock::PQ_TIMELOCK_VAULTS_FILE_NAME,
-        ))
-        .unwrap();
-        assert_eq!(backed_tl, sealed_tl);
+        let backed_tl =
+            fs::read_to_string(backup_2.join(crate::pq_timelock::PQ_TIMELOCK_VAULTS_FILE_NAME))
+                .unwrap();
+        assert!(backed_tl == sealed_tl);
         assert!(backed_tl.contains("enc:v1:"));
+
+        let clean = tempfile::tempdir().unwrap();
+        let dest = clean.path().join("restored");
+        crate::wallet::recovery::restore(&backup_2, &dest, params.network).unwrap();
+        let mut restored = Wallet::load_or_create(&dest, params.network).unwrap();
+        restored
+            .walletpassphrase("backup-vault-passphrase-1", 60)
+            .unwrap();
+        assert!(restored.integrity_alert().is_none());
+        let timelocks =
+            crate::pq_timelock::PqTimelockVaultStore::load_or_create_with_wallet(&dest, &restored)
+                .unwrap();
+        let owner = &timelocks.vaults[0];
+        assert!(owner.immediate_privkey_wif.is_some());
+        assert!(owner.immediate_preimage_hex.as_deref() == original["ownerPreimage"].as_str());
+        assert!(Some(owner.address.as_str()) == original["address"].as_str());
 
         let _ = fs::remove_dir_all(&backup_dir);
         let _ = fs::remove_dir_all(&data_dir);
@@ -49901,7 +49717,7 @@ mod hardening_tests {
         let bak_target = bak_dir.join("wallet-full.bak");
         rpc_backupwallet(&wallet, vec![json!("wallet-full.bak")], Some(&bak_dir))
             .expect("backupwallet with coin_control and pq backups");
-        let cc_bak = sibling_backup_path(&bak_target, crate::coin_control::COIN_CONTROL_FILE_NAME);
+        let cc_bak = bak_target.join(crate::coin_control::COIN_CONTROL_FILE_NAME);
         assert!(cc_bak.exists(), "coin_control.json sibling backup missing");
         assert_eq!(
             fs::read(&cc_bak).unwrap(),
@@ -49909,13 +49725,13 @@ mod hardening_tests {
         );
         for src_bak in &pq_baks {
             let name = src_bak.file_name().unwrap().to_str().unwrap();
-            let dst_bak = sibling_backup_path(&bak_target, name);
+            let dst_bak = bak_target.join(name);
             assert!(
                 dst_bak.exists(),
                 "pq backup sibling {} missing",
                 dst_bak.display()
             );
-            assert_eq!(fs::read(&dst_bak).unwrap(), fs::read(src_bak).unwrap());
+            assert!(fs::read(&dst_bak).unwrap() == fs::read(src_bak).unwrap());
         }
 
         // 5. C-L11: importwallet & z_importwallet reject non-regular files and >64 MiB files.
@@ -50001,7 +49817,7 @@ mod hardening_tests {
         assert!(rpc_backupwallet(&wallet, vec![json!("/tmp/abs.bak")], None).is_err());
         assert!(rpc_backupwallet(&wallet, vec![json!("wallet.bak")], None).is_ok());
         assert!(
-            data_dir.join("backups").join("wallet.bak").is_file(),
+            data_dir.join("backups/wallet.bak/COMPLETE").is_file(),
             "backupwallet without export_dir must confine backup inside <data_dir>/backups"
         );
         // Refuses overwriting an existing backup file.

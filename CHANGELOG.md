@@ -6,6 +6,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 
 ### Changed
 
+- backupwallet and the terminal now create a recovery directory with a manifest, a completion marker and wallet sidecars. Update backup scripts to copy the entire directory. Use wallet restore-bundle to restore into a new data directory.
 - The database upgrades from schema 2 to 3 in place. Back up the data directory first. Older binaries cannot read schema 3.
 - New snapshots use format 2 and state commitment V4. Existing format 1 snapshots and in-progress V3 background checks remain supported.
 

@@ -4593,35 +4593,29 @@ fn setup_backup_wallet(state: &mut TuiState, wallet_ops: Option<&InProcessWallet
     let Some(setup) = state.setup.as_mut() else {
         return;
     };
-    let target_dir = setup.data_dir.clone();
-    let backup_path = target_dir.join(format!(
-        "{}.bak.{}",
-        crate::wallet::WALLET_FILE_NAME,
-        unix_seconds()
-    ));
-    if target_dir == setup.active_data_dir {
+    if is_remote {
+        setup.status = Some(wallet_ops_unavailable(true));
+        return;
+    }
+    let result = if setup.data_dir == setup.active_data_dir {
         let Some(ops) = wallet_ops else {
-            setup.status = Some(wallet_ops_unavailable(is_remote));
+            setup.status = Some(wallet_ops_unavailable(false));
             return;
         };
-        setup.status = Some(match ops.wallet.lock() {
-            Ok(mut guard) => match guard.backup_to(&backup_path) {
-                Ok(()) => format!("Wallet backup saved to {}", backup_path.display()),
-                Err(err) => format!("Backup failed: {err}"),
-            },
-            Err(_) => "Wallet lock poisoned".to_string(),
-        });
+        let name = format!("wallet-backup-{}.bundle", unix_seconds());
+        crate::rpc::backup_wallet_with_sidecars(ops.wallet, &name, None)
+            .map_err(|err| err.message().to_owned())
     } else {
-        let source = target_dir.join(crate::wallet::WALLET_FILE_NAME);
-        if !source.exists() {
-            setup.status = Some("wallet.dat not found in selected data dir".to_string());
-            return;
-        }
-        setup.status = Some(match fs::copy(&source, &backup_path) {
-            Ok(_) => format!("Wallet backup saved to {}", backup_path.display()),
-            Err(err) => format!("Backup failed: {err}"),
-        });
-    }
+        crate::wallet::recovery::backup_inactive(&setup.data_dir, setup.network)
+            .map_err(|err| err.to_string())
+    };
+    setup.status = Some(match result {
+        Ok(path) => format!(
+            "Saved wallet bundle to backups/{}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        Err(err) => format!("Backup failed: {err}"),
+    });
 }
 
 fn tui_wallet_new_transparent(
@@ -6825,13 +6819,12 @@ fn submit_wallet_encrypt(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             state.wallet_force_refresh = true;
             if !unencrypted_pre_restore.is_empty() {
                 state.wallet_status = Some(format!(
-                    "Note: {} unencrypted pre-restore backup(s) remain in backups/ ({}); remove them if no longer needed.",
-                    unencrypted_pre_restore.len(),
-                    unencrypted_pre_restore.join(", ")
+                    "{} unencrypted backup file(s) remain in backups/. Move them to secure offline storage.",
+                    unencrypted_pre_restore.len()
                 ));
                 state.toast(
                     ToastTone::Warning,
-                    "Wallet encrypted (unencrypted pre-restore backup(s) remain in backups/)",
+                    "Wallet encrypted (plaintext backup files remain in backups/)",
                 );
             } else {
                 state.toast(
@@ -7210,11 +7203,10 @@ fn submit_hd_restore(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
 
 fn open_backup_file_modal(state: &mut TuiState) {
     if state.is_remote {
-        state.wallet_status =
-            Some("Remote attach mode: wallet.dat backup requires local TUI.".to_string());
+        state.wallet_status = Some("Wallet bundles require a local TUI.".to_string());
         return;
     }
-    state.hd_backup_form.filename = format!("wallet-backup-{}.dat", unix_seconds());
+    state.hd_backup_form.filename = format!("wallet-backup-{}.bundle", unix_seconds());
     state.wallet_status = None;
     state.wallet_modal = Some(WalletModal::BackupFile);
 }
@@ -7230,15 +7222,13 @@ fn submit_wallet_backup(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
             Some("Enter a plain filename (no slashes or '..'); saved inside backups/.".to_string());
         return;
     }
-    // L6: Share the exact RPC backup path so coin_control.json, PQ/SSP/timelock sidecars, and
-    // pq_vault.json.bak.* files are backed up atomically alongside wallet.dat.
     match crate::rpc::backup_wallet_with_sidecars(ops.wallet, &name, None) {
-        Ok(resolved) => {
+        Ok(_) => {
             state.hd_backup_form.filename.clear();
             state.wallet_modal = None;
             state.toast(
                 ToastTone::Success,
-                format!("Saved 0600 backup (+ sidecars) to {}", resolved.display()),
+                format!("Saved wallet bundle to backups/{name}"),
             );
         }
         Err(err) => {
@@ -24506,11 +24496,11 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
 }
 
 fn draw_wallet_backup_file_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
-    let (width, height) = modal_dimensions(frame.area(), 80, 12);
+    let (width, height) = modal_dimensions(frame.area(), 84, 14);
     let inner = begin_modal(
         frame,
         state,
-        "Backup wallet.dat + Vault Sidecars (0600 Atomic Copy)",
+        "Back up wallet and vaults",
         th().brand,
         width,
         height,
@@ -24524,7 +24514,17 @@ fn draw_wallet_backup_file_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let filename = state.hd_backup_form.filename.clone();
     let mut stack = RowStack::new(areas.body);
     stack.push(modal_note(
-        "Writes atomic 0600 backup copies of wallet.dat, coin_control.json, and vault sidecars inside backups/.",
+        "Saves wallet, vaults, FluxNodes, coin control and history in backups/.",
+        body_w,
+        style_text(),
+    ));
+    stack.push(modal_note(
+        "Keep the whole folder private. Older files may contain plaintext keys.",
+        body_w,
+        style_text(),
+    ));
+    stack.push(modal_note(
+        "Run fluxd-rust wallet restore-bundle --help for offline recovery.",
         body_w,
         style_text(),
     ));
@@ -24532,11 +24532,11 @@ fn draw_wallet_backup_file_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     push_form_field(
         &mut stack,
         state,
-        "Filename",
+        "Bundle directory name",
         &filename,
         true,
         0,
-        "wallet-backup.dat",
+        "wallet-backup.bundle",
     );
     stack.render(frame, style_surface());
     draw_modal_status(frame, state, areas.status);
@@ -27281,6 +27281,65 @@ mod tests {
     }
 
     // --- retained behavior ---------------------------------------------------------------------
+
+    #[test]
+    fn wallet_recovery_modal_and_both_setup_paths_create_restorable_bundles() {
+        let root = tempfile::tempdir().unwrap();
+        let active = root.path().join("active");
+        let inactive = root.path().join("inactive");
+        fs::create_dir(&active).unwrap();
+        fs::create_dir(&inactive).unwrap();
+        let network = Network::Regtest;
+        let env = TestWalletEnv::new(&active, network);
+        let mut state = TuiState::new();
+        state.network = network;
+        let mut wizard = bare_wizard(active.clone(), RunProfile::Default, 0);
+        wizard.network = network;
+        state.setup = Some(wizard);
+        let ops = env.ops();
+        let active_addr = env
+            .wallet
+            .lock()
+            .unwrap()
+            .generate_new_address(true)
+            .unwrap();
+        let mut other = Wallet::load_or_create(&inactive, network).unwrap();
+        let other_addr = other.generate_new_address(true).unwrap();
+        drop(other);
+        let history = "ssp_vault.json.bak.1";
+        fs::write(active.join(history), b"active").unwrap();
+        fs::write(inactive.join(history), b"inactive").unwrap();
+
+        open_backup_file_modal(&mut state);
+        assert!(state.hd_backup_form.filename.ends_with(".bundle"));
+        state.hd_backup_form.filename = "modal".into();
+        submit_wallet_backup(&mut state, Some(&ops));
+        assert!(state.wallet_modal.is_none());
+        setup_backup_wallet(&mut state, Some(&ops));
+        state.setup.as_mut().unwrap().data_dir = inactive.clone();
+        let lock = crate::lock_data_dir(&inactive).unwrap();
+        setup_backup_wallet(&mut state, Some(&ops));
+        assert!(!inactive.join("backups").exists());
+        drop(lock);
+        setup_backup_wallet(&mut state, Some(&ops));
+
+        for (dir, count, addr) in [(&active, 2, active_addr), (&inactive, 1, other_addr)] {
+            let bundles = fs::read_dir(dir.join("backups")).unwrap();
+            let mut found = 0;
+            for entry in bundles {
+                let bundle = entry.unwrap().path();
+                let dest = dir.join(format!("restored-{found}"));
+                crate::wallet::recovery::restore(&bundle, &dest, network).unwrap();
+                let wallet = Wallet::load_or_create(&dest, network).unwrap();
+                assert_eq!(wallet.default_address().unwrap().as_ref(), Some(&addr));
+                assert!(
+                    fs::read(dest.join(history)).unwrap() == fs::read(dir.join(history)).unwrap()
+                );
+                found += 1;
+            }
+            assert_eq!(found, count);
+        }
+    }
 
     #[test]
     fn setup_create_new_dataset_writes_starter_config() {

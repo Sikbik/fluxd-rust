@@ -238,12 +238,7 @@ fn security(state: &mut TuiState, area: Rect) -> Vec<Line<'static>> {
             WalletOpenHdSeed,
             tone_if(backup_due, PillTone::Warning),
         );
-        row.pill(
-            state,
-            if w >= 49 { "W Backup .dat" } else { "W Backup" },
-            WalletOpenBackupFile,
-            PillTone::Normal,
-        );
+        row.pill(state, "W Backup", WalletOpenBackupFile, PillTone::Normal);
         row.pill(state, "R Restore", WalletOpenHdRestore, PillTone::Normal);
         lines.resize(area.height.saturating_sub(1) as usize, Line::raw(""));
         lines.push(row.line());

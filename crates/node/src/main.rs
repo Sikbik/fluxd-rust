@@ -2538,7 +2538,28 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             println!("fluxd-rust {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        CliAction::Simple(cmd) => cli::run_simple_command(cmd),
+        CliAction::Simple(cli::SimpleCommand::Wallet {
+            opts,
+            subcommand,
+            args,
+        }) if subcommand.eq_ignore_ascii_case("restore-bundle") => {
+            wallet::recovery::restore_cli(&opts, &args)
+        }
+        CliAction::Simple(cmd) => {
+            let wallet_note = match &cmd {
+                cli::SimpleCommand::Wallet { subcommand, .. } => match subcommand.as_str() {
+                    "help" | "-h" | "--help" => Some(wallet::recovery::HELP),
+                    "backup" => Some(wallet::recovery::BACKUP_NOTE),
+                    _ => None,
+                },
+                _ => None,
+            };
+            cli::run_simple_command(cmd)?;
+            if let Some(note) = wallet_note {
+                println!("{note}");
+            }
+            Ok(())
+        }
         CliAction::SnapshotInspect(path) => {
             let file = fs::File::open(&path)
                 .map_err(|err| format!("failed to open snapshot {}: {err}", path.display()))?;
@@ -16844,6 +16865,7 @@ fn usage() -> String {
         "  snapshot serve           Accept one local authenticated loadtxoutset before first startup",
         "  snapshot import <file> --expected-checksum <sha256> [--background-verify] [--assumeutxo-checkpoint <spec>] [--allow-unverified-snapshot]  Import a snapshot into an empty DB",
         "  snapshot inspect <file>  Inspect snapshot header metadata without modifying DB",
+        wallet::recovery::HELP,
         "",
         "Options:",
         "  --help, -h  Print this help and exit",
