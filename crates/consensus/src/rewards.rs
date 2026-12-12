@@ -134,7 +134,7 @@ pub fn fluxnode_collateral_matches_tier(
 }
 
 pub fn min_dev_fund_amount(height: i32, params: &ConsensusParams) -> Amount {
-    if !network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon) {
+    if !params.pon_blocks_active(height) {
         return 0;
     }
     let block_value = block_subsidy(height, params);

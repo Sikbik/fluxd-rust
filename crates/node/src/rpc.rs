@@ -37,9 +37,7 @@ use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::state::{ChainState, ChainStateError};
 use fluxd_chainstate::validation::ValidationFlags;
 use fluxd_consensus::constants::{
-    COINBASE_MATURITY, FLUXNODE_DOS_REMOVE_AMOUNT, FLUXNODE_DOS_REMOVE_AMOUNT_V2,
-    FLUXNODE_START_TX_EXPIRATION_HEIGHT, FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2, MAX_BLOCK_SIGOPS,
-    MAX_BLOCK_SIZE, PROTOCOL_VERSION,
+    COINBASE_MATURITY, MAX_BLOCK_SIGOPS, MAX_BLOCK_SIZE, PROTOCOL_VERSION,
 };
 use fluxd_consensus::money::{money_range, COIN, MAX_MONEY};
 use fluxd_consensus::params::{hash256_from_hex, ChainParams, Network};
@@ -25091,21 +25089,8 @@ fn rpc_listfluxnodeconf<S: fluxd_storage::KeyValueStore>(
     }
 
     let best_height = best_block_height(chainstate)?;
-    let pon_active = network_upgrade_active(
-        best_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
-    let expiration = if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    };
-    let dos_remove = if pon_active {
-        FLUXNODE_DOS_REMOVE_AMOUNT_V2
-    } else {
-        FLUXNODE_DOS_REMOVE_AMOUNT
-    };
+    let (expiration, dos_remove) =
+        crate::fluxnode_manager::status_windows(chain_params, best_height);
 
     let mut records_by_outpoint: HashMap<OutPoint, FluxnodeRecord> = HashMap::new();
     for record in chainstate.fluxnode_records().map_err(map_internal)? {
@@ -25868,21 +25853,8 @@ fn rpc_startdeterministicfluxnode<S: fluxd_storage::KeyValueStore>(
     );
 
     let best_height = best_block_height(chainstate)?;
-    let pon_active = network_upgrade_active(
-        best_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
-    let expiration = if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    };
-    let dos_remove = if pon_active {
-        FLUXNODE_DOS_REMOVE_AMOUNT_V2
-    } else {
-        FLUXNODE_DOS_REMOVE_AMOUNT
-    };
+    let (expiration, dos_remove) =
+        crate::fluxnode_manager::status_windows(chain_params, best_height);
 
     let record = chainstate
         .fluxnode_records()
@@ -26087,21 +26059,8 @@ fn rpc_startfluxnode<S: fluxd_storage::KeyValueStore>(
     let mut detail = Vec::new();
 
     let best_height = best_block_height(chainstate)?;
-    let pon_active = network_upgrade_active(
-        best_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
-    let expiration = if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    };
-    let dos_remove = if pon_active {
-        FLUXNODE_DOS_REMOVE_AMOUNT_V2
-    } else {
-        FLUXNODE_DOS_REMOVE_AMOUNT
-    };
+    let (expiration, dos_remove) =
+        crate::fluxnode_manager::status_windows(chain_params, best_height);
 
     for entry in targets {
         let mut obj = serde_json::Map::new();
@@ -26515,11 +26474,7 @@ fn rpc_createp2shstarttx<S: fluxd_storage::KeyValueStore>(
 
     let best_height = best_block_height(chainstate)?;
     let next_height = best_height.saturating_add(1);
-    let pon_active = network_upgrade_active(
-        next_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
+    let pon_active = chain_params.consensus.pon_blocks_active(next_height);
 
     let using_delegates = pon_active && !delegates.is_empty();
     let flux_tx_version = if pon_active {
@@ -26872,21 +26827,8 @@ fn rpc_startfluxnodewithdelegates<S: fluxd_storage::KeyValueStore>(
     }
 
     let best_height = best_block_height(chainstate)?;
-    let pon_active = network_upgrade_active(
-        best_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
-    let expiration = if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    };
-    let dos_remove = if pon_active {
-        FLUXNODE_DOS_REMOVE_AMOUNT_V2
-    } else {
-        FLUXNODE_DOS_REMOVE_AMOUNT
-    };
+    let (expiration, dos_remove) =
+        crate::fluxnode_manager::status_windows(chain_params, best_height);
     if let Some(record) = chainstate
         .fluxnode_record(&entry.collateral)
         .map_err(map_internal)?
@@ -27226,21 +27168,8 @@ fn rpc_startfluxnodeasdelegate<S: fluxd_storage::KeyValueStore>(
     }
 
     let best_height = best_block_height(chainstate)?;
-    let pon_active = network_upgrade_active(
-        best_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
-    let expiration = if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    };
-    let dos_remove = if pon_active {
-        FLUXNODE_DOS_REMOVE_AMOUNT_V2
-    } else {
-        FLUXNODE_DOS_REMOVE_AMOUNT
-    };
+    let (expiration, dos_remove) =
+        crate::fluxnode_manager::status_windows(chain_params, best_height);
 
     let record = chainstate
         .fluxnode_record(&outpoint)
@@ -27493,21 +27422,8 @@ fn rpc_startp2shasdelegate<S: fluxd_storage::KeyValueStore>(
     }
 
     let best_height = best_block_height(chainstate)?;
-    let pon_active = network_upgrade_active(
-        best_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
-    let expiration = if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    };
-    let dos_remove = if pon_active {
-        FLUXNODE_DOS_REMOVE_AMOUNT_V2
-    } else {
-        FLUXNODE_DOS_REMOVE_AMOUNT
-    };
+    let (expiration, dos_remove) =
+        crate::fluxnode_manager::status_windows(chain_params, best_height);
 
     let record = chainstate
         .fluxnode_record(&outpoint)
@@ -27953,16 +27869,7 @@ fn rpc_getdoslist<S: fluxd_storage::KeyValueStore>(
 ) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
     let best_height = best_block_height(chainstate)?;
-    let pon_active = network_upgrade_active(
-        best_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
-    let dos_remove = if pon_active {
-        FLUXNODE_DOS_REMOVE_AMOUNT_V2
-    } else {
-        FLUXNODE_DOS_REMOVE_AMOUNT
-    };
+    let (_, dos_remove) = crate::fluxnode_manager::status_windows(chain_params, best_height);
 
     let mut entries = Vec::new();
     for record in chainstate.fluxnode_records().map_err(map_internal)? {
@@ -28164,16 +28071,7 @@ fn rpc_getstartlist<S: fluxd_storage::KeyValueStore>(
 ) -> Result<Value, RpcError> {
     ensure_no_params(&params)?;
     let best_height = best_block_height(chainstate)?;
-    let pon_active = network_upgrade_active(
-        best_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
-    let expiration = if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    };
+    let (expiration, _) = crate::fluxnode_manager::status_windows(chain_params, best_height);
 
     let mut entries = Vec::new();
     for record in chainstate.fluxnode_records().map_err(map_internal)? {
@@ -35416,6 +35314,19 @@ mod tests {
         ] {
             assert!(first.contains_key(key), "missing key {key}");
         }
+        // Like C++ build the countdowns from IsPONActive, even though the
+        // regtest network upgrade remains disabled.
+        let mut pon = params.clone();
+        pon.consensus.regtest_pon = true;
+        for (chain, expiration, eligible) in [(&params, 60, 180), (&pon, 240, 720)] {
+            let starts = rpc_getstartlist(&chainstate, Vec::new(), chain).unwrap();
+            for item in starts.as_array().unwrap() {
+                let age = 69 - item["added_height"].as_i64().unwrap();
+                assert_eq!(item["expires_in"], (expiration - age).max(0));
+            }
+            let dos = rpc_getdoslist(&chainstate, Vec::new(), chain).unwrap();
+            assert_eq!(dos[0]["eligible_in"], eligible - 68);
+        }
     }
 
     #[test]
@@ -35653,8 +35564,18 @@ mod tests {
 
     #[test]
     fn createp2shstarttx_sets_delegate_feature_after_pon() {
+        for local_override in [false, true] {
+            check_delegate_feature_after_pon(local_override);
+        }
+    }
+
+    fn check_delegate_feature_after_pon(local_override: bool) {
         let (chainstate, mut params, _data_dir) = setup_regtest_chainstate();
-        params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 1;
+        if local_override {
+            params.consensus.regtest_pon = true;
+        } else {
+            params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height = 1;
+        }
 
         let secp = Secp256k1::new();
         let signing_secret = SecretKey::from_slice(&[0x33u8; 32]).expect("secret");

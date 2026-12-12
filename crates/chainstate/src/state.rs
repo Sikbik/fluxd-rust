@@ -9,8 +9,7 @@ use fluxd_consensus::constants::{
     FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4, FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1,
     FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V1, FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V2,
     FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V3, FLUXNODE_DOS_REMOVE_AMOUNT,
-    FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC,
-    FLUXNODE_START_TX_EXPIRATION_HEIGHT, FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2, MAX_BLOCK_SIGOPS,
+    FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC, MAX_BLOCK_SIGOPS,
     MAX_SCRIPT_SIZE, MIN_BLOCK_VERSION, MIN_PON_BLOCK_VERSION,
 };
 use fluxd_consensus::money::MAX_MONEY;
@@ -4985,14 +4984,8 @@ impl<S: KeyValueStore> ChainState<S> {
         // 4. Paid FluxNodes -> update `last_paid_height` ONLY if still Confirmed after step 3.
         let (started_to_dos, dos_to_delete, confirmed_to_delete) = {
             let cache = self.payments_cache()?;
-            let pon_active = network_upgrade_active(height, &consensus.upgrades, UpgradeIndex::Pon);
-
             // 1. CheckForExpiredStartTx (`fluxnode.cpp:479-508`)
-            let start_exp = if pon_active {
-                FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-            } else {
-                FLUXNODE_START_TX_EXPIRATION_HEIGHT
-            };
+            let start_exp = consensus.fluxnode_start_expiration(height);
             let mut started_to_dos: Vec<FluxnodeRecord> = Vec::new();
             if height >= start_exp {
                 let removal_height = (height - start_exp) as u32;
@@ -5018,7 +5011,11 @@ impl<S: KeyValueStore> ChainState<S> {
             }
 
             // 2. GetUndoDataForExpiredFluxnodeDosScores (`fluxnode.cpp:205-229`)
-            let dos_remove = if pon_active {
+            // Unlike START expiry the C++ removal loop checks the actual
+            // network upgrade, even on a regtest chain producing PoN blocks.
+            let pon_upgrade =
+                network_upgrade_active(height, &consensus.upgrades, UpgradeIndex::Pon);
+            let dos_remove = if pon_upgrade {
                 FLUXNODE_DOS_REMOVE_AMOUNT_V2
             } else {
                 FLUXNODE_DOS_REMOVE_AMOUNT
@@ -5034,7 +5031,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     hash: [0xff; 32],
                     index: u32::MAX,
                 });
-                let range_start = if pon_active {
+                let range_start = if pon_upgrade {
                     (0u32, min_key)
                 } else {
                     (undo_height, min_key)

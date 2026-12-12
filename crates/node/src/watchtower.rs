@@ -18,8 +18,6 @@ use fluxd_chainstate::state::ChainState;
 use fluxd_consensus::constants::{
     FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1, FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2,
     FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3, FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4,
-    FLUXNODE_DOS_REMOVE_AMOUNT, FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_START_TX_EXPIRATION_HEIGHT,
-    FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2,
 };
 use fluxd_consensus::money::COIN;
 use fluxd_consensus::params::{hash256_from_hex, ChainParams, ConsensusParams, Network};
@@ -625,11 +623,7 @@ pub fn evaluate_fleet_snapshot<S: KeyValueStore>(
         None => (0, 0),
     };
     let tip_height_u32 = u32::try_from(tip_height.max(0)).unwrap_or(0);
-    let pon_active = network_upgrade_active(
-        tip_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
+    let pon_active = chain_params.consensus.pon_blocks_active(tip_height);
     let block_spacing_seconds = if pon_active {
         u64::try_from(chain_params.consensus.pon_target_spacing.max(1)).unwrap_or(30)
     } else {
@@ -685,18 +679,9 @@ pub fn evaluate_fleet_snapshot<S: KeyValueStore>(
         }
     }
 
-    let start_exp_u32 = u32::try_from(if pon_active {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-    } else {
-        FLUXNODE_START_TX_EXPIRATION_HEIGHT
-    })
-    .unwrap_or(60);
-    let dos_remove_u32 = u32::try_from(if pon_active {
-        FLUXNODE_DOS_REMOVE_AMOUNT_V2
-    } else {
-        FLUXNODE_DOS_REMOVE_AMOUNT
-    })
-    .unwrap_or(180);
+    let (start, dos) = crate::fluxnode_manager::status_windows(chain_params, tip_height);
+    let start_exp_u32 = u32::try_from(start).unwrap_or(60);
+    let dos_remove_u32 = u32::try_from(dos).unwrap_or(180);
 
     let mut seen_collaterals: HashSet<OutPoint> = HashSet::new();
     let mut nodes: Vec<WatchedNodeSnapshot> = Vec::new();

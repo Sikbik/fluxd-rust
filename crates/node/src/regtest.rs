@@ -36,7 +36,7 @@ pub(super) fn check_directory(dir: &Path, pon: bool) -> Result<(), String> {
 mod tests {
     use super::*;
     use fluxd_consensus::money::COIN;
-    use fluxd_consensus::rewards::block_subsidy;
+    use fluxd_consensus::rewards::{block_subsidy, min_dev_fund_amount};
     use fluxd_consensus::upgrades::{
         current_epoch_branch_id, network_upgrade_active, UpgradeIndex, SPROUT_BRANCH_ID,
     };
@@ -74,6 +74,12 @@ mod tests {
             );
         }
         assert_eq!(pon.pon_schedule_origin(), -1);
+        assert_eq!(default.fluxnode_start_expiration(1), 60);
+        assert_eq!(pon.fluxnode_start_expiration(0), 60);
+        assert_eq!(pon.fluxnode_start_expiration(1), 240);
+        assert_eq!(min_dev_fund_amount(1, &default), 0);
+        assert_eq!(min_dev_fund_amount(0, &pon), 0);
+        assert_eq!(min_dev_fund_amount(1, &pon), COIN / 2);
         assert_eq!(block_subsidy(98, &pon), 14 * COIN);
         assert_eq!(block_subsidy(99, &pon), 14 * COIN * 9 / 10);
     }

@@ -50,7 +50,7 @@ pub struct ConsensusParams {
 impl ConsensusParams {
     /// Mirrors IsPONActive for block rules. The C++ regtest miner starts
     /// PoN after genesis even though the PoN network upgrade remains disabled.
-    /// Transaction branch IDs and FluxNode expiration rules use the upgrade table.
+    /// Transaction branch IDs and DoS record removal still use the upgrade table.
     pub fn pon_blocks_active(&self, height: i32) -> bool {
         if self.network == Network::Regtest && self.regtest_pon {
             return height > 0;
@@ -60,6 +60,16 @@ impl ConsensusParams {
             &self.upgrades,
             crate::upgrades::UpgradeIndex::Pon,
         )
+    }
+
+    /// C++ CheckForExpiredStartTx and its undo use the block rule, including
+    /// the local regtest override. Confirmed and DoS cleanup use network upgrades.
+    pub fn fluxnode_start_expiration(&self, height: i32) -> i32 {
+        if self.pon_blocks_active(height) {
+            crate::constants::FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
+        } else {
+            crate::constants::FLUXNODE_START_TX_EXPIRATION_HEIGHT
+        }
     }
 
     /// Difficulty and reward windows count from the raw upgrade height,
