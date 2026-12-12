@@ -3,6 +3,35 @@
 use crate::{fusion, p2p::sanitize_terminal_text};
 use serde_json::{json, Value};
 
+pub(super) fn totals(quote: &Value) -> Result<(String, String, String), String> {
+    let exact = |field: &str| {
+        quote[field]
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| format!("Missing or invalid Fusion {field}"))
+    };
+    let reward = exact("total_reward_zat")?;
+    let text = fusion::display_amount(reward);
+    Ok((
+        fusion::display_amount(exact("total_claim_zat")?),
+        fusion::display_amount(exact("total_fee_zat")?),
+        if reward > 0 {
+            super::green(&text)
+        } else {
+            super::dim(&text)
+        },
+    ))
+}
+
+pub(super) fn history_amount(entry: &Value) -> String {
+    match entry.get("amount_zat") {
+        Some(amount) => amount.as_i64().map(fusion::display_amount),
+        // Older daemons only expose a floating-point history display field.
+        None => entry["amount_flux"].as_f64().map(|a| format!("{a:.8}")),
+    }
+    .unwrap_or_else(|| "unknown".into())
+}
+
 #[derive(Default)]
 pub(super) struct Options {
     pub address: Option<String>,
@@ -90,6 +119,22 @@ impl Candidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fusion_cli_preserves_small_rewards_and_does_not_guess_missing_history() {
+        let quote = json!({"total_claim_zat": 2, "total_fee_zat": 1, "total_reward_zat": 1, "total_reward_flux": 0.0});
+        let (gross, fee, net) = totals(&quote).unwrap();
+        assert_eq!(gross, "0.00000002");
+        assert_eq!(fee, "0.00000001");
+        assert!(net.contains("0.00000001"));
+        assert!(totals(&json!({})).is_err());
+        assert_eq!(
+            history_amount(&json!({"amount_zat":null,"amount_flux":0})),
+            "unknown"
+        );
+        assert_eq!(history_amount(&json!({"amount_zat":1})), "0.00000001");
+        assert_eq!(history_amount(&json!({"amount_flux":0.75})), "0.75000000");
+    }
 
     #[test]
     fn fusion_cli_confirms_server_explicitly_and_uses_exact_reward() {

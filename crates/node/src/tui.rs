@@ -5214,7 +5214,7 @@ fn drain_fusion_async_events(state: &mut TuiState) -> bool {
                 if current_addr.as_deref() != Some(address.as_str()) || quote.address != address {
                     continue;
                 }
-                let net_str = format!("{:.4}", quote.total_reward_flux);
+                let net_str = crate::fusion::display_amount(quote.total_reward_zat);
                 state.fusion_pa_error = None;
                 state.fusion_pa_quote = Some(quote);
                 if state.privacy_mode {
@@ -31185,6 +31185,8 @@ mod tests {
             total_fee_flux: 1.0,
             total_reward_flux: 24.5,
             total_claim_zat: 2_550_000_000,
+            total_mining_fees_zat: 20_000_000,
+            total_swap_fees_zat: 80_000_000,
             total_fee_zat: 100_000_000,
             total_reward_zat: 2_450_000_000,
             via_tor_or_proxy: true,
@@ -31194,6 +31196,9 @@ mod tests {
         let wide = h.render(120, 32);
         assert!(wide.contains("Fusion Parallel Assets (PA)"));
         assert!(wide.contains("24.5000 FLUX"));
+        h.state.fusion_pa_quote.as_mut().unwrap().total_reward_zat = 1;
+        assert!(h.render(120, 32).contains("0.00000001 FLUX"));
+        h.state.fusion_pa_quote.as_mut().unwrap().total_reward_zat = 2_450_000_000;
         assert!(wide.contains("Cumulus-Home"));
         assert!(wide.contains("Nimbus-SSP"));
         assert!(wide.contains("CONFIRMED"));
@@ -31364,6 +31369,7 @@ mod tests {
         let claim_txt = h.render(100, 28);
         assert!(claim_txt.contains("25.5000 FLUX"));
         assert!(claim_txt.contains("24.5000 native FLUX"));
+        assert!(claim_txt.contains("mining 0.2000, swap 0.8000"));
         h.state.set_privacy_mode(true);
         let claim_priv = h.render(100, 28);
         assert!(!claim_priv.contains("25.5000 FLUX"));
@@ -31380,6 +31386,8 @@ mod tests {
                 total_fee_flux: 0.0,
                 total_reward_flux: 999.0,
                 total_claim_zat: 99_900_000_000,
+                total_mining_fees_zat: 0,
+                total_swap_fees_zat: 0,
                 total_fee_zat: 0,
                 total_reward_zat: 99_900_000_000,
                 via_tor_or_proxy: false,

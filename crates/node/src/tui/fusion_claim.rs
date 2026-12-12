@@ -1,5 +1,5 @@
 use super::*;
-use crate::fusion::{FusionPaQuote, ReviewedClaim};
+use crate::fusion::{display_amount, FusionPaQuote, ReviewedClaim};
 
 #[derive(Debug)]
 pub(super) struct Review {
@@ -30,18 +30,6 @@ pub(super) fn take_review(state: &mut TuiState, address: &str, api: &str) -> Opt
         && review.reward == quote.total_reward_zat
         && review.fee == quote.total_fee_zat)
         .then_some(review.target)
-}
-
-// Show at least four decimal places and never round a positive claim to zero.
-fn amount(zat: i64) -> String {
-    let mut s = crate::format_amount(zat.into());
-    for _ in 0..4 {
-        if !s.ends_with('0') {
-            break;
-        }
-        s.pop();
-    }
-    s
 }
 
 fn review_rows(
@@ -104,23 +92,29 @@ fn review_rows(
         "Gross PA",
         12,
         vec![Span::styled(
-            format!("{} FLUX", amount(quote.total_claim_zat)),
+            format!("{} FLUX", display_amount(quote.total_claim_zat)),
             style_text(),
         )],
     ));
+    let mut fee = format!("{} FLUX", display_amount(quote.total_fee_zat));
+    let breakdown = format!(
+        " (mining {}, swap {})",
+        display_amount(quote.total_mining_fees_zat),
+        display_amount(quote.total_swap_fees_zat)
+    );
+    if fee.len() + breakdown.len() <= val_width {
+        fee.push_str(&breakdown);
+    }
     stack.push(kv_line(
         "Fusion Fee",
         12,
-        vec![Span::styled(
-            format!("{} FLUX", amount(quote.total_fee_zat)),
-            style_warn(),
-        )],
+        vec![Span::styled(fee, style_warn())],
     ));
     stack.push(kv_line(
         "You Receive",
         12,
         vec![Span::styled(
-            format!("{} native FLUX", amount(quote.total_reward_zat)),
+            format!("{} native FLUX", display_amount(quote.total_reward_zat)),
             fg_bold(th().success),
         )],
     ));
@@ -254,6 +248,8 @@ mod tests {
             total_fee_flux: 0.0,
             total_reward_flux: 1e-8,
             total_claim_zat: 1,
+            total_mining_fees_zat: 0,
+            total_swap_fees_zat: 0,
             total_fee_zat: 0,
             total_reward_zat: 1,
             via_tor_or_proxy: true,

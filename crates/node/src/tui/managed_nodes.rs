@@ -125,11 +125,17 @@ fn rewards_panel(frame: Frame<'_, '_>, state: &mut TuiState, pa_area: Rect) {
                 };
                 Line::from(vec![
                     Span::styled("Gross ", style_muted()),
-                    Span::styled(format!("{:.4}", q.total_claim_flux), style_text()),
+                    Span::styled(
+                        crate::fusion::display_amount(q.total_claim_zat),
+                        style_text(),
+                    ),
                     Span::styled("  ·  Fee ", style_muted()),
-                    Span::styled(format!("{:.4}", q.total_fee_flux), style_warn()),
+                    Span::styled(crate::fusion::display_amount(q.total_fee_zat), style_warn()),
                     Span::styled("  ·  Net Native FLUX ", style_muted()),
-                    Span::styled(format!("{:.4} FLUX", q.total_reward_flux), net_style),
+                    Span::styled(
+                        format!("{} FLUX", crate::fusion::display_amount(q.total_reward_zat)),
+                        net_style,
+                    ),
                 ])
             }
         } else {

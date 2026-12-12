@@ -280,6 +280,8 @@ fn fusion_claim_requires_visible_fresh_review_for_selected_address() {
         total_fee_flux: 0.0,
         total_reward_flux: 1.0,
         total_claim_zat: 100_000_000,
+        total_mining_fees_zat: 0,
+        total_swap_fees_zat: 0,
         total_fee_zat: 0,
         total_reward_zat: 100_000_000,
         via_tor_or_proxy: false,

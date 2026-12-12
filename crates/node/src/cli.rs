@@ -5541,29 +5541,8 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                     let addr = crate::p2p::sanitize_terminal_text(
                         q.get("address").and_then(|v| v.as_str()).unwrap_or(""),
                     );
-                    let claim = q
-                        .get("total_claim_flux")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    let fee = q
-                        .get("total_fee_flux")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    let net = q
-                        .get("total_reward_flux")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    println!(
-                        "  {}  Gross {:.4}  Fee {:.4}  Net {} FLUX",
-                        addr,
-                        claim,
-                        fee,
-                        if net > 0.0 {
-                            green(&format!("{net:.4}"))
-                        } else {
-                            dim("0.0000")
-                        }
-                    );
+                    let (claim, fee, net) = fusion_claim::totals(q)?;
+                    println!("  {addr}  Gross {claim}  Fee {fee}  Net {net} FLUX");
                 }
                 if let Some(errs) = res.get("errors").and_then(|v| v.as_array()) {
                     for e in errs {
@@ -5592,18 +5571,7 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 let addr = crate::p2p::sanitize_terminal_text(
                     res.get("address").and_then(|v| v.as_str()).unwrap_or(""),
                 );
-                let claim = res
-                    .get("total_claim_flux")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                let fee = res
-                    .get("total_fee_flux")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                let net = res
-                    .get("total_reward_flux")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
+                let (claim, fee, net) = fusion_claim::totals(&res)?;
                 let via = res
                     .get("via_tor_or_proxy")
                     .and_then(|v| v.as_bool())
@@ -5612,16 +5580,9 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                     println!("  Route:   {}", green("Tor / SOCKS5 proxy"));
                 }
                 println!("  Address: {addr}");
-                println!("  Gross:   {claim:.4} FLUX");
-                println!("  Fee:     {fee:.4} FLUX");
-                println!(
-                    "  Net:     {} FLUX",
-                    if net > 0.0 {
-                        green(&format!("{net:.4}"))
-                    } else {
-                        dim("0.0000")
-                    }
-                );
+                println!("  Gross:   {claim} FLUX");
+                println!("  Fee:     {fee} FLUX");
+                println!("  Net:     {net} FLUX");
             }
             Ok(())
         }
@@ -5832,20 +5793,14 @@ fn run_fusion_cli(opts: &ClientOpts, subcommand: &str, args: &[String]) -> Resul
                 let chain = crate::p2p::sanitize_terminal_text(
                     item.get("chain").and_then(|v| v.as_str()).unwrap_or("flux"),
                 );
-                let amt = item
-                    .get("amount_flux")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
+                let amt = fusion_claim::history_amount(&item);
                 let status = crate::p2p::sanitize_terminal_text(
                     item.get("status").and_then(|v| v.as_str()).unwrap_or(""),
                 );
                 let txid = crate::p2p::sanitize_terminal_text(
                     item.get("txid").and_then(|v| v.as_str()).unwrap_or(""),
                 );
-                println!(
-                    "  {:<10} {:>10.4} FLUX  {:<10} {}",
-                    chain, amt, status, txid
-                );
+                println!("  {:<10} {:>10} FLUX  {:<10} {}", chain, amt, status, txid);
             }
             Ok(())
         }

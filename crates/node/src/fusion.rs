@@ -43,6 +43,7 @@ use crate::wallet::Wallet;
 
 mod amount;
 mod consent;
+pub(crate) use amount::display_amount;
 pub(crate) use consent::{is_custom_api, ReviewedClaim, CUSTOM_NOTICE, SIGNING_NOTICE};
 
 pub const DEFAULT_FUSION_API_URL: &str = "https://fusion.runonflux.io";
@@ -69,6 +70,8 @@ pub struct FusionPaQuote {
     pub total_fee_flux: f64,
     pub total_reward_flux: f64,
     pub total_claim_zat: i64,
+    pub total_mining_fees_zat: i64,
+    pub total_swap_fees_zat: i64,
     pub total_fee_zat: i64,
     pub total_reward_zat: i64,
     pub via_tor_or_proxy: bool,
@@ -95,6 +98,7 @@ pub struct FusionClaimHistoryEntry {
     pub txid: String,
     pub chain: String,
     pub amount_flux: f64,
+    pub amount_zat: Option<i64>,
     pub status: String,
     pub timestamp: Option<u64>,
 }
@@ -653,6 +657,8 @@ fn parse_pa_quote(
                 total_fee_flux: 0.0,
                 total_reward_flux: 0.0,
                 total_claim_zat: 0,
+                total_mining_fees_zat: 0,
+                total_swap_fees_zat: 0,
                 total_fee_zat: 0,
                 total_reward_zat: 0,
                 via_tor_or_proxy: via_proxy,
@@ -678,6 +684,8 @@ fn parse_pa_quote(
         total_fee_flux: fee.flux,
         total_reward_flux: reward.flux,
         total_claim_zat: claim.zat,
+        total_mining_fees_zat: mining_fees.zat,
+        total_swap_fees_zat: swap_fees.zat,
         total_fee_zat: fee.zat,
         total_reward_zat: reward.zat,
         via_tor_or_proxy: via_proxy,
@@ -946,12 +954,11 @@ fn parse_claimed_history(
                 .and_then(|v| v.as_str())
                 .map(sanitize_error_snippet)
                 .unwrap_or_else(|| "flux".to_string());
-            let amount_flux = amount::read(
-                item.get("amount")
-                    .or_else(|| item.get("totalReward"))
-                    .or_else(|| item.get("reward")),
-            )
-            .map_or(0.0, |amount| amount.flux);
+            let amount = item
+                .get("amount")
+                .or_else(|| item.get("totalReward"))
+                .or_else(|| item.get("reward"))
+                .and_then(|raw| amount::read(Some(raw)).ok());
             let status_str = item
                 .get("status")
                 .and_then(|v| v.as_str())
@@ -964,7 +971,8 @@ fn parse_claimed_history(
             entries.push(FusionClaimHistoryEntry {
                 txid,
                 chain,
-                amount_flux,
+                amount_flux: amount.as_ref().map_or(0.0, |a| a.flux),
+                amount_zat: amount.map(|a| a.zat),
                 status: status_str,
                 timestamp,
             });
@@ -992,6 +1000,8 @@ mod tests {
         let quote = parse_pa_quote(body, 200, "test".into(), true).unwrap();
         assert_eq!(quote.total_claim_zat, 9_007_199_254_740_993);
         assert_eq!(quote.total_fee_zat, 15);
+        assert_eq!(quote.total_mining_fees_zat, 1);
+        assert_eq!(quote.total_swap_fees_zat, 14);
         assert_eq!(quote.total_reward_zat, 9_007_199_254_740_979);
         let rpc = serde_json::to_value(&quote).unwrap();
         assert_eq!(rpc["total_claim_zat"], 9_007_199_254_740_993_i64);
@@ -1035,6 +1045,17 @@ mod tests {
         assert!(via_proxy);
         assert_eq!(entries[0].timestamp, Some(1_700_000_000_000));
         assert_eq!(entries[1].timestamp, Some(123));
+        assert_eq!(
+            entries.iter().map(|e| e.amount_zat).collect::<Vec<_>>(),
+            [
+                Some(125_000_000),
+                Some(275_000_000),
+                Some(15),
+                None,
+                None,
+                None
+            ]
+        );
         assert_eq!(
             entries.iter().map(|e| e.amount_flux).collect::<Vec<_>>(),
             [1.25, 2.75, 1.45e-7, 0.0, 0.0, 0.0]

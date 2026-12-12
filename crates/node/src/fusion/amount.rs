@@ -57,10 +57,22 @@ pub(super) fn parse_response(body: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice(&preserved)
 }
 
+// Show at least four decimal places and never round a positive claim to zero.
+pub(crate) fn display_amount(zat: i64) -> String {
+    let mut s = crate::format_amount(zat.into());
+    for _ in 0..4 {
+        if !s.ends_with('0') {
+            break;
+        }
+        s.pop();
+    }
+    s
+}
+
 #[derive(Default)]
 pub(super) struct Amount {
     pub(super) zat: i64,
-    // Keep the original numeric RPC and TUI display, including sub-zatoshi
+    // Keep the original numeric RPC display, including sub-zatoshi
     // precision. Only the integer field is used for totals and claimability.
     pub(super) flux: f64,
 }
@@ -74,7 +86,8 @@ pub(super) fn read(value: Option<&Value>) -> Result<Amount, &'static str> {
         .ok_or("Fusion returned invalid FLUX amount type")?
         .trim();
     let zat = zatoshis(text)?;
-    let flux = text.parse().map_err(|_| INVALID)?;
+    let flux = text.parse::<f64>().map_err(|_| INVALID)?;
+    let flux = if flux == 0.0 { 0.0 } else { flux };
     Ok(Amount { zat, flux })
 }
 
@@ -120,6 +133,21 @@ fn zatoshis(text: &str) -> Result<i64, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_uses_four_to_eight_places_and_normalizes_negative_zero() {
+        for (raw, want) in [
+            ("-0.0", "0.0000"),
+            ("4e-9", "0.0000"),
+            ("1e-8", "0.00000001"),
+            ("1.2", "1.2000"),
+            ("90071992.54740993", "90071992.54740993"),
+        ] {
+            let value = read(Some(&Value::String(raw.into()))).unwrap();
+            assert!(value.flux.is_sign_positive());
+            assert_eq!(display_amount(value.zat), want);
+        }
+    }
 
     #[test]
     fn decimal_scaling_handles_extremes_without_expanding_the_exponent() {

@@ -1172,11 +1172,11 @@ An empty name is invalid. The TUI also lets you keep all current on-chain assign
 
 ### Fusion claims
 
-`fusioncheckpa [address?]` checks one address or the discovered collateral addresses. It returns `fusion_api`, `custom_endpoint` and `signing_notice`. Use the integer `total_claim_zat`, `total_fee_zat` and `total_reward_zat` amounts for decisions. Numeric and decimal string amounts round to the nearest zatoshi, with halves rounded up. The corresponding FLUX numbers are for display.
+`fusioncheckpa [address?]` checks one address or the discovered collateral addresses. It returns `fusion_api`, `custom_endpoint` and `signing_notice`. Use the integer `total_claim_zat`, `total_fee_zat` and `total_reward_zat` amounts for decisions. Each quote also reports `total_mining_fees_zat` and `total_swap_fees_zat`. Components round independently. Numeric and decimal string amounts round to the nearest zatoshi, with halves rounded up. The corresponding FLUX numbers are for display.
 
 `fusionclaimpa [address, expected_api?]` signs a server message for a wallet-owned address. Use a dedicated address separate from your FluxOS login. For paired SSP claims, the wallet signs with its local key and includes the FluxID. A custom server requires the exact trusted base URL as the second argument. Verify it independently before signing. Trailing slashes are ignored. An unexpected URL stops the request before signing.
 
-Preview with `fluxd-rust fusion claim <address>`. Review the server, address, fee and reward. Add `--yes` to sign and `--expect-api URL` to approve a trusted custom server. Omitting the address targets all eligible collateral addresses. `fusionclaimhistory` queries prior claims.
+Preview with `fluxd-rust fusion claim <address>`. Review the server, address, fee and reward. Add `--yes` to sign and `--expect-api URL` to approve a trusted custom server. Omitting the address targets all eligible collateral addresses. `fusionclaimhistory` queries prior claims. Its `amount_zat` field is null for missing or unreadable amounts.
 
 ### createfluxnodekey / createzelnodekey
 
