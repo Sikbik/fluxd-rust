@@ -2,7 +2,7 @@
 """Shadow-sync differential parity verifier between fluxd-rust and C++ fluxd v9.1.0.
 
 Compares consensus and FluxNode state over JSON-RPC at a shared block height:
-  - Block hash & tip parity (getblockhash, getblockheader)
+  - Block hash & tip parity (getblockhash, getblockchaininfo)
   - Shielded valuePools (Sprout / Sapling) via getblockchaininfo
   - FluxNode counts (getfluxnodecount)
   - Confirmed FluxNode set, tiers, payment heights, and ranks (viewdeterministicfluxnodelist)
@@ -10,6 +10,9 @@ Compares consensus and FluxNode state over JSON-RPC at a shared block height:
   - Pending start list and DoS protection list (getstartlist, getdoslist)
   - Optional sampled delegate state (listfluxnodedelegates)
   - Optional full UTXO set parity (gettxoutsetinfo)
+
+One-shot exit codes are 0 for agreement, 1 for divergence and 2 for an incomplete comparison.
+Watch mode exits with code 2 after three consecutive incomplete comparisons by default.
 """
 
 from __future__ import annotations
@@ -22,6 +25,8 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any
+
+UTXO_FIELDS = ("txouts", "total_amount", "hash_serialized")
 
 
 class RpcClient:
@@ -163,7 +168,7 @@ def diff_snapshots(
         )
 
     if "utxo" in cpp and "utxo" in rust:
-        for field in ("txouts", "total_amount", "hash_serialized"):
+        for field in UTXO_FIELDS:
             if cpp["utxo"].get(field) != rust["utxo"].get(field):
                 diffs.append(
                     f"gettxoutsetinfo[{field}] mismatch: cpp={cpp['utxo'].get(field)} "
@@ -221,7 +226,7 @@ def compare_once(
     rust_rpc: RpcClient,
     check_utxo: bool,
     delegate_samples: int,
-) -> tuple[bool, int]:
+) -> tuple[bool | None, int]:
     cpp_height = int(cpp_rpc.call("getblockcount"))
     rust_height = int(rust_rpc.call("getblockcount"))
     common = min(cpp_height, rust_height)
@@ -230,6 +235,10 @@ def compare_once(
     cpp_hash = str(cpp_rpc.call("getblockhash", [common]))
     rust_hash = str(rust_rpc.call("getblockhash", [common]))
     if cpp_hash != rust_hash:
+        if (cpp_rpc.call("getblockhash", [common]) != cpp_hash
+                or rust_rpc.call("getblockhash", [common]) != rust_hash):
+            print("[RETRY] active chain changed during block hash comparison")
+            return None, common
         print(
             f"[DIVERGENCE] height={common} blockhash mismatch: cpp={cpp_hash} rust={rust_hash}",
             file=sys.stderr,
@@ -241,7 +250,7 @@ def compare_once(
             f"[WAIT] tips not aligned yet (cpp={cpp_height}, rust={rust_height}); "
             f"common height {common} hash matches ({cpp_hash[:16]}...)"
         )
-        return True, common
+        return None, common
 
     sample_outpoints: list[tuple[str, str]] = []
     if delegate_samples > 0:
@@ -255,12 +264,27 @@ def compare_once(
     cpp_snap = collect_snapshot(cpp_rpc, check_utxo, sample_outpoints)
     rust_snap = collect_snapshot(rust_rpc, check_utxo, sample_outpoints)
 
-    # Re-check heights in case a block arrived mid-snapshot.
-    if cpp_snap["height"] != rust_snap["height"]:
-        print(
-            f"[RETRY] block arrived mid-snapshot (cpp={cpp_snap['height']}, rust={rust_snap['height']})"
-        )
-        return True, min(cpp_snap["height"], rust_snap["height"])
+    # Fence both captures with a fresh tip read. A reorg can change the hash
+    # without changing the height, and the UTXO scan has its own tip.
+    expected = (common, cpp_hash)
+    for client, snap in ((cpp_rpc, cpp_snap), (rust_rpc, rust_snap)):
+        end = client.call("getblockchaininfo")
+        if ((snap["height"], snap["tip_hash"]) != expected
+                or (int(end["blocks"]), end["bestblockhash"]) != expected):
+            print("[RETRY] tip changed during state comparison")
+            return None, common
+        if (not {"sprout", "sapling"}.issubset(snap["value_pools"])
+                or snap["fluxnode_count"].get("total") is None):
+            print("[RETRY] incomplete value pools or FluxNode count")
+            return None, common
+        if check_utxo:
+            utxo = snap["utxo"]
+            if not isinstance(utxo, dict) or any(utxo.get(key) is None for key in UTXO_FIELDS):
+                print("[RETRY] incomplete UTXO statistics")
+                return None, common
+            if (utxo.get("height"), utxo.get("bestblock")) != expected:
+                print("[RETRY] UTXO statistics are not pinned to the comparison tip")
+                return None, common
 
     diffs = diff_snapshots(cpp_snap, rust_snap)
     if diffs:
@@ -343,7 +367,11 @@ def main() -> int:
         help="Repeat comparison every N seconds (0 = run once)",
     )
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test")
+    parser.add_argument("--max-incomplete", type=int, default=3,
+                        help="Stop watching after this many consecutive incomplete comparisons")
     args = parser.parse_args()
+    if args.max_incomplete < 1:
+        parser.error("--max-incomplete must be positive")
 
     if args.self_test:
         return run_self_test()
@@ -351,12 +379,22 @@ def main() -> int:
     cpp_rpc = RpcClient(args.cpp_url, args.cpp_user, args.cpp_pass)
     rust_rpc = RpcClient(args.rust_url, args.rust_user, args.rust_pass)
 
+    incomplete = 0
     while True:
-        ok, _ = compare_once(cpp_rpc, rust_rpc, args.check_utxo, args.delegate_samples)
-        if not ok:
+        try:
+            ok, _ = compare_once(cpp_rpc, rust_rpc, args.check_utxo, args.delegate_samples)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            # An unavailable or incomplete RPC response is not a consensus mismatch.
+            # Avoid printing untrusted response bodies or credentials.
+            print(f"[RETRY] RPC comparison failed ({type(exc).__name__})", file=sys.stderr)
+            ok = None
+        if ok is False:
             return 1
         if args.watch <= 0.0:
-            return 0
+            return 0 if ok else 2
+        incomplete = incomplete + 1 if ok is None else 0
+        if incomplete >= args.max_incomplete:
+            return 2
         time.sleep(args.watch)
 
 

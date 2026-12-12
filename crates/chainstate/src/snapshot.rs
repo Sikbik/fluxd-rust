@@ -29,6 +29,7 @@ use crate::state::{ChainState, ChainStateError};
 pub const SNAPSHOT_MAGIC: [u8; 8] = *b"FLUXSNAP";
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 pub const META_SNAPSHOT_IMPORTED_HEIGHT_KEY: &[u8] = b"snapshot_imported_height";
+const META_SNAPSHOT_IMPORTED_HASH_KEY: &[u8] = b"snapshot_imported_hash";
 pub const META_SNAPSHOT_IMPORT_IN_PROGRESS_KEY: &[u8] = b"snapshot_import_in_progress";
 
 const META_BEST_HEADER_KEY: &[u8] = b"best_header";
@@ -840,6 +841,77 @@ impl<S: KeyValueStore> ChainState<S> {
         check_snapshot_import_complete(self.store())
     }
 
+    /// The last height supplied as state and headers, without a local block body.
+    /// Older imports only recorded the height. Cross-check the active index in both formats.
+    pub fn snapshot_base(&self) -> Result<Option<(i32, Hash256)>, ChainStateError> {
+        let height = self
+            .store()
+            .get(Column::Meta, META_SNAPSHOT_IMPORTED_HEIGHT_KEY)?;
+        let recorded = self
+            .store()
+            .get(Column::Meta, META_SNAPSHOT_IMPORTED_HASH_KEY)?;
+        let Some(bytes) = height else {
+            if recorded.is_some() {
+                return Err(ChainStateError::CorruptIndex("missing snapshot height"));
+            }
+            return Ok(None);
+        };
+        let height = i32::from_le_bytes(
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| ChainStateError::CorruptIndex("invalid snapshot height"))?,
+        );
+        let hash = self
+            .height_hash(height)?
+            .ok_or(ChainStateError::CorruptIndex(
+                "missing snapshot height index",
+            ))?;
+        if height < 0 || recorded.as_deref().is_some_and(|r| r != hash) {
+            return Err(ChainStateError::CorruptIndex("snapshot base hash mismatch"));
+        }
+        Ok(Some((height, hash)))
+    }
+
+    pub(crate) fn validate_snapshot_base(&self) -> Result<Option<Hash256>, ChainStateError> {
+        self.check_snapshot_import_complete()
+            .map_err(|_| ChainStateError::CorruptIndex("incomplete snapshot import"))?;
+        let Some((height, hash)) = self.snapshot_base()? else {
+            return Ok(None);
+        };
+        let entry = self
+            .header_entry(&hash)?
+            .ok_or(ChainStateError::MissingHeader)?;
+        let tip = self.best_block()?.ok_or(ChainStateError::MissingHeader)?;
+        let raw = self
+            .store()
+            .get(Column::BlockHeader, &hash)?
+            .ok_or(ChainStateError::MissingHeader)?;
+        let header = BlockHeader::consensus_decode(&raw)
+            .map_err(|_| ChainStateError::CorruptIndex("invalid snapshot base header"))?;
+        if entry.height != height
+            || entry.is_failed()
+            || !entry.has_header()
+            || header.hash() != hash
+            || header.prev_block != entry.prev_hash
+            || header.bits != entry.bits
+            || header.time != entry.time
+            || tip.height < height
+            || self.header_ancestor_hash(&tip.hash, height)? != Some(hash)
+        {
+            return Err(ChainStateError::CorruptIndex("invalid snapshot base"));
+        }
+        if let Some(state) = self
+            .assumeutxo_state()
+            .map_err(|_| ChainStateError::CorruptIndex("invalid AssumeUTXO state"))?
+        {
+            if state.snapshot_height != height || state.snapshot_block_hash != hash {
+                return Err(ChainStateError::CorruptIndex("AssumeUTXO base mismatch"));
+            }
+        }
+        Ok(Some(hash))
+    }
+
     /// Streams a consistent point-in-time consensus snapshot to `writer`.
     pub fn export_snapshot<W: Write>(
         &self,
@@ -1053,6 +1125,11 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut finalize_batch = WriteBatch::new();
         finalize_batch.put(Column::Meta, META_BEST_HEADER_KEY, summary.block_hash);
         finalize_batch.put(Column::Meta, META_BEST_BLOCK_KEY, summary.block_hash);
+        finalize_batch.put(
+            Column::Meta,
+            META_SNAPSHOT_IMPORTED_HASH_KEY,
+            summary.block_hash,
+        );
         finalize_batch.put(
             Column::Meta,
             META_SNAPSHOT_IMPORTED_HEIGHT_KEY,
@@ -1570,6 +1647,24 @@ mod tests {
             )
             .expect("import snapshot");
         assert_eq!(imported, exported);
+        dst.recover_flatfiles_on_startup()
+            .expect("snapshot base has no local block files");
+        let mut mismatch = WriteBatch::new();
+        mismatch.put(Column::Meta, META_SNAPSHOT_IMPORTED_HASH_KEY, [0xff; 32]);
+        dst.commit_batch(mismatch).unwrap();
+        assert!(dst.recover_flatfiles_on_startup().is_err());
+        let mut legacy = WriteBatch::new();
+        legacy.delete(Column::Meta, META_SNAPSHOT_IMPORTED_HASH_KEY);
+        dst.commit_batch(legacy).unwrap();
+        dst.recover_flatfiles_on_startup()
+            .expect("legacy import with height only");
+        let mut restore = WriteBatch::new();
+        restore.put(
+            Column::Meta,
+            META_SNAPSHOT_IMPORTED_HASH_KEY,
+            imported.block_hash,
+        );
+        dst.commit_batch(restore).unwrap();
         assert!(check_snapshot_import_complete(dst.store()).is_ok());
         assert!(dst.check_snapshot_import_complete().is_ok());
         assert!(dst
@@ -1651,6 +1746,12 @@ mod tests {
         let tip2 = dst.best_block().expect("tip2").unwrap();
         assert_eq!(tip2.height, 2);
         assert_eq!(tip2.hash, block2.header.hash());
+        dst.recover_flatfiles_on_startup()
+            .expect("locally appended block");
+        let mut damage = WriteBatch::new();
+        damage.delete(Column::BlockIndex, tip2.hash);
+        dst.commit_batch(damage).unwrap();
+        assert!(dst.recover_flatfiles_on_startup().is_err());
     }
 
     #[test]

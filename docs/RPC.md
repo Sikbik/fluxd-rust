@@ -849,7 +849,7 @@ Notes:
 
 ### verifychain
 
-Verifies the blockchain database (best-effort parity).
+Checks local block and index consistency without replaying scripts or rebuilding the UTXO set.
 
 - Params: `(checklevel numblocks)`
   - `checklevel` (optional number, 0–5, default 3)
@@ -857,12 +857,17 @@ Verifies the blockchain database (best-effort parity).
 - Result: boolean
 
 Notes:
-- This is currently a read-only consistency check (flatfile decode + header linkage + merkle root + txindex).
+- With no arguments the node checks local blocks and merkle roots, plus the transaction index when enabled.
+- An explicit level requires all indexes for that level and lower levels. Error `-8` lists missing indexes. Use level 2 for a block check without secondary indexes. Level 3 adds the transaction index.
+- A request for all blocks stops at the imported snapshot base or a confirmed prune boundary. If the snapshot has no newer local blocks, the RPC reports that no blocks can be checked. Missing retained data fails verification.
 - `checklevel=4` also verifies that every non-coinbase input has a matching spent-index entry pointing back to the
   spending tx (`outpoint → (txid, vin, height)`).
 - `checklevel=5` also verifies `address_delta` (credits/spends) and `address_outpoint` (UTXO) index consistency for
   scripts tracked by the address index; spend-side checks require spent-index details (P2PKH/P2SH).
-- It does not re-apply full UTXO/script validation like the C++ daemon.
+
+### sspstatus
+
+`initialized` describes the mobile multisig wallet. Hash vaults are tracked independently. `pqStorePresent` distinguishes absent storage from an empty store. `pqVaultCount` includes all registered vaults, including the `pqArchivedCount` archived or spent entries. Each public row in `pqVaults` includes its `archived` flag. `walletLocked` reports the wallet lock state. An unreadable store returns an error.
 
 ### getblockdeltas
 

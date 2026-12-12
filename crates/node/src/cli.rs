@@ -344,6 +344,10 @@ pub fn short_usage() -> String {
             col("snapshot <export|import|inspect> <file>")
         ),
         format!(
+            "  {}  Import via local RPC before initial sync",
+            col("snapshot serve")
+        ),
+        format!(
             "  {}  Inspect database sizes or check integrity",
             col("db-info | db-integrity")
         ),

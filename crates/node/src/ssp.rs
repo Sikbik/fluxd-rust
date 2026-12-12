@@ -1232,7 +1232,10 @@ impl SspVaultState {
             flux_address_confirmed: Option<bool>,
         }
 
-        if !path.exists() {
+        if !path
+            .try_exists()
+            .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?
+        {
             return Ok(None);
         }
         let raw = zeroize::Zeroizing::new(

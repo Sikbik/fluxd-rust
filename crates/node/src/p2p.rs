@@ -128,7 +128,7 @@ struct V2HintCache {
 #[derive(Debug)]
 pub struct PeerRegistry {
     next_id: AtomicU64,
-    local_services: u64,
+    local_services: AtomicU64,
     v2_only: bool,
     recent_local_nonces: Mutex<VecDeque<u64>>,
     peers: Mutex<HashMap<u64, PeerEntry>>,
@@ -154,7 +154,7 @@ impl PeerRegistry {
         }
         Self {
             next_id: AtomicU64::new(0),
-            local_services,
+            local_services: AtomicU64::new(local_services),
             v2_only,
             recent_local_nonces: Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOCAL_NONCES)),
             peers: Mutex::new(HashMap::new()),
@@ -165,11 +165,22 @@ impl PeerRegistry {
     }
 
     pub fn local_services(&self) -> u64 {
-        self.local_services
+        self.local_services.load(Ordering::Relaxed)
+    }
+
+    /// A snapshot contains neither historical bodies nor the compact filter chain.
+    /// Re-evaluate the retained window on restart before advertising limited history.
+    pub fn restrict_snapshot_services(&self, blocks_above_base: i32) {
+        let mut services =
+            self.local_services() & !(NODE_NETWORK | NODE_NETWORK_LIMITED | NODE_COMPACT_FILTERS);
+        if blocks_above_base >= 288 {
+            services |= NODE_NETWORK_LIMITED;
+        }
+        self.local_services.store(services, Ordering::Relaxed);
     }
 
     pub fn v2_transport_enabled(&self) -> bool {
-        (self.local_services & NODE_P2P_V2) != 0
+        (self.local_services() & NODE_P2P_V2) != 0
     }
 
     pub fn v2_only(&self) -> bool {
@@ -2384,6 +2395,16 @@ mod tests {
             .await
             .expect_err("must reject old version");
         assert!(err2.contains("below minimum"), "got: {err2}");
+    }
+
+    #[test]
+    fn snapshot_only_advertises_retained_history_after_a_full_window() {
+        let peers =
+            PeerRegistry::new_with_services(NODE_NETWORK | NODE_COMPACT_FILTERS | NODE_P2P_V2);
+        peers.restrict_snapshot_services(287);
+        assert_eq!(peers.local_services(), NODE_P2P_V2);
+        peers.restrict_snapshot_services(288);
+        assert_eq!(peers.local_services(), NODE_P2P_V2 | NODE_NETWORK_LIMITED);
     }
 
     #[test]

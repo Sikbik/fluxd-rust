@@ -63,6 +63,7 @@ mod pon_minter;
 pub mod pq_timelock;
 pub mod pq_vault;
 mod rpc;
+mod sixel;
 mod socks5;
 mod splash;
 pub mod ssp;
@@ -351,6 +352,7 @@ impl NodeMode {
 enum SnapshotAction {
     Export(PathBuf),
     Import(PathBuf),
+    Serve,
 }
 
 struct Config {
@@ -805,6 +807,7 @@ struct DebugFluxnodePayeeCandidates {
 struct PeerContext {
     net_totals: Arc<NetTotals>,
     registry: Arc<PeerRegistry>,
+    manual_loopback: Arc<[SocketAddr]>,
     kind: PeerKind,
 }
 
@@ -2658,6 +2661,20 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     }
 
     let mut reindex_from_flatfiles = false;
+    if matches!(config.snapshot_action, Some(SnapshotAction::Serve))
+        && (config.resync
+            || config.reindex
+            || reindex_flag_path.exists()
+            || config.reindex_txindex
+            || config.reindex_spentindex
+            || config.reindex_addressindex
+            || config.reindex_blockfilterindex
+            || !matches!(config.backend, Backend::Fjall))
+    {
+        return Err(
+            "snapshot serve requires an empty persistent database without reindex or resync".into(),
+        );
+    }
     if config.resync {
         log_info!(
             "Resync requested; removing {} and {}",
@@ -2819,9 +2836,45 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
+    let _ = ASSUMEUTXO_CHECKPOINTS.set(config.assumeutxo_checkpoints.clone());
+    if let Some((base, _)) = chainstate.snapshot_base().map_err(|e| e.to_string())? {
+        mark_snapshot_pruned(data_dir, base)?;
+        let tip = chainstate
+            .best_block()
+            .map_err(|e| e.to_string())?
+            .ok_or("missing active snapshot tip")?;
+        peer_registry.restrict_snapshot_services(tip.height.saturating_sub(base));
+    }
+
     if let Some(action) = &config.snapshot_action {
         let started = Instant::now();
         match action {
+            SnapshotAction::Serve => {
+                let addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
+                if !addr.ip().is_loopback() {
+                    return Err("snapshot serve requires a loopback RPC address".into());
+                }
+                if chainstate
+                    .best_block()
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                    || chainstate
+                        .best_header()
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                {
+                    return Err("snapshot serve requires an empty chain database".into());
+                }
+                let (auth, _guard) = rpc::load_or_create_auth(
+                    config.rpc_user.clone(),
+                    config.rpc_pass.clone(),
+                    data_dir,
+                    config.rpc_cookie_file.as_deref(),
+                    network,
+                )?;
+                return rpc::serve_snapshot_import(addr, &auth, &chainstate, &params, data_dir)
+                    .await;
+            }
             SnapshotAction::Export(out_path) => {
                 if let Some(parent) = out_path.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -2939,14 +2992,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                         Err(err) => return Err(err.to_string()),
                     }
                 };
-                // Mark blocks dir as pruned so `--reindex` refuses destructive re-index
-                // when historical block flatfiles are not present.
-                let blocks_dir = data_dir.join("blocks");
-                let _ = fs::create_dir_all(&blocks_dir);
-                let _ = fs::write(
-                    blocks_dir.join(".pruned"),
-                    format!("snapshot_height={}\n", summary.height),
-                );
+                mark_snapshot_pruned(data_dir, summary.height)?;
                 let elapsed = started.elapsed().as_secs_f64();
                 let mut payload = serde_json::json!({
                     "action": "import",
@@ -3174,10 +3220,13 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
 
         let verify = crate::verify_chain::verify_chain(chainstate.as_ref(), CHECKLEVEL, NUMBLOCKS);
         let verify_json = match verify.as_ref() {
-            Ok(()) => serde_json::json!({
+            Ok(report) => serde_json::json!({
                 "ok": true,
                 "checklevel": CHECKLEVEL,
                 "numblocks": NUMBLOCKS,
+                "checked_blocks": report.checked_blocks,
+                "skipped_indexes": report.skipped_indexes,
+                "history_boundary": report.history_boundary,
             }),
             Err(err) => serde_json::json!({
                 "ok": false,
@@ -3286,6 +3335,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         config.rpc_pass.clone(),
         data_dir,
         config.rpc_cookie_file.as_deref(),
+        network,
     )?;
     let _rpc_info_guard = match config.rpc_info_file.as_deref() {
         Some(info_path) => Some(rpc::write_rpc_info_file(info_path, data_dir, rpc_addr)?),
@@ -3487,6 +3537,16 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
+    // The first normal RPC request must see a committed chain tip. The
+    // pre-genesis snapshot import server returns earlier in startup.
+    ensure_genesis(
+        &chainstate,
+        params.as_ref(),
+        &flags,
+        Some(&connect_metrics),
+        &write_lock,
+    )?;
+
     {
         let chainstate = Arc::clone(&chainstate);
         let store = Arc::clone(&store);
@@ -3571,14 +3631,6 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         verify_settings.shielded_workers,
         verify_settings.verify_queue
     );
-
-    ensure_genesis(
-        &chainstate,
-        params.as_ref(),
-        &flags,
-        Some(&connect_metrics),
-        &write_lock,
-    )?;
 
     if chainstate
         .utxo_stats()
@@ -4030,16 +4082,26 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         log_info!("P2P listener disabled (--no-p2p-listen)");
     }
 
-    let _ = ASSUMEUTXO_CHECKPOINTS.set(config.assumeutxo_checkpoints.clone());
     let assumeutxo_activate_notify = Arc::new(Notify::new());
     let _ = ASSUMEUTXO_ACTIVATE_NOTIFY.set(Arc::clone(&assumeutxo_activate_notify));
 
+    // Explicit regtest fixtures are dial targets only. Never place them in
+    // the routable address book, advertise them or bypass a configured proxy.
+    let manual_loopback: Arc<[SocketAddr]> = config
+        .addnode_nodes
+        .iter()
+        .filter(|_| network == Network::Regtest && active_proxy.is_none())
+        .filter_map(|node| node.parse::<SocketAddr>().ok())
+        .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+        .collect();
     let block_peer_ctx = PeerContext {
+        manual_loopback: Arc::clone(&manual_loopback),
         net_totals: Arc::clone(&net_totals),
         registry: Arc::clone(&peer_registry),
         kind: PeerKind::Block,
     };
     let header_peer_ctx = PeerContext {
+        manual_loopback: Arc::clone(&manual_loopback),
         net_totals: Arc::clone(&net_totals),
         registry: Arc::clone(&peer_registry),
         kind: PeerKind::Header,
@@ -4242,6 +4304,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
 
     if config.tx_peers > 0 {
         let relay_peer_ctx = PeerContext {
+            manual_loopback,
             net_totals: Arc::clone(&net_totals),
             registry: Arc::clone(&peer_registry),
             kind: PeerKind::Relay,
@@ -5207,6 +5270,18 @@ fn format_amount(amount: i128) -> String {
     format!("{sign}{whole}.{frac:08}")
 }
 
+// Reindexing a snapshot's partial block history would discard the imported base.
+fn mark_snapshot_pruned(data_dir: &Path, height: i32) -> Result<(), String> {
+    let marker = data_dir.join("blocks").join(".pruned");
+    if marker.is_file() {
+        return Ok(());
+    }
+    wallet::write_private_file_atomic(&marker, format!("snapshot_height={height}\n").as_bytes())
+        .map_err(|err| {
+            format!("snapshot is active but the reindex guard could not be saved: {err}")
+        })
+}
+
 fn validate_reindex_allowed(
     node_mode: NodeMode,
     blocks_path: &Path,
@@ -5218,7 +5293,11 @@ fn validate_reindex_allowed(
                 .to_string(),
         );
     }
-    if blocks_path.join(".pruned").exists() {
+    if blocks_path
+        .join(".pruned")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
         return Err(
             "cannot run --reindex because this data directory has pruned block flatfiles; use --resync instead"
                 .to_string(),
@@ -6131,6 +6210,11 @@ async fn connect_to_peers_excluding(
     let is_allowed = |addr: SocketAddr| peer_book.map(|book| !book.is_banned(addr)).unwrap_or(true);
     let mut all_candidates = Vec::new();
     let mut seen = HashSet::new();
+    for &addr in peer_ctx.manual_loopback.iter() {
+        if seen.insert(addr) && is_allowed(addr) {
+            all_candidates.push(addr);
+        }
+    }
 
     if let Some(peer_book) = peer_book {
         // Keep throughput/RTT-ranked preferred peers in priority order at the front.
@@ -11186,6 +11270,14 @@ fn reorg_to_best_header_with_available_info<S: KeyValueStore>(
         best_block.height,
     )?;
 
+    if chainstate
+        .snapshot_base()
+        .map_err(|err| err.to_string())?
+        .is_some_and(|(height, _)| ancestor_height < height)
+    {
+        log_warn!("Reorg requires history before the snapshot base. Full replay is required.");
+        return Ok(None);
+    }
     let reorg_depth = (best_block.height as i64).saturating_sub(ancestor_height as i64);
     if reorg_depth >= fluxd_consensus::constants::max_reorg_depth(best_block.height as i64) {
         log_warn!(
@@ -14046,27 +14138,23 @@ where
             "snapshot" => {
                 let _ = args.next();
                 let sub = args.next().ok_or_else(|| {
-                    "missing snapshot subcommand (expected: export <file> | import <file> | inspect <file>)"
+                    "missing snapshot subcommand (expected export, import, inspect or serve)"
                         .to_string()
                 })?;
-                let path_arg = args
-                    .next()
-                    .ok_or_else(|| format!("missing file path for `snapshot {sub} <file>`"))?;
+                let mut file = || {
+                    args.next()
+                        .map(PathBuf::from)
+                        .ok_or_else(|| format!("missing file path for `snapshot {sub} <file>`"))
+                };
+                tui = false;
                 match sub.as_str() {
-                    "export" => {
-                        snapshot_action = Some(SnapshotAction::Export(PathBuf::from(path_arg)));
-                        tui = false;
-                    }
-                    "import" => {
-                        snapshot_action = Some(SnapshotAction::Import(PathBuf::from(path_arg)));
-                        tui = false;
-                    }
-                    "inspect" => {
-                        return Ok(CliAction::SnapshotInspect(PathBuf::from(path_arg)));
-                    }
+                    "serve" => snapshot_action = Some(SnapshotAction::Serve),
+                    "export" => snapshot_action = Some(SnapshotAction::Export(file()?)),
+                    "import" => snapshot_action = Some(SnapshotAction::Import(file()?)),
+                    "inspect" => return Ok(CliAction::SnapshotInspect(file()?)),
                     other => {
                         return Err(format!(
-                            "unknown snapshot subcommand '{other}' (expected export | import | inspect)"
+                            "unknown snapshot subcommand '{other}' (expected export | import | inspect | serve)"
                         ));
                     }
                 }
@@ -17090,6 +17178,7 @@ fn usage() -> String {
         "  scan-supply     Alias for --scan-supply",
         "  scan-fluxnodes  Alias for --scan-fluxnodes",
         "  snapshot export <file>   Export a consensus snapshot (prints file_sha256 for verification)",
+        "  snapshot serve           Accept one local authenticated loadtxoutset before first startup",
         "  snapshot import <file> --expected-checksum <sha256> [--background-verify] [--assumeutxo-checkpoint <spec>] [--allow-unverified-snapshot]  Import a snapshot into an empty DB",
         "  snapshot inspect <file>  Inspect snapshot header metadata without modifying DB",
         "",
@@ -17126,7 +17215,7 @@ fn usage() -> String {
         "  --blockfilterindex  Maintain BIP 157/158 basic compact block filters & advertise NODE_COMPACT_FILTERS (off by default)",
         "  --db-info  Print DB/flatfile size breakdown and fjall telemetry, then exit",
         "  --db-info-keys  Like --db-info, but also counts keys/bytes in each DB partition (slow)",
-        "  --db-integrity  Print DB/flatfile sanity + verify last 288 blocks (checklevel 5), then exit nonzero on failure",
+        "  --db-integrity  Check up to 288 local blocks and enabled indexes, reporting skipped checks",
         "  --scan-flatfiles  Scan flatfiles for block index mismatches, then exit",
         "  --scan-supply  Scan blocks in the local DB and print coinbase totals, then exit",
         "  --scan-fluxnodes  Scan fluxnode records in the local DB and print summary stats, then exit",

@@ -1,0 +1,164 @@
+"""Release binary regression tests. All data and cookies belong to temporary regtest nodes."""
+
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+
+BIN = Path(os.environ.get("FLUXD_BIN_DIR", "target/release")).resolve()
+HOST = "127.0.0.1"
+REGTEST_GENESIS = "01998760a88dc2b5715f69d2f18c1d90e0b604612242d9099eaff3048dd1e0ce"
+
+
+class DaemonTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="flux-regtest-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = dict(os.environ, HOME=temp.name, XDG_CONFIG_HOME=temp.name)
+        self.ports = {}
+
+    @staticmethod
+    def free_port():
+        with socket.socket() as sock:
+            sock.bind((HOST, 0))
+            return sock.getsockname()[1]
+
+    def command(self, name, *options):
+        if name not in self.ports:
+            self.ports[name] = self.free_port()
+        listen = [] if "--p2p-addr" in options else ["--no-p2p-listen"]
+        return [BIN / "fluxd-rust", *options, "--regtest", "--headless", *listen,
+                "--data-dir", self.root / name, "--rpc-addr", f"{HOST}:{self.ports[name]}"]
+
+    def start(self, name, *options):
+        log = (self.root / f"{name}.log").open("ab")
+        self.addCleanup(log.close)
+        proc = subprocess.Popen(self.command(name, *options), env=self.env,
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+
+        self.addCleanup(cleanup)
+        # Probe the first available listener. Retrying a missing tip would hide
+        # a startup race from clients that issue a request as soon as RPC binds.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            self.assertIsNone(proc.poll(), f"{name} exited during startup")
+            if (self.root / name / "rpc.cookie").exists():
+                try:
+                    with socket.create_connection((HOST, self.ports[name]), timeout=0.2):
+                        return proc
+                except OSError:
+                    pass
+            time.sleep(0.001)
+        self.fail(f"{name} did not start")
+
+    def cli(self, name, *args):
+        return subprocess.run([BIN / "fluxd-cli", "-regtest", f"-datadir={self.root / name}",
+                               f"-rpcport={self.ports[name]}", *args], capture_output=True,
+                              timeout=15, env=self.env, check=True).stdout.strip()
+
+    def stop(self, proc, name):
+        self.assertIn(b"stopping", self.cli(name, "stop"))
+        self.assertEqual(proc.wait(timeout=10), 0)
+        for cookie in ("rpc.cookie", ".cookie", "rpc.regtest.cookie"):
+            self.assertFalse((self.root / name / cookie).exists())
+
+    def test_health_and_shutdown(self):
+        for name, flags in (("standard", []), ("lite", ["--lite"]), ("index", ["--explorer"])):
+            with self.subTest(name=name):
+                proc = self.start(name, *flags)
+                info = json.loads(self.cli(name, "getblockchaininfo"))
+                self.assertEqual(info["pruned"], name == "lite")
+                self.assertEqual(info["bestblockhash"], REGTEST_GENESIS)
+                header = json.loads(self.cli(name, "getblockheader", info["bestblockhash"]))
+                self.assertEqual(header["hash"], info["bestblockhash"])
+                raw = self.cli(name, "getblockheader", info["bestblockhash"], "false")
+                self.assertTrue(bytes.fromhex(raw.decode()))
+                self.assertEqual(self.cli(name, "verifychain"), b"true")
+                if name != "index":
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        self.cli(name, "verifychain", "3")
+                    self.assertIn(b"txindex", error.exception.stderr)
+                self.stop(proc, name)
+                output = subprocess.run(self.command(name, "--db-integrity", *flags), env=self.env,
+                                        timeout=15, check=True, capture_output=True)
+                report = json.loads(output.stdout)["verifychain"]
+                self.assertEqual(report["checked_blocks"], 1)
+                self.assertEqual(report["skipped_indexes"], [] if name == "index" else
+                                 ["txindex", "spentindex", "addressindex"])
+
+    def test_shutdown_with_regtest_peer(self):
+        addr = f"{HOST}:{self.free_port()}"
+        listener = self.start("listener", "--lite", "--p2p-addr", addr)
+        client = self.start("peer", "--addnode", addr)
+        for _ in range(100):
+            if (json.loads(self.cli("listener", "getpeerinfo"))
+                    and json.loads(self.cli("peer", "getpeerinfo"))):
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("manual regtest peers did not pair")
+        self.stop(client, "peer")
+        self.stop(listener, "listener")
+
+    def test_snapshot_import_and_restart(self):
+        proc = self.start("source")
+        tip = self.cli("source", "getbestblockhash")
+        self.assertEqual(tip, REGTEST_GENESIS.encode())
+        self.stop(proc, "source")
+        snapshot = self.root / "genesis.snapshot"
+        subprocess.run(self.command("source", "snapshot", "export", snapshot),
+                       env=self.env, check=True, timeout=15, capture_output=True)
+        digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+        for name, flags in (("offline", []), ("background", ["--background-verify"]),
+                            ("lite", ["--lite"]), ("both", ["--lite", "--background-verify"])):
+            with self.subTest(name=name):
+                subprocess.run(self.command(name, "snapshot", "import", snapshot,
+                                            "--expected-checksum", digest, *flags),
+                               env=self.env, check=True, timeout=15, capture_output=True)
+                self.check_import(name, flags, tip)
+
+        server = self.start("rpc", "snapshot", "serve", "--assumeutxo-checkpoint",
+                            f"0:{tip.decode()}:{digest}")
+        unauthenticated = http.client.HTTPConnection(HOST, self.ports["rpc"], timeout=5)
+        self.addCleanup(unauthenticated.close)
+        unauthenticated.request("POST", "/", body=b"{}")
+        self.assertEqual(unauthenticated.getresponse().status, 401)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cli("rpc", "getwalletinfo")
+        for background in ("false", "true"):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.cli("rpc", "loadtxoutset", str(snapshot), "0" * 64, background)
+            self.assertIn(b"checkpoint", error.exception.stderr.lower())
+        result = json.loads(self.cli("rpc", "loadtxoutset", str(snapshot), digest))
+        self.assertEqual(result["tip_hash"].encode(), tip)
+        self.assertEqual(server.wait(timeout=10), 0)
+        self.check_import("rpc", [], tip)
+        retry = subprocess.run(self.command("rpc", "snapshot", "serve"), env=self.env,
+                               timeout=10, capture_output=True)
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertIn(b"empty chain database", retry.stderr)
+
+    def check_import(self, name, flags, tip):
+        proc = self.start(name, *flags)
+        self.assertEqual(self.cli(name, "getbestblockhash"), tip)
+        self.assertTrue(json.loads(self.cli(name, "getblockchaininfo"))["pruned"])
+        services = json.loads(self.cli(name, "getnetworkinfo"))["localservicesnames"]
+        self.assertNotIn("NETWORK", services)
+        self.assertNotIn("NETWORK_LIMITED", services)
+        self.stop(proc, name)
+
+
+if __name__ == "__main__":
+    unittest.main()

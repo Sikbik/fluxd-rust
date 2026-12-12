@@ -13,38 +13,52 @@
   - Tor/proxy policy fails closed: if `flux.conf` cannot be read or parsed (or contains a malformed `proxy=`, `tor=`, or `torlisten=` entry), non-loopback `--tui-attach` endpoints are refused
   - Attach mode is read-only for wallet and vault operations (use the in-process TUI or authenticated RPC / `fluxd-cli` to mutate vaults)
 
+## Startup
+
+Press any key or click to skip the splash. The message below the logo shows what the node is doing. The moving light is decorative. Monitor shows measured sync progress once the node reports its first update.
+
+## Terminal graphics
+
+Local Foot sessions use SIXEL graphics when the terminal reports usable pixel dimensions. This applies to the startup artwork, live charts, progress bars, meters and small navigation icons. Wider layouts show icons alongside the tab names. Shortcuts and labels stay visible on smaller screens.
+
+The TUI redraws only the graphics that change. Opening a dialog restores the character graphics behind it. Balances, addresses, QR codes and confirmation prompts stay in the terminal's text layer. SSH, tmux, GNU Screen, `NO_COLOR` and terminals with unknown pixel dimensions use character graphics throughout.
+
+- To use character art on Foot, launch with `FLUXD_TUI_SIXEL=0 fluxd-rust`.
+- To opt in on another local SIXEL terminal, use `FLUXD_TUI_SIXEL=1 fluxd-rust`.
+
 ## Layout
 
-The shell adapts to the terminal width and stays usable at `80x24`:
+The header keeps the eight tabs in the same order as their number keys. At `80x24`, shorter names leave room for the network and sync status. The header also identifies attached sessions, Tor or SOCKS5 routing, and Privacy Mode. The footer shows global controls on the left and shortcuts for the current task on the right.
 
-- **Compact** (under 96 columns): tabs collapse to numbers, badges shorten, no telemetry rail.
-- **Standard** (96 to 139 columns) and **Wide** (140+ columns): a clickable telemetry rail (node, meters & live sub-block pulse sparkline, network, FluxNode & PoN quick-action dock) sits beside the active tab. `b` toggles it.
-- The Emerald-Obsidian palette matches the high-density 2x2 quadrant-rendered startup medallion, with 1/8th-block gradient gauges, zero-gap 2x2 sub-pixel truecolor waveforms, dual-row gradient bar charts, and hover-reactive tiles/pills. Colors degrade cleanly to 256-color and monochrome terminals, and `NO_COLOR` is respected.
-- The header shows the network, sync state, process RAM, and a `TOR` badge whenever P2P traffic goes through a SOCKS5 proxy (in-process and attach mode).
-- Status messages appear as toasts that clear after 4 seconds.
+The side panel opens automatically at 116 columns and 24 rows. Wallet waits for 140 columns so that addresses and receive codes have more room. Press `b` to toggle the panel when there are at least 80 columns, or 116 in Wallet. On taller displays the panel adds network traffic, storage and validation times. Click a section to open its details.
+
+The emerald and obsidian colors match the startup logo. The TUI supports truecolor, 256 colors and monochrome, and respects `NO_COLOR`. Temporary status messages clear after four seconds.
 
 ## Navigation
 
-- `1` to `8`: jump directly to a tab:
-  1. **Monitor**: sync progress gauge, AssumeUTXO background verification progress or crimson fail-closed mismatch banner, a 4-tile clickable KPI strip (PoN Pulse / Sync Rate, Network Mesh, Mempool, Footprint), zero-gap 2x2 sub-pixel block/header throughput waveforms during initial sync, high-density dual-row gradient block-cadence and tx-count charts with missed-slot amber highlights and a live tip card once near the tip (plus pipeline validation latency when Advanced mode is on), and a live activity feed
-  2. **FluxNode**: FluxNode tier counts (Cumulus, Nimbus, Stratus), PoN validator readiness, FluxNode fleet watchtower & payout predictor cards, and benchmark/operator status
-  3. **Peers**: connected P2P peers with direct clickable sort pills (`Height`, `RTT`, `Role`, `Client`, `Traffic`), a stacked outbound/inbound ratio bar, and `/FluxdRust:0.1.0/`, BIP 324 `v2`, and `.onion` peers highlighted
-  4. **DB**: Fjall 3.1 telemetry (memory budget, journals, compactions, per-keyspace segments & sealed memtables), BIP 157/158 compact block filter index status and height, and AssumeUTXO background verification state
-  5. **Pool**: mempool utilization with direct clickable sort pills (`FeeRate`, `Fee`, `Size`, `Age`), a `Dry-Run VM (m)` button for read-only transaction simulation, and a sortable transaction table
-  6. **Wallet**: Standard (`t`/`z`) wallet with UTXO Coin Control & Collateral Lock Guard (`u`), **2-of-2 Mobile Multisig (SSP-Compatible)**, **Post Quantum Hash Vaults** (1-of-1, 2-of-2, and Time-Locked Inheritance/Clawback vaults via `k`), and the read-only Consensus VM Dry-Run Simulator (`m`)
-  7. **Logs**: in-TUI log ring buffer (and live `/logs` streaming in attach mode) with level filter, pause/follow, and live search
-  8. **Stats**: coin supply (Transparent, Sprout, Sapling), active local services (Electrum, Esplora, BIP 157/158 filters), a loopback-only clickable `Open Explorer` quick-launch pill, and validation latency by stage (header, script, shielded, connect, storage)
-- **Telemetry Rail**: displays node state, AssumeUTXO progress/mismatch meter, redacted Tor v3 `.onion` address with an explicit `Show`/`Hide` toggle when `--tor-listen` is active, an `Adv:on` active-services summary, and a clickable loopback `↗ Exp` quick-launch pill
+Click a tab or press its number.
+
+| Key | Tab | What you can do |
+| --- | --- | --- |
+| `1` | Monitor | Follow sync progress and snapshot verification. Near the tip, compare block times and transaction counts. On wide screens recent blocks appear beside the live log. |
+| `2` | FluxNode | Check network tiers, PoN readiness, benchmark results and watched nodes. Press `g` to manage nodes in your wallet and `Esc` to return. |
+| `3` | Peers | Check traffic, connection direction and transport. Click a sort control to change order. |
+| `4` | Storage | Inspect database memory, journals, compactions, keyspaces and block filter indexing. |
+| `5` | Mempool | Inspect pending transactions, sort by fee rate, fee, size or age, and test a transaction with `m`. |
+| `6` | Wallet | Send and receive, manage addresses, set up mobile signing and vaults, or open FluxNodes & PA. |
+| `7` | Logs | Search, pause or filter local and attached logs. |
+| `8` | Stats | Check coin supply, services and validation time. Open the local explorer when available. |
+
 - `Tab` / `Shift+Tab` / `←` / `→`: cycle tabs
-- `/`, `:` or `Ctrl+K`: open the command palette (on the Logs tab `/` starts a log search; use `:` or `Ctrl+K` there), including `/simulate`, `/timelock`, and `/explorer`. Type to fuzzy-filter, `↑` / `↓` to select, `Enter` or a single click to run, `Esc` to dismiss.
+- Open the command palette with `/`, `:` or `Ctrl+K`. In Logs, `/` searches the log, so use `:` or `Ctrl+K` for commands. Type to filter, select with `↑` or `↓`, and press `Enter` or click to run. Press `Esc` to close. Try `/nodes`, `/simulate`, `/timelock` or `/explorer`.
 - `?`, `h` or `F1`: toggle the help overlay (scrollable)
 - `a`: toggle advanced metrics
 - `b`: toggle the telemetry rail
 - `Shift+P`: toggle **Privacy Mode** (also available via the clickable `Privacy:off` / `Privacy:on` footer pill, `/privacy` in the command palette, or `--tui-privacy` at launch). Turning Privacy Mode on immediately hides any revealed `.onion` address, SSP pairing QR, PQ backup seed, RPC password, or expanded QR popup, and masks wallet balances (`•••• FLUX`), transparent/Sapling/2-of-2/PQ/timelock addresses, txids, commit hashes, QR panels (replaced by a dimmed placeholder mosaic with a centered `[ Privacy Mode (P) ]` button), watched FluxNode identities (`node #N (hidden)`), Setup RPC username, and `$HOME` path prefixes (`~`) across Setup, Live Activity, and Logs.
 - `s` or `F2`: open the setup wizard (on the Peers and Pool tabs `s` cycles the sort column, so use `F2` there)
-- `q`: quit, after a confirmation (requests graceful shutdown in in-process mode). Inside text-entry modals `q` is just a letter.
+- Press `q` or choose `/quit` to request shutdown. Confirm with `q` or `Enter`, or cancel with `Esc`. In an attached session this detaches immediately and leaves the node running. Inside text fields `q` is a letter.
 - `Ctrl+C` twice within 2 seconds: graceful exit from anywhere, including modals
-- `Esc`: close the active modal, overlay, or command palette
+- Press `Esc` to close the active dialog or command palette.
 - Mouse: click tabs, KPI tiles, right-rail cards, direct sort pills, footer pills, and table rows; hovering highlights only the exact control or row under the pointer; the wheel scrolls the pane under the cursor; right-click an address or txid to open it in the explorer. While a modal or overlay is open, clicks and wheel events never reach the view behind it.
 - Shielded params: in-process TUI auto-downloads missing params (same as `--fetch-params`; disabled in Tor/proxy privacy mode so no clearnet downloads occur).
 
@@ -66,11 +80,28 @@ The shell adapts to the terminal width and stays usable at `80x24`:
 - `Ctrl+F`: fee / max toggle, `Ctrl+U`: clear the field
 - Paste is supported (bracketed paste). Line breaks never reach the field: they are dropped in address and amount inputs and become single spaces in a pasted seed phrase.
 
+## Address details and key export
+
+In **Wallet → Standard**, select an address and press `D` or click **Details**. Check the full address and its type. Use `c` to copy the public address or `Enter` to show its receive QR code. The **Explorer** action opens public address history on mainnet and can disclose the address to the explorer.
+
+1. Choose **Export private key** or **Export spending key** with `e`. Confirm the selected address before proceeding.
+2. Enter the wallet passphrase, even if the wallet is already unlocked. An existing unlock keeps its original timer. If the wallet was locked, the daemon stays locked to other callers. Only the selected key is available in this dialog.
+3. The key starts hidden. Press `r` to reveal it and again to hide it. To copy without revealing, press `c`, read the clipboard warning, then press `Enter`. Press `n` to cancel copying or `Esc` to close.
+
+The authorization expires after 30 seconds or sooner if you lock the wallet. Resizing hides the key. On terminals that report focus changes, switching away clears a partially entered passphrase or closes an authorized export. Terminal recording, screenshots and clipboard managers can retain a key. Only export on a trusted device and clear clipboard history after use.
+
+Transparent keys use Wallet Import Format (WIF). A Sapling extended spending key may control several shielded addresses. Keep a separate backup of imported keys. For a complete wallet file backup, press `W` in Standard.
+
+Export requires an encrypted local wallet with Privacy Mode off and no active integrity alert. Watch-only addresses have no spending key here. On a paired mobile multisig address or a hash vault, `D` explains recovery and `B` opens the existing backup screen. Both mobile signers need separate backups.
+
 ## Wallet Modes (`6:Wallet`)
 
-Press `[` / `]` (or click the wallet mode pills) to switch between:
+Click a wallet mode or use `[` and `]` to switch.
 
-- **Standard (`t`/`z`)**: Transparent & Sapling balance summaries, address list with receive QR, recent wallet transactions (`T` moves the focus to them), watch-only import (`i`, Standard mode only), and send modal (`x`).
+- **Standard** groups Send (`x`), Receive (`Enter`) and Coin Control (`u`) under Balances. Select an address to see its receive code. On a wide terminal, Copy address and Zoom sit above the code. Press `Esc` to leave Coin Control. Create a transparent address with `n` or a shielded address with `N`. Import a key with `K` or a watch-only address with `i`. Press `T` to switch between addresses and recent transactions. The optional Send memo is public on-chain and limited to 80 bytes.
+- **Security & recovery** in Standard shows the wallet lock and backup status. Use `E` to encrypt or unlock, `L` to lock, `B` for the recovery phrase, `W` for a wallet file backup and `R` for recovery.
+- **FluxNodes & PA** lists detected collateral. Select a node to see its status and use its owner address for rewards. Press `e` for setup, `V` for VPS information or `D` for delegates.
+- **Fusion Parallel Assets** lets you check one address at a time, even with no listed nodes. Click the address or press `N` to choose from collateral owners, Standard receive and imported addresses, and paired SSP receive addresses. Use the arrow keys and `Enter`, click a row, or press `n` in the panel to cycle. For an SSP `t3` address, complete pairing and confirm the Flux address in the 2-of-2 Mobile Multisig tab first. Press `s` in the list to jump to the first SSP address. Browsing stays local. Press `F` to check the displayed address, then `C` to review an available claim.
 - **2-of-2 Mobile Multisig (SSP-Compatible)**: BIP 48 `m/48'/19167'/0'/0'` 2-of-2 P2SH compatible with mobile SSP Key apps via the third-party public relay (`https://relay.sspwallet.io`) or the built-in self-hosted relay (`--ssp-relay-server`). Private Step 1 and Step 2 pairing QRs and pairing identifiers (`Wallet ID` and `Paired key`) are hidden by default behind a greyed-out synthetic QR mosaic with a centered `[ Show Pairing QR (v) ]` button; click the button or press `v` to reveal (and `[ Hide (v) ]` or `v` to hide again). Pressing `Enter` while hidden refuses to open the full-size QR popup, and pairing QRs re-hide automatically when switching tabs, switching wallet modes, or enabling Privacy Mode.
 - **Post Quantum Hash Vaults**: Mainnet-compatible P2SH hashlock + ECDSA vaults (1-of-1 and 2-of-2) backed by a 24-word BIP-39 deterministic master seed, single-use auto-archiving after spend, guarded seed rotation/recovery (with zeroized recovery seed input and automatic drop/re-seal of cached unsealed vault state when leaving the Wallet tab or when the wallet locks), and a dedicated **Time-Locked Vaults (`k`)** view tracking Inheritance and Clawback BIP 65 countdowns, expired-vault deposit warnings, live mempool spend alarms, and secret-safe CLI spend hints.
 - **Consensus VM Dry-Run Simulator (`m` or `/simulate`)**: Available from the Wallet and Pool tabs; paste raw transaction hex to execute read-only script VM, sigop, locktime, fee, and mempool policy checks without mutating chainstate or broadcasting.

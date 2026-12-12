@@ -1,19 +1,20 @@
 //! Animated Emerald Medallion startup splash screen for the `fluxd-rust` TUI.
 //!
-//! Renders the obsidian brushed-titanium medallion, recessed luminous emerald halo ring,
-//! and four 3D beveled frosted-glass Flux crystal shards using an analytic 2D signed-distance
-//! field (SDF) with 4x4 MSAA geometry precomputation. Precomputing static geometry once per
-//! viewport size keeps per-frame animation cost under a millisecond at ~30 FPS and releases
-//! the cache as soon as the splash completes or is dismissed.
+//! Both renderers use the same Flux geometry. Character art samples a 2 by 2
+//! quadrant grid per cell. The optional pixel renderer uses a square grid and
+//! paints once per viewport. The startup status and divider remain terminal text.
 
 use std::f64::consts::{FRAC_PI_4, PI};
 use std::time::Duration;
 
-use ratatui::layout::{Alignment, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use ratatui::Frame;
+
+mod sixel;
+mod wordmark;
+pub(crate) use sixel::{Placement, Sixel};
 
 /// Total runtime of the startup splash animation before automatic handoff to the dashboard.
 pub(crate) const SPLASH_DURATION: Duration = Duration::from_millis(2350);
@@ -96,8 +97,13 @@ const SHARD_POLYS: [&[(f64, f64)]; 4] = [
     FLUX_POLY_BOTTOM,
 ];
 
-/// Sub-cell 1/8th horizontal block glyphs for ultra-smooth progress animation.
-const PARTIAL_BLOCKS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+/// Reuse the four original paths for the small, flat mark in the tab bar.
+pub(crate) fn mark_distance(x: f64, y: f64) -> f64 {
+    SHARD_POLYS
+        .iter()
+        .map(|poly| polygon_sdf_normal(x + SVG_CENTER_X, y + SVG_CENTER_Y, poly).0)
+        .fold(f64::INFINITY, f64::min)
+}
 
 /// Color fidelity requested by the TUI renderer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,7 +147,8 @@ struct CachedPixel {
 /// Inputs required to render one frame of the startup splash.
 pub(crate) struct SplashRenderParams<'a> {
     pub progress: f64,
-    pub stage_index: usize,
+    pub pixels: Option<Placement>,
+    pub session: &'a str,
     pub startup_status: Option<&'a str>,
     pub version: &'a str,
     pub mode: SplashPaletteMode,
@@ -164,7 +171,7 @@ impl SplashCache {
         let pix = &self.pixels[py * self.sub_w + px];
 
         // Phase 1: Smooth radial emergence of the obsidian titanium medallion (no pixel stepping).
-        let med_global = smoothstep_f32(0.00, 0.22, p);
+        let med_global = 0.38 + 0.62 * smoothstep_f32(0.00, 0.22, p);
         let radial_wave = smoothstep_f32(pix.r * 0.13, pix.r * 0.13 + 0.15, p);
         let med_reveal = (med_global * 0.65 + radial_wave * 0.35).clamp(0.0, 1.0);
 
@@ -252,7 +259,7 @@ impl SplashCache {
 
             // Razor-crisp glowing neon emerald ring core + blazing mint spark heads.
             if pix.ring_core > 0.0 {
-                let core_a = (pix.ring_core * (ring_lit * breath)).clamp(0.0, 1.0);
+                let core_a = (pix.ring_core * (ring_lit * breath) * 1.35).clamp(0.0, 1.0);
                 metal = lerp_rgb(metal, [128.0, 255.0, 214.0], core_a);
                 let spark_a =
                     (pix.ring_core * (spark_flare + impact_t * impact_loc * 0.90)).clamp(0.0, 1.0);
@@ -324,15 +331,16 @@ impl SplashCache {
     fn build(size: usize) -> Self {
         // 2x2 subpixel quadrants per terminal cell (`sub_w = 2 * cols`, `sub_h = 2 * rows = cols`),
         // with 2x2 MSAA inside every quadrant (16 SDF evaluations per terminal cell).
-        const MSAA: usize = 2;
-        let sub_w = size * 2;
-        let sub_h = size;
+        Self::grid::<2>(size * 2, size)
+    }
+
+    fn grid<const MSAA: usize>(sub_w: usize, sub_h: usize) -> Self {
         let inv_samples = 1.0 / (MSAA * MSAA) as f64;
         let inv_w = 2.0 / sub_w as f64;
         let inv_h = 2.0 / sub_h as f64;
         let sub_step = 1.0 / MSAA as f64;
         // Ensure the neon ring filament remains razor-crisp even on small 80x24 terminals.
-        let ring_sigma = 0.0115_f64.max(1.00 / sub_h as f64);
+        let ring_sigma = 0.0125_f64.max(1.12 / sub_h as f64);
 
         // Pre-transform the 4 official Flux SVG polygons into normalized [-1, 1] space.
         let norm_polys: [Vec<(f64, f64)>; 4] = std::array::from_fn(|i| {
@@ -506,169 +514,213 @@ impl SplashCache {
         }
 
         Self {
-            size,
+            size: sub_h,
             sub_w,
             pixels,
         }
     }
 }
 
-/// Computes the responsive medallion width in terminal columns (always even; renders at
-/// `size * 2` horizontal by `size` vertical 2x2 quadrant micro-pixels).
-pub(crate) fn choose_logo_size(area: Rect) -> usize {
-    // Reserve rows for breathing space + wordmark + subtitle + stages + bar + status.
-    let chrome_rows: u16 = if area.height >= 30 { 11 } else { 8 };
-    let avail_rows = area.height.saturating_sub(chrome_rows) as usize;
-    let max_by_height = avail_rows * 2;
-    let max_by_width = area.width.saturating_sub(6) as usize;
-    let even = (max_by_height.min(max_by_width).min(96)) & !1;
-    if even < 20 {
-        0
-    } else {
-        even
+impl SplashRenderParams<'_> {
+    fn color(&self, [r, g, b]: [f32; 3]) -> Color {
+        match self.mode {
+            SplashPaletteMode::Mono => Color::Reset,
+            _ => (self.map_rgb)(r as u8, g as u8, b as u8),
+        }
     }
 }
 
-/// Renders the animated emerald medallion startup splash directly into `frame`.
+/// Use the width of a landscape terminal for the logo. Narrow windows stack the
+/// lettering below it. Neither the current startup message nor the animation can
+/// change these rectangles.
+#[derive(Debug)]
+struct SplashLayout {
+    logo: Rect,
+    text: Rect,
+    large_type: bool,
+    gap: u16,
+}
+
+impl SplashLayout {
+    fn new(area: Rect) -> Self {
+        let large_type = area.width >= wordmark::WIDTH + 4 && area.height >= 12;
+        let wide = area.width >= wordmark::WIDTH + 46 && area.height >= 14;
+        let gap = u16::from(wide || area.height >= 22);
+        let title_rows = if large_type { wordmark::HEIGHT } else { 1 };
+        let text_h = title_rows + 3 + 2 * gap;
+        let text_w = if large_type {
+            wordmark::WIDTH
+        } else {
+            area.width.saturating_sub(2).min(56)
+        };
+        let (logo_w, logo_h) = if wide {
+            (area.width - text_w - 16, area.height - area.height / 3)
+        } else {
+            (
+                area.width.saturating_sub(4),
+                area.height.saturating_sub(text_h + 2),
+            )
+        };
+        let size = logo_w.min(logo_h.saturating_mul(2)).min(72) & !1;
+        let size = if size >= 20 { size } else { 0 };
+        let height = size / 2;
+        let (logo, text) = if wide {
+            let x = area.x + (area.width - size - text_w - 4) / 2;
+            (
+                Rect::new(x, area.y + (area.height - height) / 2, size, height),
+                Rect::new(
+                    x + size + 4,
+                    area.y + (area.height - text_h) / 2,
+                    text_w,
+                    text_h,
+                ),
+            )
+        } else {
+            let sep = u16::from(height > 0);
+            let y = area.y + area.height.saturating_sub(height + sep + text_h) / 2;
+            (
+                Rect::new(area.x + (area.width - size) / 2, y, size, height),
+                Rect::new(
+                    area.x + (area.width - text_w) / 2,
+                    y + height + sep,
+                    text_w,
+                    text_h,
+                ),
+            )
+        };
+        Self {
+            logo,
+            text,
+            large_type,
+            gap,
+        }
+    }
+}
+
+/// Write the quadrant cells directly into the terminal buffer. The surrounding canvas
+/// is already painted and does not have to be redrawn for each row of the mark.
+fn draw_medallion(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    cache: &SplashCache,
+    params: &SplashRenderParams<'_>,
+) {
+    let buf = frame.buffer_mut();
+    let progress = if params.pixels.is_some() {
+        1.0
+    } else {
+        params.progress
+    };
+    for y in 0..area.height {
+        for x in 0..area.width {
+            let sx = usize::from(x) * 2;
+            let sy = usize::from(y) * 2;
+            let tl = cache.sample_rgb(sx, sy, progress);
+            let tr = cache.sample_rgb(sx + 1, sy, progress);
+            let bl = cache.sample_rgb(sx, sy + 1, progress);
+            let br = cache.sample_rgb(sx + 1, sy + 1, progress);
+            let cell = &mut buf[(area.x + x, area.y + y)];
+            if params.mode == SplashPaletteMode::Mono {
+                cell.set_symbol(mono_quadrant_block(tl, tr, bl, br));
+            } else {
+                let (glyph, fg, bg) = best_quadrant_cell(tl, tr, bl, br);
+                cell.set_symbol(glyph)
+                    .set_fg((params.map_rgb)(fg.0, fg.1, fg.2))
+                    .set_bg((params.map_rgb)(bg.0, bg.1, bg.2));
+            }
+        }
+    }
+}
+
+/// This light travels along a divider. Database and parameter loading have no
+/// measured percentage, so only the real startup message reports their state.
+fn draw_divider(frame: &mut Frame<'_>, area: Rect, params: &SplashRenderParams<'_>) {
+    let buf = frame.buffer_mut();
+    for x in 0..area.width {
+        let t = x as f32 / area.width as f32;
+        let d = (t - (params.progress as f32 * 1.4 - 0.2)).abs();
+        let light = (1. - d / 0.18).max(0.).powi(2);
+        let color = params.color(lerp_rgb([30., 70., 66.], [100., 255., 210.], light));
+        let symbol = if x == 0 {
+            "╶"
+        } else if x + 1 == area.width {
+            "╴"
+        } else {
+            "─"
+        };
+        buf[(area.x + x, area.y)].set_symbol(symbol).set_fg(color);
+    }
+}
+
 pub(crate) fn draw_emerald_splash(
     frame: &mut Frame<'_>,
     cache_slot: &mut Option<SplashCache>,
     params: &SplashRenderParams<'_>,
 ) {
     let area = frame.area();
-    let progress = params.progress.clamp(0.0, 1.0);
-    let bg_color = (params.map_rgb)(8, 12, 16);
-    let base_style = match params.mode {
-        SplashPaletteMode::Mono => Style::default(),
-        _ => Style::default().bg(bg_color),
-    };
+    if area.width < 24 || area.height < 7 {
+        return;
+    }
+    let layout = SplashLayout::new(area);
+    let logo = params.pixels.map_or(layout.logo, |p| p.fallback);
+    if logo.width > 0 {
+        let cache = SplashCache::for_size(cache_slot, logo.width.into());
+        draw_medallion(frame, logo, cache, params);
+    }
 
-    let logo_px = choose_logo_size(area);
-    let logo_rows = (logo_px / 2) as u16;
-    let show_subtitle = area.height >= 15;
-    let show_stages = area.height >= 18 && area.width >= 48;
-    let spacious_bar = area.height >= 26;
-    let chrome_rows: u16 = 1 /* wordmark */
-        + u16::from(show_subtitle)
-        + 1 /* spacer */
-        + u16::from(show_stages)
-        + u16::from(show_stages && spacious_bar) /* gap between stages and bar */
-        + 1 /* progress bar */
-        + u16::from(spacious_bar) /* gap between bar and status */
-        + 1; /* status + skip hint */
-    let total_height = if logo_rows > 0 {
-        logo_rows + 1 + chrome_rows
+    let mut y = layout.text.y;
+    let width = layout.text.width;
+    let row = |y| Rect::new(layout.text.x, y, width, 1);
+    let normal = Style::default().fg(params.color([232., 244., 242.]));
+    let strong = normal.add_modifier(Modifier::BOLD);
+    let accent = strong.fg(params.color([82., 246., 198.]));
+    let muted = Style::default().fg(params.color([124., 156., 154.]));
+    if layout.large_type {
+        wordmark::draw(frame, layout.text, params);
+        y += wordmark::HEIGHT;
     } else {
-        chrome_rows
-    };
-
-    let top = area.y + area.height.saturating_sub(total_height) / 2;
-    let mut y = top;
-
-    // 1. High-density 2x2 quadrant-partitioned emerald medallion (4 subpixels per cell, zero gaps).
-    if logo_px > 0 {
-        let cache = SplashCache::for_size(cache_slot, logo_px);
-        let mut logo_lines: Vec<Line<'static>> = Vec::with_capacity(logo_rows as usize);
-        for row_idx in 0..logo_rows as usize {
-            let mut spans: Vec<Span<'static>> = Vec::with_capacity(logo_px);
-            let sy = row_idx * 2;
-            for col in 0..logo_px {
-                let sx = col * 2;
-                let tl = cache.sample_rgb(sx, sy, progress);
-                let tr = cache.sample_rgb(sx + 1, sy, progress);
-                let bl = cache.sample_rgb(sx, sy + 1, progress);
-                let br = cache.sample_rgb(sx + 1, sy + 1, progress);
-                if params.mode == SplashPaletteMode::Mono {
-                    spans.push(Span::raw(mono_quadrant_block(tl, tr, bl, br)));
-                } else {
-                    let (glyph, fg_rgb, bg_rgb) = best_quadrant_cell(tl, tr, bl, br);
-                    spans.push(Span::styled(
-                        glyph,
-                        Style::default()
-                            .fg((params.map_rgb)(fg_rgb.0, fg_rgb.1, fg_rgb.2))
-                            .bg((params.map_rgb)(bg_rgb.0, bg_rgb.1, bg_rgb.2)),
-                    ));
-                }
-            }
-            logo_lines.push(Line::from(spans).alignment(Alignment::Center));
-        }
-        let draw_rows = logo_rows.min(area.bottom().saturating_sub(y));
-        if draw_rows > 0 {
-            frame.render_widget(
-                Paragraph::new(logo_lines).style(base_style),
-                Rect::new(area.x, y, area.width, draw_rows),
-            );
-        }
-        y = y.saturating_add(logo_rows + 1);
-    }
-
-    let mut render_row = |line: Line<'static>, y_pos: &mut u16| {
-        if *y_pos < area.bottom() {
-            frame.render_widget(
-                Paragraph::new(vec![line]).style(base_style),
-                Rect::new(area.x, *y_pos, area.width, 1),
-            );
-        }
-        *y_pos = y_pos.saturating_add(1);
-    };
-
-    // 2. Centered fixed-width wordmark with smooth per-character luminance wave (zero jitter).
-    let wordmark = build_wordmark_line(progress, params.mode, params.map_rgb);
-    render_row(wordmark, &mut y);
-
-    // 3. Subtitle + PURE RUST pill line with smooth fade-in.
-    if show_subtitle {
-        let sub_alpha = smoothstep_f64(0.22, 0.50, progress) as f32;
-        let subtitle = build_subtitle_line(
-            area.width,
-            params.version,
-            sub_alpha,
-            params.mode,
-            params.map_rgb,
+        frame.render_widget(
+            Line::styled("F L U X D - R U S T", accent).centered(),
+            row(y),
         );
-        render_row(subtitle, &mut y);
+        y += 1;
     }
-
-    y = y.saturating_add(1);
-
-    // 4. Four-stage boot pipeline tracker.
-    if show_stages {
-        let stage_alpha = smoothstep_f64(0.16, 0.44, progress) as f32;
-        let stages = build_stage_line(
-            params.stage_index,
-            progress,
-            stage_alpha,
-            params.mode,
-            params.map_rgb,
-        );
-        render_row(stages, &mut y);
-        if spacious_bar {
-            y = y.saturating_add(1);
-        }
+    y += layout.gap;
+    let version = format!("v{}", params.version);
+    let protocol = format!("Protocol {}", fluxd_consensus::constants::PROTOCOL_VERSION);
+    let mut metadata = vec![Span::styled(params.session.to_owned(), accent)];
+    if usize::from(width) >= params.session.len() + version.len() + protocol.len() + 8 {
+        metadata.push(Span::styled("  ·  ", muted));
+        metadata.push(Span::styled(protocol, muted));
     }
-
-    // 5. Sub-cell 1/8th-block emerald gradient progress bar.
-    let bar_width = area.width.saturating_sub(10).clamp(16, 48) as usize;
-    let bar_line = build_emerald_progress_bar(progress, bar_width, params.mode, params.map_rgb);
-    render_row(bar_line, &mut y);
-
-    if spacious_bar {
-        y = y.saturating_add(1);
-    }
-
-    // 6. Startup status + subtle skip hint.
-    let status_alpha = smoothstep_f64(0.10, 0.34, progress) as f32;
-    let status_text = params
-        .startup_status
-        .unwrap_or("Ready  ·  launching terminal dashboard");
-    let status_line = build_status_line(
-        area.width,
-        status_text,
-        status_alpha,
-        params.mode,
-        params.map_rgb,
+    frame.render_widget(Line::from(metadata), row(y));
+    let right = |n: u16| Rect::new(layout.text.right() - n, y, n, 1);
+    frame.render_widget(
+        Line::styled(version.as_str(), strong),
+        right((version.len() as u16).min(width)),
     );
-    render_row(status_line, &mut y);
+    y += layout.gap + 1;
+    draw_divider(frame, row(y), params);
+    y += 1;
+    let hint = if width >= 52 {
+        "Press any key to skip"
+    } else {
+        "Any key to skip"
+    };
+    let status_w = width.saturating_sub(hint.len() as u16 + 2);
+    let status = Line::from(vec![
+        Span::styled("● ", accent),
+        Span::styled(
+            params.startup_status.unwrap_or("Opening dashboard…"),
+            normal,
+        ),
+    ]);
+    frame.render_widget(status, Rect::new(layout.text.x, y, status_w, 1));
+    let w = hint.len() as u16;
+    frame.render_widget(
+        Line::styled(hint, muted),
+        Rect::new(layout.text.right() - w, y, w, 1),
+    );
 }
 
 /// Shades the brushed dark-titanium outer bezel, milled ring groove, and inner obsidian plate.
@@ -870,343 +922,6 @@ fn polygon_sdf_normal(px: f64, py: f64, poly: &[(f64, f64)]) -> (f64, f64, f64) 
     };
 
     (if inside { -dist } else { dist }, nx, ny)
-}
-
-fn build_wordmark_line(
-    progress: f64,
-    mode: SplashPaletteMode,
-    map_rgb: fn(u8, u8, u8) -> Color,
-) -> Line<'static> {
-    let letters: &[(&str, [f32; 3])] = &[
-        ("F", [240.0, 248.0, 247.0]),
-        (" ", CANVAS_BG),
-        ("L", [240.0, 248.0, 247.0]),
-        (" ", CANVAS_BG),
-        ("U", [240.0, 248.0, 247.0]),
-        (" ", CANVAS_BG),
-        ("X", [240.0, 248.0, 247.0]),
-        (" ", CANVAS_BG),
-        ("D", [240.0, 248.0, 247.0]),
-        (" ", CANVAS_BG),
-        ("-", [54.0, 244.0, 178.0]),
-        (" ", CANVAS_BG),
-        ("R", [240.0, 248.0, 247.0]),
-        (" ", CANVAS_BG),
-        ("U", [240.0, 248.0, 247.0]),
-        (" ", CANVAS_BG),
-        ("S", [240.0, 248.0, 247.0]),
-        (" ", CANVAS_BG),
-        ("T", [240.0, 248.0, 247.0]),
-    ];
-
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(letters.len());
-    let n = letters.len() as f64;
-    for (idx, &(ch, target)) in letters.iter().enumerate() {
-        let frac = idx as f64 / n;
-        let t = smoothstep_f64(0.12 + frac * 0.22, 0.30 + frac * 0.22, progress) as f32;
-        if mode == SplashPaletteMode::Mono {
-            let shown = if t > 0.35 { ch } else { " " };
-            spans.push(Span::styled(
-                shown,
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            let c = lerp_rgb(CANVAS_BG, target, t);
-            // Subtle passing mint glint across the wordmark during the sheen phase.
-            let glint = smoothstep_f64(0.60 + frac * 0.14, 0.68 + frac * 0.14, progress)
-                * (1.0 - smoothstep_f64(0.68 + frac * 0.14, 0.80 + frac * 0.14, progress));
-            let lit = if ch == " " {
-                CANVAS_BG
-            } else {
-                add_rgb(c, [92.0, 255.0, 208.0], glint as f32 * 0.48)
-            };
-            spans.push(Span::styled(
-                ch,
-                Style::default()
-                    .fg(map_rgb(
-                        lit[0].round().clamp(0.0, 255.0) as u8,
-                        lit[1].round().clamp(0.0, 255.0) as u8,
-                        lit[2].round().clamp(0.0, 255.0) as u8,
-                    ))
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-    }
-
-    Line::from(spans).alignment(Alignment::Center)
-}
-
-fn build_subtitle_line(
-    width: u16,
-    version: &str,
-    alpha: f32,
-    mode: SplashPaletteMode,
-    map_rgb: fn(u8, u8, u8) -> Color,
-) -> Line<'static> {
-    let show_pill = width >= 66;
-    let parts: Vec<String> = if width >= 78 {
-        vec![
-            "Flux Full Node".to_string(),
-            format!("v{version}"),
-            "Consensus Parity v9.1.0".to_string(),
-            "Proto 170021".to_string(),
-        ]
-    } else if width >= 54 {
-        vec![
-            "Pure-Rust Flux Node".to_string(),
-            format!("v{version}"),
-            "Proto 170021".to_string(),
-        ]
-    } else {
-        vec!["Flux Full Node".to_string(), format!("v{version}")]
-    };
-
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(parts.len() * 2 + 4);
-    let txt_rgb = lerp_rgb(CANVAS_BG, [146.0, 178.0, 182.0], alpha);
-    let sep_rgb = lerp_rgb(CANVAS_BG, [44.0, 204.0, 152.0], alpha);
-
-    if show_pill {
-        if mode == SplashPaletteMode::Mono {
-            spans.push(Span::styled(
-                "[PURE RUST]",
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                "  ·  ",
-                Style::default().add_modifier(Modifier::DIM),
-            ));
-        } else {
-            let pill_bg = lerp_rgb(CANVAS_BG, [14.0, 38.0, 34.0], alpha);
-            let dot_fg = lerp_rgb(CANVAS_BG, [66.0, 245.0, 179.0], alpha);
-            let pill_txt = lerp_rgb(CANVAS_BG, [196.0, 232.0, 222.0], alpha);
-            let bg_c = map_rgb(pill_bg[0] as u8, pill_bg[1] as u8, pill_bg[2] as u8);
-            spans.push(Span::styled(
-                " ● ",
-                Style::default()
-                    .fg(map_rgb(dot_fg[0] as u8, dot_fg[1] as u8, dot_fg[2] as u8))
-                    .bg(bg_c),
-            ));
-            spans.push(Span::styled(
-                "PURE RUST ",
-                Style::default()
-                    .fg(map_rgb(
-                        pill_txt[0] as u8,
-                        pill_txt[1] as u8,
-                        pill_txt[2] as u8,
-                    ))
-                    .bg(bg_c)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                "  ·  ",
-                Style::default().fg(map_rgb(
-                    sep_rgb[0] as u8,
-                    sep_rgb[1] as u8,
-                    sep_rgb[2] as u8,
-                )),
-            ));
-        }
-    }
-
-    for (idx, part) in parts.into_iter().enumerate() {
-        if idx > 0 {
-            let sep_style = if mode == SplashPaletteMode::Mono {
-                Style::default().add_modifier(Modifier::DIM)
-            } else {
-                Style::default().fg(map_rgb(
-                    sep_rgb[0] as u8,
-                    sep_rgb[1] as u8,
-                    sep_rgb[2] as u8,
-                ))
-            };
-            spans.push(Span::styled("  ·  ", sep_style));
-        }
-        let style = if mode == SplashPaletteMode::Mono {
-            Style::default()
-        } else {
-            Style::default().fg(map_rgb(
-                txt_rgb[0] as u8,
-                txt_rgb[1] as u8,
-                txt_rgb[2] as u8,
-            ))
-        };
-        spans.push(Span::styled(part, style));
-    }
-
-    Line::from(spans).alignment(Alignment::Center)
-}
-
-fn build_stage_line(
-    current: usize,
-    progress: f64,
-    alpha: f32,
-    mode: SplashPaletteMode,
-    map_rgb: fn(u8, u8, u8) -> Color,
-) -> Line<'static> {
-    const STAGES: [&str; 4] = ["Database", "Params", "Network", "Ready"];
-    let pulse = (0.5 + 0.5 * (progress * 18.0).sin()) as f32;
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(STAGES.len() * 3);
-
-    for (idx, name) in STAGES.iter().enumerate() {
-        if idx > 0 {
-            let line_rgb = if idx <= current {
-                lerp_rgb(CANVAS_BG, [36.0, 138.0, 108.0], alpha)
-            } else {
-                lerp_rgb(CANVAS_BG, [38.0, 52.0, 66.0], alpha)
-            };
-            let style = if mode == SplashPaletteMode::Mono {
-                Style::default().add_modifier(Modifier::DIM)
-            } else {
-                Style::default().fg(map_rgb(
-                    line_rgb[0] as u8,
-                    line_rgb[1] as u8,
-                    line_rgb[2] as u8,
-                ))
-            };
-            spans.push(Span::styled(" ── ", style));
-        }
-
-        let (dot, dot_target, label_target, bold) = if idx < current {
-            ("● ", [50.0, 238.0, 172.0], [176.0, 218.0, 206.0], false)
-        } else if idx == current {
-            let glyph = if pulse > 0.5 { "◉ " } else { "◎ " };
-            let active_dot = lerp_rgb([46.0, 224.0, 166.0], [156.0, 255.0, 226.0], pulse);
-            (glyph, active_dot, [232.0, 248.0, 244.0], true)
-        } else {
-            ("○ ", [64.0, 82.0, 98.0], [78.0, 96.0, 114.0], false)
-        };
-
-        if mode == SplashPaletteMode::Mono {
-            let mut st = Style::default();
-            if bold {
-                st = st.add_modifier(Modifier::BOLD);
-            } else if idx > current {
-                st = st.add_modifier(Modifier::DIM);
-            }
-            spans.push(Span::styled(format!("{dot}{name}"), st));
-        } else {
-            let d = lerp_rgb(CANVAS_BG, dot_target, alpha);
-            let l = lerp_rgb(CANVAS_BG, label_target, alpha);
-            let mut l_style = Style::default().fg(map_rgb(l[0] as u8, l[1] as u8, l[2] as u8));
-            if bold {
-                l_style = l_style.add_modifier(Modifier::BOLD);
-            }
-            spans.push(Span::styled(
-                dot,
-                Style::default().fg(map_rgb(d[0] as u8, d[1] as u8, d[2] as u8)),
-            ));
-            spans.push(Span::styled(*name, l_style));
-        }
-    }
-
-    Line::from(spans).alignment(Alignment::Center)
-}
-
-/// Renders an ultra-smooth 1/8th-block horizontal emerald gradient progress bar.
-fn build_emerald_progress_bar(
-    progress: f64,
-    width: usize,
-    mode: SplashPaletteMode,
-    map_rgb: fn(u8, u8, u8) -> Color,
-) -> Line<'static> {
-    let eased = ease_out_cubic(progress.clamp(0.0, 1.0) as f32) as f64;
-    let total_eighths = (eased * (width * 8) as f64).round() as usize;
-    let full_cells = (total_eighths / 8).min(width);
-    let rem_eighths = total_eighths % 8;
-
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(width);
-    let track_bg = map_rgb(16, 26, 34);
-    let track_fg = map_rgb(30, 48, 56);
-
-    for col in 0..width {
-        let frac = if width > 1 {
-            col as f32 / (width - 1) as f32
-        } else {
-            1.0
-        };
-        if col < full_cells {
-            if mode == SplashPaletteMode::Mono {
-                spans.push(Span::raw("█"));
-            } else {
-                let c = emerald_bar_gradient(frac, col + 1 == full_cells && rem_eighths == 0);
-                spans.push(Span::styled(
-                    "█",
-                    Style::default().fg(map_rgb(c[0] as u8, c[1] as u8, c[2] as u8)),
-                ));
-            }
-        } else if col == full_cells && rem_eighths > 0 {
-            let ch = PARTIAL_BLOCKS[rem_eighths].to_string();
-            if mode == SplashPaletteMode::Mono {
-                spans.push(Span::raw(ch));
-            } else {
-                let c = emerald_bar_gradient(frac, true);
-                spans.push(Span::styled(
-                    ch,
-                    Style::default()
-                        .fg(map_rgb(c[0] as u8, c[1] as u8, c[2] as u8))
-                        .bg(track_bg),
-                ));
-            }
-        } else if mode == SplashPaletteMode::Mono {
-            spans.push(Span::styled(
-                "─",
-                Style::default().add_modifier(Modifier::DIM),
-            ));
-        } else {
-            spans.push(Span::styled("━", Style::default().fg(track_fg)));
-        }
-    }
-
-    Line::from(spans).alignment(Alignment::Center)
-}
-
-fn build_status_line(
-    width: u16,
-    status_text: &str,
-    alpha: f32,
-    mode: SplashPaletteMode,
-    map_rgb: fn(u8, u8, u8) -> Color,
-) -> Line<'static> {
-    let hint = if width >= 58 {
-        "   ·   press any key to skip"
-    } else {
-        "  ·  any key"
-    };
-    if mode == SplashPaletteMode::Mono {
-        return Line::from(vec![
-            Span::raw(status_text.to_string()),
-            Span::styled(hint, Style::default().add_modifier(Modifier::DIM)),
-        ])
-        .alignment(Alignment::Center);
-    }
-
-    let st_rgb = lerp_rgb(CANVAS_BG, [118.0, 144.0, 154.0], alpha);
-    let ht_rgb = lerp_rgb(CANVAS_BG, [68.0, 88.0, 98.0], alpha);
-    Line::from(vec![
-        Span::styled(
-            status_text.to_string(),
-            Style::default().fg(map_rgb(st_rgb[0] as u8, st_rgb[1] as u8, st_rgb[2] as u8)),
-        ),
-        Span::styled(
-            hint,
-            Style::default().fg(map_rgb(ht_rgb[0] as u8, ht_rgb[1] as u8, ht_rgb[2] as u8)),
-        ),
-    ])
-    .alignment(Alignment::Center)
-}
-
-fn emerald_bar_gradient(frac: f32, is_tip: bool) -> [f32; 3] {
-    if is_tip {
-        return [154.0, 255.0, 224.0];
-    }
-    let deep = [14.0, 118.0, 88.0];
-    let vivid = [46.0, 232.0, 168.0];
-    let mint = [110.0, 250.0, 206.0];
-    if frac < 0.72 {
-        lerp_rgb(deep, vivid, frac / 0.72)
-    } else {
-        lerp_rgb(vivid, mint, (frac - 0.72) / 0.28)
-    }
 }
 
 /// Provably optimal 2-color Unicode 2x2 quadrant partition for a 4-subpixel cell `[tl, tr, bl, br]`.
@@ -1421,22 +1136,71 @@ mod tests {
     }
 
     #[test]
-    fn choose_logo_size_scales_cleanly_across_terminal_sizes() {
-        assert_eq!(choose_logo_size(Rect::new(0, 0, 48, 12)), 0);
-        assert_eq!(choose_logo_size(Rect::new(0, 0, 80, 24)), 32);
-        assert_eq!(choose_logo_size(Rect::new(0, 0, 120, 38)), 54);
-        assert_eq!(choose_logo_size(Rect::new(0, 0, 180, 56)), 90);
-        assert_eq!(choose_logo_size(Rect::new(0, 0, 220, 70)), 96);
-        assert_eq!(choose_logo_size(Rect::new(0, 0, 220, 70)) % 2, 0);
+    fn splash_keeps_type_and_status_clear_of_the_logo_across_breakpoints() {
+        for width in 48..=220 {
+            for height in 12..=70 {
+                let area = Rect::new(0, 0, width, height);
+                let SplashLayout {
+                    logo,
+                    text,
+                    large_type,
+                    ..
+                } = SplashLayout::new(area);
+                assert!(area.contains((text.right() - 1, text.bottom() - 1).into()));
+                assert_eq!(logo.width, logo.height * 2);
+                if !logo.is_empty() {
+                    assert!(!logo.intersects(text));
+                    assert!(area.contains((logo.right() - 1, logo.bottom() - 1).into()));
+                }
+                if large_type {
+                    assert_eq!(text.width, wordmark::WIDTH);
+                }
+            }
+        }
     }
 
     #[test]
-    fn wordmark_keeps_constant_width_throughout_animation() {
-        let w_early = build_wordmark_line(0.05, SplashPaletteMode::TrueColor, Color::Rgb).width();
-        let w_mid = build_wordmark_line(0.45, SplashPaletteMode::TrueColor, Color::Rgb).width();
-        let w_late = build_wordmark_line(1.00, SplashPaletteMode::TrueColor, Color::Rgb).width();
-        assert_eq!(w_early, w_mid);
-        assert_eq!(w_mid, w_late);
+    fn compact_startup_keeps_the_version_protocol_and_skip_hint_visible() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        for (w, h) in [
+            (48, 12),
+            (63, 19),
+            (80, 24),
+            (104, 25),
+            (105, 25),
+            (144, 42),
+        ] {
+            let mut cache = None;
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for progress in [0., 0.48, 1.] {
+                let params = SplashRenderParams {
+                    progress,
+                    pixels: None,
+                    session: "TESTNET",
+                    startup_status: Some("Loading shielded params..."),
+                    version: env!("CARGO_PKG_VERSION"),
+                    mode: SplashPaletteMode::TrueColor,
+                    map_rgb: Color::Rgb,
+                };
+                terminal
+                    .draw(|f| draw_emerald_splash(f, &mut cache, &params))
+                    .unwrap();
+                let buf = terminal.backend().buffer();
+                let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+                for needle in [
+                    "TESTNET",
+                    params.version,
+                    "Protocol 170021",
+                    "Loading shielded params...",
+                    "key to skip",
+                ] {
+                    assert!(text.contains(needle), "{needle} at {w}x{h}");
+                }
+                assert!(!text.contains("Ready"));
+            }
+        }
     }
 
     #[test]
@@ -1455,7 +1219,8 @@ mod tests {
                 let mut terminal = Terminal::new(backend).expect("terminal");
                 let params = SplashRenderParams {
                     progress,
-                    stage_index: (progress * 3.0).round() as usize,
+                    pixels: None,
+                    session: "MAINNET",
                     startup_status: Some("Opening database..."),
                     version: env!("CARGO_PKG_VERSION"),
                     mode,

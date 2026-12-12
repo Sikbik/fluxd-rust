@@ -1,3 +1,13 @@
+mod address_details;
+mod fusion_addresses;
+mod graphics;
+mod managed_nodes;
+mod navigation;
+mod overview;
+mod telemetry;
+mod wallet_home;
+
+use graphics::{row as plot_row, Plots};
 use std::cell::Cell as StdCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt::Write as FmtWrite;
@@ -31,8 +41,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, Padding, Paragraph, Row, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Table, TableState, Wrap,
+    Block, Borders, Cell, Clear, Padding, Paragraph, Row, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Table, TableState, Wrap,
 };
 use ratatui::Terminal;
 use serde::de::DeserializeOwned;
@@ -156,14 +166,14 @@ fn breakpoint_for(width: u16) -> Breakpoint {
 
 /// `(tab, full label, short label)` in header order.
 const HEADER_TABS: &[(Screen, &str, &str)] = &[
-    (Screen::Monitor, "1:Monitor", "1:Mon"),
-    (Screen::Fluxnode, "2:FluxNode", "2:Node"),
-    (Screen::Peers, "3:Peers", "3:Peer"),
-    (Screen::Db, "4:DB", "4:DB"),
-    (Screen::Mempool, "5:Pool", "5:Pool"),
-    (Screen::Wallet, "6:Wallet", "6:Wal"),
-    (Screen::Logs, "7:Logs", "7:Log"),
-    (Screen::Stats, "8:Stats", "8:Stat"),
+    (Screen::Monitor, "Monitor", "Mon"),
+    (Screen::Fluxnode, "FluxNode", "Node"),
+    (Screen::Peers, "Peers", "Peers"),
+    (Screen::Db, "Storage", "DB"),
+    (Screen::Mempool, "Mempool", "Pool"),
+    (Screen::Wallet, "Wallet", "Wallet"),
+    (Screen::Logs, "Logs", "Logs"),
+    (Screen::Stats, "Stats", "Stats"),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -214,7 +224,7 @@ impl WalletMode {
     fn short_label(self) -> &'static str {
         match self {
             WalletMode::Standard => "Standard",
-            WalletMode::SspMultisig => "2-of-2",
+            WalletMode::SspMultisig => "SSP 2-of-2",
             WalletMode::PqVault => "PQ Vaults",
             WalletMode::FluxNodes => "Nodes & PA",
         }
@@ -516,7 +526,7 @@ fn style_table_header() -> Style {
     if is_mono() {
         Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
     } else {
-        fg_bold(th().muted)
+        fg_bold(th().muted).bg(th().surface)
     }
 }
 
@@ -565,26 +575,57 @@ fn modal_block(title: impl Into<String>, accent: Color) -> Block<'static> {
 }
 
 fn titled_block(title: String, accent: Color, border: Color, surface: Color) -> Block<'static> {
+    // Keep identical content coordinates when a section gains focus. A thin
+    // accent on the title marks the active pane without framing every row.
+    let modal = surface == th().surface && !is_mono();
+    let active = border != th().border;
+    let outline = if is_mono() || modal {
+        symbols::border::ROUNDED
+    } else {
+        symbols::border::Set {
+            top_left: " ",
+            top_right: " ",
+            vertical_left: " ",
+            vertical_right: " ",
+            bottom_left: " ",
+            bottom_right: " ",
+            horizontal_bottom: " ",
+            ..symbols::border::PLAIN
+        }
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border).bg(surface))
+        .border_set(outline)
+        .border_style(fg(if modal { th().faint } else { border }).bg(surface))
         .padding(Padding::horizontal(1))
-        .style(Style::default().fg(th().text).bg(surface));
+        .style(style_text().bg(surface));
     if title.is_empty() {
-        block
-    } else {
-        block.title(Line::from(vec![
-            Span::styled(" ▍", Style::default().fg(accent).bg(surface)),
-            Span::styled(
-                format!("{title} "),
-                Style::default()
-                    .fg(th().text)
-                    .bg(surface)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]))
+        return block;
     }
+    let (name, detail) = title.split_once(" · ").unwrap_or((&title, ""));
+    let mut spans = vec![
+        Span::styled(
+            if is_mono() {
+                " "
+            } else if active {
+                "▍ "
+            } else {
+                "╺ "
+            },
+            fg(accent).bg(surface),
+        ),
+        Span::styled(
+            format!("{name} "),
+            fg_bold(if active { accent } else { th().text }).bg(surface),
+        ),
+    ];
+    if !detail.is_empty() {
+        spans.push(Span::styled(
+            format!("· {detail} "),
+            style_muted().bg(surface),
+        ));
+    }
+    block.title(Line::from(spans))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -872,7 +913,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/monitor",
         aliases: &["/m"],
-        description: "Monitor view",
+        description: "Monitor sync and recent blocks",
         category: "Quick",
         quick: true,
         action: CommandAction::Navigate(Screen::Monitor),
@@ -880,31 +921,23 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/fluxnode",
         aliases: &["/fn", "/pon"],
-        description: "Active FluxNode & PON Minter view",
+        description: "FluxNode status and PoN readiness",
         category: "Quick",
         quick: true,
         action: CommandAction::Navigate(Screen::Fluxnode),
     },
     CommandSpec {
-        command: "/stats",
-        aliases: &["/coin"],
-        description: "Coin stats view",
-        category: "Quick",
-        quick: true,
-        action: CommandAction::Navigate(Screen::Stats),
-    },
-    CommandSpec {
         command: "/peers",
         aliases: &["/p"],
-        description: "Peers view",
+        description: "Inspect peer connections",
         category: "Quick",
         quick: true,
         action: CommandAction::Navigate(Screen::Peers),
     },
     CommandSpec {
         command: "/db",
-        aliases: &["/d"],
-        description: "DB view",
+        aliases: &["/d", "/storage"],
+        description: "Storage and database health",
         category: "Quick",
         quick: true,
         action: CommandAction::Navigate(Screen::Db),
@@ -912,7 +945,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/mempool",
         aliases: &["/t"],
-        description: "Mempool view",
+        description: "Pending transactions and fees",
         category: "Quick",
         quick: true,
         action: CommandAction::Navigate(Screen::Mempool),
@@ -920,7 +953,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/wallet",
         aliases: &["/w"],
-        description: "Wallet view",
+        description: "Balances, addresses and payments",
         category: "Quick",
         quick: true,
         action: CommandAction::Navigate(Screen::Wallet),
@@ -928,15 +961,23 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/logs",
         aliases: &["/l"],
-        description: "Logs view",
+        description: "Browse and search node logs",
         category: "Quick",
         quick: true,
         action: CommandAction::Navigate(Screen::Logs),
     },
     CommandSpec {
+        command: "/stats",
+        aliases: &["/coin"],
+        description: "Supply, services and validation time",
+        category: "Quick",
+        quick: true,
+        action: CommandAction::Navigate(Screen::Stats),
+    },
+    CommandSpec {
         command: "/help",
         aliases: &["/h", "/?"],
-        description: "Help panel",
+        description: "Keyboard and mouse shortcuts",
         category: "Quick",
         quick: true,
         action: CommandAction::ToggleHelp,
@@ -952,7 +993,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/simulate",
         aliases: &["/sim", "/dryrun"],
-        description: "Consensus VM transaction dry-run simulator",
+        description: "Test a transaction without sending",
         category: "Wallet",
         quick: true,
         action: CommandAction::WalletOpenTxSimulate,
@@ -968,7 +1009,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/nodes",
         aliases: &["/pa", "/fusion", "/fluxnodes"],
-        description: "Manage wallet FluxNodes, delegates & Fusion PA claims",
+        description: "Manage FluxNodes, delegates and PA claims",
         category: "Wallet",
         quick: true,
         action: CommandAction::WalletOpenFluxNodes,
@@ -984,7 +1025,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/quit",
         aliases: &["/q"],
-        description: "Quit daemon",
+        description: "Request shutdown",
         category: "Quick",
         quick: true,
         action: CommandAction::Quit,
@@ -1000,7 +1041,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/privacy",
         aliases: &["/priv", "/streamer"],
-        description: "Toggle Privacy Mode (mask balances, addresses, QRs, paths)",
+        description: "Toggle privacy for balances, addresses and QRs",
         category: "System",
         quick: true,
         action: CommandAction::TogglePrivacyMode,
@@ -1862,8 +1903,8 @@ fn base64_encode(input: &[u8]) -> String {
 }
 
 fn osc52_copy(text: &str) -> Result<(), String> {
-    let payload = base64_encode(text.as_bytes());
-    let seq = format!("\u{1b}]52;c;{}\u{7}", payload);
+    let payload = Zeroizing::new(base64_encode(text.as_bytes()));
+    let seq = Zeroizing::new(format!("\u{1b}]52;c;{}\u{7}", payload.as_str()));
     let mut stdout = io::stdout();
     stdout
         .write_all(seq.as_bytes())
@@ -1970,6 +2011,7 @@ fn open_or_copy_url(url: &str) -> Option<&'static str> {
 enum UiButtonAction {
     Screen(Screen),
     OpenCommands,
+    ManageNodes,
     ToggleSetup,
     ToggleHelp,
     ToggleAdvanced,
@@ -2000,6 +2042,8 @@ enum UiButtonAction {
     WalletOpenSend,
     WalletOpenWatch,
     WalletOpenImportKey,
+    WalletOpenDetails,
+    AddressAction(address_details::Action),
     WalletImportKeyToggleAck,
     WalletExpandQr,
     WalletToggleCoinControl,
@@ -2031,6 +2075,7 @@ enum UiButtonAction {
     WalletSelectUtxo(usize),
     /// Index into `TuiState::wallet_addresses`.
     WalletSelectAddress(usize),
+    WalletCopyReceiveAddress,
     /// Index into `TuiState::wallet_recent_txs`.
     WalletSelectTx(usize),
     WalletFocusPane(WalletPane),
@@ -2074,7 +2119,9 @@ enum UiButtonAction {
     FluxnodeInfoCopyRedeem,
     FluxnodeCheckPa,
     FluxnodeOpenFusionClaim,
-    FluxnodeNextPaAddr,
+    FusionOpenAddresses,
+    FusionJumpToSsp,
+    FusionSelectAddress(usize),
     FluxnodeSubmitFusionClaim,
     /// Close whichever modal layer is on top.
     ModalClose,
@@ -2126,6 +2173,7 @@ enum ScrollTarget {
     SspAddresses,
     PqVaults,
     FluxNodes,
+    FusionAddresses,
     SetupDataSets,
     Palette,
     Help,
@@ -2235,7 +2283,7 @@ fn pill_style(tone: PillTone, hovered: bool) -> Style {
             .add_modifier(Modifier::BOLD);
     }
     match tone {
-        PillTone::Normal => Style::default().fg(t.muted).bg(t.surface),
+        PillTone::Normal => Style::default().fg(t.text).bg(t.surface),
         PillTone::Active => Style::default()
             .fg(t.accent)
             .bg(t.accent_bg)
@@ -2323,19 +2371,6 @@ impl PillRow {
         }
     }
 
-    /// Non-interactive status badge. Returns `false` (drawing nothing) when it does not fit.
-    fn badge(&mut self, label: &str, tone: PillTone) -> bool {
-        let text = format!(" {label} ");
-        let width = width_u16(&text);
-        if width > self.remaining() {
-            return false;
-        }
-        self.spans.push(Span::styled(text, pill_style(tone, false)));
-        self.x = self.x.saturating_add(width);
-        self.gap(1);
-        true
-    }
-
     /// Clickable pill. Returns `false` (drawing and registering nothing) when it does not fit.
     fn pill(
         &mut self,
@@ -2352,8 +2387,28 @@ impl PillRow {
         let rect = Rect::new(self.x, self.y, width, 1);
         let hovered = state.is_hovered(rect, action);
         state.register_button(rect, action);
-        self.spans
-            .push(Span::styled(text, pill_style(tone, hovered)));
+        let ink = pill_style(tone, hovered);
+        // Mark the shortcut without changing the label's width or the active hit area.
+        let shortcut = label.split_once(' ').filter(|(key, _)| {
+            key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() || *key == "Enter"
+        });
+        if matches!(tone, PillTone::Normal) && !hovered && !is_mono() {
+            let key_ink = ink.fg(th().accent).add_modifier(Modifier::BOLD);
+            if let Some((key, name)) = shortcut {
+                self.spans.push(Span::styled(format!(" {key}"), key_ink));
+                self.spans.push(Span::styled(format!(" {name} "), ink));
+            } else if let Some((name, key)) = label
+                .rsplit_once(" (")
+                .filter(|(_, k)| k.ends_with(')') && k.len() <= 7)
+            {
+                self.spans.push(Span::styled(format!(" {name} "), ink));
+                self.spans.push(Span::styled(format!("({key} "), key_ink));
+            } else {
+                self.spans.push(Span::styled(text, ink));
+            }
+        } else {
+            self.spans.push(Span::styled(text, ink));
+        }
         self.x = self.x.saturating_add(width);
         self.gap(1);
         true
@@ -2637,6 +2692,7 @@ fn execute_ui_click(
             state.confirm_quit_until = None;
             state.set_screen(screen);
         }
+        UiButtonAction::ManageNodes => open_managed_nodes(state, wallet_ops),
         UiButtonAction::OpenCommands => {
             state.confirm_quit_until = None;
             state.open_palette();
@@ -2674,13 +2730,7 @@ fn execute_ui_click(
         }
         UiButtonAction::SspTogglePairingQrReveal => state.toggle_ssp_pairing_qr_revealed(),
         UiButtonAction::OpenLocalExplorer => open_local_explorer_feedback(state),
-        UiButtonAction::PromptQuit => {
-            if state.is_remote {
-                let _ = shutdown_tx.send(true);
-                return Ok(true);
-            }
-            state.confirm_quit_until = Some(Instant::now() + QUIT_CONFIRM_TTL);
-        }
+        UiButtonAction::PromptQuit => return Ok(prompt_quit(state, shutdown_tx)),
         UiButtonAction::ConfirmQuit => {
             state.confirm_quit_until = None;
             let _ = shutdown_tx.send(true);
@@ -2790,6 +2840,8 @@ fn execute_ui_click(
         }
         UiButtonAction::WalletOpenBackupFile => open_backup_file_modal(state),
         UiButtonAction::WalletOpenImportKey => open_import_key_modal(state),
+        UiButtonAction::WalletOpenDetails => address_details::open(state),
+        UiButtonAction::AddressAction(action) => address_details::act(action, state, wallet_ops),
         UiButtonAction::WalletImportKeyToggleAck => {
             state.wallet_import_key_form.acknowledged_backup =
                 !state.wallet_import_key_form.acknowledged_backup;
@@ -2836,6 +2888,14 @@ fn execute_ui_click(
                     explorer_feedback(state, &explorer_tx_url(&txid));
                 } else {
                     copy_feedback(state, &outpoint_str, "OutPoint");
+                }
+            }
+        }
+        UiButtonAction::WalletCopyReceiveAddress => {
+            if !state.privacy_mode && !state.is_remote && state.wallet_mode == WalletMode::Standard
+            {
+                if let Some((label, address)) = state.active_wallet_qr_payload() {
+                    copy_feedback(state, &address, &label);
                 }
             }
         }
@@ -2939,6 +2999,7 @@ fn execute_ui_click(
                 state.managed_fluxnode_selected = index;
                 let txid = node.txid.clone();
                 let outpoint = node.outpoint_str();
+                state.follow_fluxnode_owner();
                 if link_click {
                     explorer_feedback(state, &explorer_tx_url(&txid));
                 } else {
@@ -2987,7 +3048,9 @@ fn execute_ui_click(
         }
         UiButtonAction::FluxnodeCheckPa => spawn_fusion_pa_check(state),
         UiButtonAction::FluxnodeOpenFusionClaim => open_fusion_claim_modal(state),
-        UiButtonAction::FluxnodeNextPaAddr => tui_fusion_cycle_address(state),
+        UiButtonAction::FusionOpenAddresses => state.open_fusion_addresses(),
+        UiButtonAction::FusionJumpToSsp => state.jump_to_ssp_address(),
+        UiButtonAction::FusionSelectAddress(index) => state.select_fusion_address(index, true),
         UiButtonAction::FluxnodeSubmitFusionClaim => spawn_fusion_pa_claim(state, wallet_ops),
         UiButtonAction::ModalClose => state.close_top_layer(),
         UiButtonAction::ModalSubmit => modal_submit(state, wallet_ops),
@@ -3313,22 +3376,18 @@ fn run_palette_selection(
         .unwrap_or(state.command_selected)
         .min(suggestions.len().saturating_sub(1));
     let spec = suggestions.get(selected).copied();
-    let typed = command_query(&state.command_input).to_string();
+
     let arg = state
         .command_input
         .split_whitespace()
         .nth(1)
         .map(str::to_lowercase);
+    let Some(spec) = spec else {
+        // Leave the search open for corrections. Never echo arbitrary pasted text in a toast.
+        return Ok(false);
+    };
     state.close_palette();
-    match spec {
-        Some(spec) => run_command(spec, arg.as_deref(), state, shutdown_tx, wallet_ops),
-        None => {
-            if !typed.is_empty() && typed != "/" {
-                state.toast(ToastTone::Error, format!("Unknown command: {typed}"));
-            }
-            Ok(false)
-        }
-    }
+    run_command(spec, arg.as_deref(), state, shutdown_tx, wallet_ops)
 }
 
 fn run_command(
@@ -3354,10 +3413,7 @@ fn run_command(
                 "Sorting applies to the Peers and Pool tabs",
             ),
         },
-        CommandAction::Quit => {
-            let _ = shutdown_tx.send(true);
-            return Ok(true);
-        }
+        CommandAction::Quit => return Ok(prompt_quit(state, shutdown_tx)),
         CommandAction::LogLevel(level) => {
             let level = match level {
                 Some(level) => Some(level),
@@ -3464,9 +3520,7 @@ fn run_command(
             );
         }
         CommandAction::WalletOpenFluxNodes => {
-            state.set_screen(Screen::Wallet);
-            state.set_wallet_mode(WalletMode::FluxNodes);
-            tui_fluxnode_refresh(state, wallet_ops);
+            open_managed_nodes(state, wallet_ops);
         }
         CommandAction::OpenLocalExplorer => open_local_explorer_feedback(state),
         CommandAction::Hint(message) => state.toast(ToastTone::Info, message),
@@ -3493,6 +3547,7 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         Some(WalletModal::PqRecover) => submit_pq_recover(state, wallet_ops),
         Some(WalletModal::ImportWatch) => submit_import_watch(state, wallet_ops),
         Some(WalletModal::ImportKey) => submit_import_key(state, wallet_ops),
+        Some(WalletModal::AddressDetails) => {}
         Some(WalletModal::TxSimulate) => submit_tx_simulate(state, wallet_ops),
         Some(WalletModal::ConfirmCollateralUnlock) => {
             tui_wallet_confirm_unlock_collateral(state, wallet_ops);
@@ -3536,6 +3591,9 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
         Some(WalletModal::FluxnodeDelegates) => submit_fluxnode_delegate_add(state, wallet_ops),
         Some(WalletModal::FluxnodeInfo) => tui_fluxnode_info_toggle_reveal(state),
         Some(WalletModal::FluxnodeDeleteConfirm) => confirm_fluxnode_delete(state, wallet_ops),
+        Some(WalletModal::FusionAddress) => {
+            state.select_fusion_address(state.fusion_addresses.cursor, true)
+        }
         Some(WalletModal::FusionClaim) => spawn_fusion_pa_claim(state, wallet_ops),
         None => {}
     }
@@ -5169,7 +5227,7 @@ fn drain_fusion_async_events(state: &mut TuiState) -> bool {
         match evt {
             FusionAsyncEvent::QuoteLoaded { address, quote } => {
                 // L2: Drop stale quote if user cycled to another address while request was in flight.
-                if current_addr.as_deref() != Some(address.as_str()) {
+                if current_addr.as_deref() != Some(address.as_str()) || quote.address != address {
                     continue;
                 }
                 let net_str = format!("{:.4}", quote.total_reward_flux);
@@ -5193,7 +5251,11 @@ fn drain_fusion_async_events(state: &mut TuiState) -> bool {
                 }
                 let clean = crate::p2p::sanitize_terminal_text(&error);
                 state.fusion_pa_error = Some(clean.clone());
-                state.toast(ToastTone::Error, format!("Fusion check failed: {clean}"));
+                if state.privacy_mode {
+                    state.toast(ToastTone::Error, "Fusion check failed. Details hidden.");
+                } else {
+                    state.toast(ToastTone::Error, format!("Fusion check failed: {clean}"));
+                }
             }
             FusionAsyncEvent::ClaimSucceeded { address, result } => {
                 let txid = crate::p2p::sanitize_terminal_text(&result.txid);
@@ -5220,11 +5282,24 @@ fn drain_fusion_async_events(state: &mut TuiState) -> bool {
                 if current_addr.as_deref() == Some(address.as_str()) {
                     state.fusion_pa_error = Some(clean.clone());
                 }
-                state.toast(ToastTone::Error, format!("Fusion claim failed: {clean}"));
+                if state.privacy_mode {
+                    state.toast(ToastTone::Error, "Fusion claim failed. Details hidden.");
+                } else {
+                    state.toast(ToastTone::Error, format!("Fusion claim failed: {clean}"));
+                }
             }
         }
     }
     changed
+}
+
+fn open_managed_nodes(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+    if state.screen != Screen::Wallet {
+        state.managed_nodes_origin = Some(state.screen);
+    }
+    state.set_screen(Screen::Wallet);
+    state.set_wallet_mode(WalletMode::FluxNodes);
+    tui_fluxnode_refresh(state, wallet_ops);
 }
 
 fn tui_fluxnode_refresh(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
@@ -5239,15 +5314,7 @@ fn tui_fluxnode_refresh(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
         ops.chain_params,
         &state.data_dir,
     ) {
-        Ok(snap) => {
-            state.managed_fluxnodes = snap;
-            state.fluxnode_move_selection(0);
-            if !state.managed_fluxnodes.claimable_addresses.is_empty() {
-                state.fusion_pa_addr_index %= state.managed_fluxnodes.claimable_addresses.len();
-            } else {
-                state.fusion_pa_addr_index = 0;
-            }
-        }
+        Ok(snap) => state.update_managed_fluxnodes(snap),
         Err(err) => {
             state.toast(ToastTone::Error, format!("FluxNode refresh failed: {err}"));
         }
@@ -5765,42 +5832,32 @@ fn confirm_fluxnode_delete(state: &mut TuiState, wallet_ops: Option<&InProcessWa
 }
 
 fn tui_fusion_cycle_address(state: &mut TuiState) {
-    let count = state.managed_fluxnodes.claimable_addresses.len();
+    let count = state.fusion_addresses.rows.len();
     if count <= 1 {
+        state.open_fusion_addresses();
         return;
     }
-    state.fusion_pa_addr_index = (state.fusion_pa_addr_index + 1) % count;
-    state.fusion_pa_quote = None;
-    state.fusion_pa_error = None;
-    state.fusion_last_claim_txid = None;
+    state.select_fusion_address((state.fusion_addresses.selected + 1) % count, true);
 }
 
 fn spawn_fusion_pa_check(state: &mut TuiState) {
-    if state.fusion_pa_inflight {
+    if state.is_remote || state.fusion_pa_inflight {
         return;
     }
-    let Some((addr, _label, is_ssp)) = state.active_fusion_pa_address() else {
-        state.toast(
-            ToastTone::Warning,
-            "No transparent Standard (t1) or SSP (t3) address found to check.",
-        );
-        return;
-    };
-    // M5/M7: Attach SSP `fluxid` header ONLY when checking a paired SSP `t3...` address.
-    let flux_id = if is_ssp {
-        state
-            .ssp_vault
-            .as_ref()
-            .filter(|v| v.is_paired_flux())
-            .and_then(|v| v.external_flux_id().ok())
-    } else {
-        None
+    let (addr, flux_id) = match state.fusion_check_target() {
+        Ok(target) => target,
+        Err(message) => {
+            state.toast(ToastTone::Warning, message);
+            return;
+        }
     };
     let network = state.network;
     let base_url = crate::configured_fusion_api_url();
     let proxy_cfg = crate::fusion::FusionProxyConfig::from_runtime();
     let tx = state.fusion_tx.clone();
     state.fusion_pa_inflight = true;
+    state.fusion_pa_quote = None;
+    state.fusion_last_claim_txid = None;
     state.fusion_pa_error = None;
     std::thread::spawn(move || {
         let evt = match crate::fusion::check_pa_available(
@@ -5824,7 +5881,7 @@ fn spawn_fusion_pa_check(state: &mut TuiState) {
 }
 
 fn open_fusion_claim_modal(state: &mut TuiState) {
-    if !ensure_wallet_unlocked_for_fluxnode_op(state) {
+    if state.is_remote || state.fusion_pa_inflight {
         return;
     }
     let Some((addr, _, _)) = state.active_fusion_pa_address() else {
@@ -5834,19 +5891,24 @@ fn open_fusion_claim_modal(state: &mut TuiState) {
         );
         return;
     };
-    state.wallet_modal = Some(WalletModal::FusionClaim);
-    let has_matching_quote = state
+    if !state
         .fusion_pa_quote
         .as_ref()
-        .is_some_and(|q| q.address == addr);
-    if !has_matching_quote && !state.fusion_pa_inflight {
-        state.fusion_pa_quote = None;
-        spawn_fusion_pa_check(state);
+        .is_some_and(|q| q.address == addr && q.is_claimable())
+    {
+        state.toast(
+            ToastTone::Warning,
+            "Press F to check for rewards before claiming.",
+        );
+        return;
+    }
+    if ensure_wallet_unlocked_for_fluxnode_op(state) {
+        state.wallet_modal = Some(WalletModal::FusionClaim);
     }
 }
 
 fn spawn_fusion_pa_claim(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>>) {
-    if state.fusion_pa_inflight {
+    if state.fusion_pa_inflight || state.wallet_modal != Some(WalletModal::FusionClaim) {
         return;
     }
     if !ensure_wallet_unlocked_for_fluxnode_op(state) {
@@ -5868,7 +5930,7 @@ fn spawn_fusion_pa_claim(state: &mut TuiState, wallet_ops: Option<&InProcessWall
     if !quote_ready {
         state.toast(
             ToastTone::Warning,
-            "No claimable PA balance loaded for this address — press 'r' to check Fusion first.",
+            "Press r to check this address for rewards before claiming.",
         );
         return;
     }
@@ -5880,6 +5942,7 @@ fn spawn_fusion_pa_claim(state: &mut TuiState, wallet_ops: Option<&InProcessWall
     let tx = state.fusion_tx.clone();
     state.fusion_pa_inflight = true;
     state.fusion_pa_error = None;
+    state.fusion_pa_quote = None;
     std::thread::spawn(move || {
         let evt = match crate::fusion::claim_pa_native_flux(
             wallet_arc.as_ref(),
@@ -7625,6 +7688,7 @@ enum WalletModal {
     PqRecover,
     ImportWatch,
     ImportKey,
+    AddressDetails,
     ConfirmCollateralUnlock,
     TxSimulate,
     Encrypt,
@@ -7637,6 +7701,7 @@ enum WalletModal {
     FluxnodeDelegates,
     FluxnodeInfo,
     FluxnodeDeleteConfirm,
+    FusionAddress,
     FusionClaim,
 }
 
@@ -9262,6 +9327,7 @@ struct TuiState {
     local_ssp_enabled: bool,
     /// Explicit telemetry-rail visibility chosen with `b`; `None` follows the breakpoint default.
     rail_override: Option<bool>,
+    offsets: ListOffsets,
     /// Size of the most recently drawn frame.
     frame_size: (u16, u16),
     last_snapshot: Option<StatsSnapshot>,
@@ -9340,12 +9406,14 @@ struct TuiState {
     wallet_send_form: WalletSendForm,
     wallet_import_watch_form: WalletImportWatchForm,
     wallet_import_key_form: WalletImportKeyForm,
+    address_details: Option<address_details::Dialog>,
     pq_sweep_form: PqSweepForm,
     /// True only when the most recent rendered frame visibly displayed the full PQ sweep review.
     pq_sweep_review_visible: bool,
     data_dir: PathBuf,
     network: Network,
     wallet_mode: WalletMode,
+    managed_nodes_origin: Option<Screen>,
     ssp_vault: Option<crate::ssp::SspVaultState>,
     /// Set while `ssp_vault.json` exists on disk but cannot be read or parsed.
     ssp_vault_error: Option<String>,
@@ -9364,7 +9432,7 @@ struct TuiState {
     fluxnode_delegates_form: FluxnodeDelegatesForm,
     fluxnode_info_state: FluxnodeInfoState,
     fluxnode_delete_confirm: Option<FluxnodeDeleteConfirmState>,
-    fusion_pa_addr_index: usize,
+    fusion_addresses: fusion_addresses::FusionAddresses,
     fusion_pa_quote: Option<crate::fusion::FusionPaQuote>,
     fusion_pa_inflight: bool,
     fusion_pa_error: Option<String>,
@@ -9456,6 +9524,7 @@ impl TuiState {
             remote_endpoint: None,
             local_ssp_enabled: false,
             rail_override: None,
+            offsets: ListOffsets::default(),
             frame_size: (120, 32),
             last_snapshot: None,
             last_rate_snapshot: None,
@@ -9525,11 +9594,13 @@ impl TuiState {
             wallet_send_form: WalletSendForm::default(),
             wallet_import_watch_form: WalletImportWatchForm::default(),
             wallet_import_key_form: WalletImportKeyForm::default(),
+            address_details: None,
             pq_sweep_form: PqSweepForm::default(),
             pq_sweep_review_visible: false,
             data_dir: PathBuf::from("."),
             network: Network::Mainnet,
             wallet_mode: WalletMode::Standard,
+            managed_nodes_origin: None,
             ssp_vault: None,
             ssp_vault_error: None,
             ssp_balance_zat: None,
@@ -9547,7 +9618,7 @@ impl TuiState {
             fluxnode_delegates_form: FluxnodeDelegatesForm::default(),
             fluxnode_info_state: FluxnodeInfoState::default(),
             fluxnode_delete_confirm: None,
-            fusion_pa_addr_index: 0,
+            fusion_addresses: fusion_addresses::FusionAddresses::default(),
             fusion_pa_quote: None,
             fusion_pa_inflight: false,
             fusion_pa_error: None,
@@ -9711,6 +9782,7 @@ impl TuiState {
                 0 => (InputKind::Passphrase, &mut *self.hd_encrypt_form.passphrase),
                 _ => (InputKind::Passphrase, &mut *self.hd_encrypt_form.confirm),
             }),
+            Layer::Wallet(WalletModal::AddressDetails) => self.address_details.as_mut()?.input(),
             Layer::Wallet(WalletModal::Unlock) => Some(match self.hd_unlock_form.focus {
                 0 => (InputKind::Passphrase, &mut *self.hd_unlock_form.passphrase),
                 _ => (InputKind::Amount, &mut self.hd_unlock_form.timeout_secs),
@@ -9766,6 +9838,7 @@ impl TuiState {
             | Layer::Wallet(WalletModal::FluxnodeStart)
             | Layer::Wallet(WalletModal::FluxnodeInfo)
             | Layer::Wallet(WalletModal::FluxnodeDeleteConfirm)
+            | Layer::Wallet(WalletModal::FusionAddress)
             | Layer::Wallet(WalletModal::FusionClaim)
             | Layer::Qr
             | Layer::Help => None,
@@ -9831,6 +9904,7 @@ impl TuiState {
                 self.hd_backup_form.filename.clear();
                 self.wallet_modal = None;
             }
+            Layer::Wallet(WalletModal::AddressDetails) => address_details::close(self),
             Layer::Wallet(WalletModal::ImportKey) => {
                 self.wallet_import_key_form.clear();
                 self.wallet_modal = None;
@@ -9906,6 +9980,8 @@ impl TuiState {
     fn set_privacy_mode(&mut self, enabled: bool) {
         self.privacy_mode = enabled;
         if enabled {
+            address_details::close(self);
+            self.toasts.clear();
             self.onion_revealed = false;
             self.ssp_pairing_qr_revealed = false;
             self.pq_seed_revealed = false;
@@ -10139,6 +10215,11 @@ impl TuiState {
         self.hit.action_at(col, row)
     }
 
+    fn clear_hover(&mut self) {
+        self.hovered_button = None;
+        self.hovered_rect = None;
+    }
+
     fn update_hover(&mut self, col: u16, row: u16) -> bool {
         let hit = self.hit.button_at(col, row);
         let next_action = hit.map(|btn| btn.action);
@@ -10165,7 +10246,7 @@ impl TuiState {
     // --- toasts -----------------------------------------------------------------------------
 
     fn toast(&mut self, tone: ToastTone, text: impl Into<String>) {
-        let text = text.into();
+        let text = sanitize_terminal_text(&text.into());
         if text.trim().is_empty() {
             return;
         }
@@ -10221,16 +10302,38 @@ impl TuiState {
 
     // --- shell ------------------------------------------------------------------------------
 
-    fn breakpoint(&self) -> Breakpoint {
-        breakpoint_for(self.frame_size.0)
-    }
-
     fn rail_visible(&self) -> bool {
-        self.rail_override
-            .unwrap_or(self.breakpoint() != Breakpoint::Compact)
+        let (width, height) = self.frame_size;
+        // Give the wallet room for both the address table and the receive pane.
+        let auto_width = if self.screen == Screen::Wallet {
+            140
+        } else {
+            116
+        };
+        width >= self.rail_min_width()
+            && self
+                .rail_override
+                .unwrap_or(width >= auto_width && height >= 24)
     }
 
+    fn rail_min_width(&self) -> u16 {
+        if self.screen == Screen::Wallet {
+            116
+        } else {
+            80
+        }
+    }
     fn toggle_rail(&mut self) {
+        if self.frame_size.0 < self.rail_min_width() {
+            self.toast(
+                ToastTone::Info,
+                format!(
+                    "The side panel needs {} columns here.",
+                    self.rail_min_width()
+                ),
+            );
+            return;
+        }
         self.rail_override = Some(!self.rail_visible());
     }
 
@@ -10339,6 +10442,8 @@ impl TuiState {
         self.screen = screen;
         self.logs_search_active = false;
         if leaving_wallet {
+            address_details::close(self);
+            self.managed_nodes_origin = None;
             self.drop_unsealed_pq_vault();
             self.clear_pq_recover_seed_input();
             self.wallet_import_key_form.clear();
@@ -10362,8 +10467,12 @@ impl TuiState {
     }
 
     fn set_wallet_mode(&mut self, mode: WalletMode) {
+        address_details::close(self);
         let leaving_pq = self.wallet_mode == WalletMode::PqVault && mode != WalletMode::PqVault;
         self.wallet_mode = mode;
+        if mode != WalletMode::FluxNodes {
+            self.managed_nodes_origin = None;
+        }
         self.ssp_pairing_qr_revealed = false;
         self.pq_seed_revealed = false;
         self.pq_seed_confirm_rotate = false;
@@ -10384,6 +10493,9 @@ impl TuiState {
         }
         self.close_qr_popup();
         self.reload_ssp_vault();
+        if mode == WalletMode::FluxNodes && !self.is_remote {
+            self.refresh_fusion_addresses();
+        }
     }
 
     fn visible_pq_vault_indices(&self) -> Vec<usize> {
@@ -11057,36 +11169,13 @@ impl TuiState {
         let max = (len - 1) as isize;
         self.managed_fluxnode_selected =
             (self.managed_fluxnode_selected as isize + delta).clamp(0, max) as usize;
+        self.follow_fluxnode_owner();
     }
 
     fn selected_managed_fluxnode(&self) -> Option<&crate::fluxnode_manager::DiscoveredFluxnode> {
         self.managed_fluxnodes
             .nodes
             .get(self.managed_fluxnode_selected)
-    }
-
-    /// Returns `(address, label, is_ssp_multisig)` for the currently selected Fusion PA address.
-    fn active_fusion_pa_address(&self) -> Option<(String, String, bool)> {
-        let candidates = &self.managed_fluxnodes.claimable_addresses;
-        if !candidates.is_empty() {
-            let idx = self.fusion_pa_addr_index % candidates.len();
-            let c = &candidates[idx];
-            let is_ssp = matches!(
-                c.ownership,
-                crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig { .. }
-            );
-            return Some((c.address.clone(), c.label.clone(), is_ssp));
-        }
-        // Fallback: first spendable transparent receive address in standard wallet.
-        self.wallet_addresses
-            .iter()
-            .find(|row| {
-                matches!(
-                    row.kind,
-                    WalletAddressKind::TransparentReceive | WalletAddressKind::TransparentImported
-                )
-            })
-            .map(|row| (row.address.clone(), "Standard (t1)".to_string(), false))
     }
 
     fn update_wallet_addresses(&mut self, addresses: Vec<WalletAddressRow>) {
@@ -11238,6 +11327,7 @@ fn restore_terminal() {
     let _ = execute!(
         stdout,
         DisableBracketedPaste,
+        event::DisableFocusChange,
         DisableMouseCapture,
         LeaveAlternateScreen,
         Show
@@ -11280,6 +11370,7 @@ impl TerminalGuard {
             EnterAlternateScreen,
             Hide,
             EnableMouseCapture,
+            event::EnableFocusChange,
             EnableBracketedPaste
         )
         .map_err(|err| err.to_string())?;
@@ -11342,7 +11433,6 @@ fn wallet_ops_for<'a>(
 struct EventOutcome {
     redraw: bool,
     quit: bool,
-    resized: bool,
 }
 
 /// Routes one terminal event to the key, paste, or mouse handler.
@@ -11362,10 +11452,16 @@ fn dispatch_event(
             if state.dismiss_splash() {
                 return Ok(outcome);
             }
+            state.clear_hover();
             outcome.quit = handle_key(key, state, shutdown_tx, wallet_ops)?;
             state.sync_status_toasts();
         }
+        Event::FocusLost if state.address_details.is_some() => {
+            address_details::focus_lost(state);
+            outcome.redraw = true;
+        }
         Event::Paste(text) => {
+            let text = Zeroizing::new(text);
             outcome.redraw = true;
             if state.dismiss_splash() {
                 return Ok(outcome);
@@ -11383,7 +11479,11 @@ fn dispatch_event(
                 }
             } else if matches!(mouse.kind, MouseEventKind::Moved) {
                 outcome.redraw = state.update_hover(mouse.column, mouse.row);
-            } else {
+            } else if matches!(
+                mouse.kind,
+                MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ) {
+                state.clear_hover();
                 outcome.redraw = true;
                 outcome.quit = handle_mouse(mouse, state, shutdown_tx, wallet_ops)?;
                 state.sync_status_toasts();
@@ -11391,7 +11491,12 @@ fn dispatch_event(
         }
         Event::Resize(_, _) => {
             outcome.redraw = true;
-            outcome.resized = true;
+            if let Some(dialog) = state.address_details.as_mut() {
+                dialog.resized();
+            }
+            // Ratatui clears a resized fullscreen viewport on draw. Clearing it here too
+            // flashes a blank screen between consecutive resize events.
+            state.clear_hover();
         }
         _ => {}
     }
@@ -11400,7 +11505,7 @@ fn dispatch_event(
 
 /// Housekeeping shared by both event loops. Returns `true` when a repaint is needed.
 fn tick_housekeeping(state: &mut TuiState) -> bool {
-    let mut redraw = false;
+    let mut redraw = address_details::tick(state, Instant::now());
     if state.clear_expired_quit_confirm() || state.finish_splash_if_elapsed() {
         redraw = true;
     }
@@ -11549,6 +11654,7 @@ pub fn run_tui(
     let mut next_wallet_refresh = Instant::now();
     let mut next_tier_refresh = Instant::now();
     let mut next_splash_frame = Instant::now();
+    let mut graphics = graphics::Renderer::detect();
     let mut needs_redraw = true;
     let mut runtime: Option<TuiInit> = None;
     let mut mempool_flags: Option<ValidationFlags> = None;
@@ -11828,18 +11934,6 @@ pub fn run_tui(
                             .pq_timelock_selected
                             .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
                     }
-                    if state.wallet_mode == WalletMode::FluxNodes {
-                        if let Ok(snap) = crate::fluxnode_manager::discover_managed_fluxnodes(
-                            runtime.chainstate.as_ref(),
-                            runtime.mempool.as_ref(),
-                            runtime.wallet.as_ref(),
-                            chain_params.as_ref(),
-                            &state.data_dir,
-                        ) {
-                            state.managed_fluxnodes = snap;
-                            state.fluxnode_move_selection(0);
-                        }
-                    }
                     match refresh_wallet_details(
                         runtime.chainstate.as_ref(),
                         runtime.mempool.as_ref(),
@@ -11935,6 +12029,17 @@ pub fn run_tui(
                             state.wallet_detail_error = Some(err);
                         }
                     }
+                    if state.wallet_mode == WalletMode::FluxNodes {
+                        if let Ok(snap) = crate::fluxnode_manager::discover_managed_fluxnodes(
+                            runtime.chainstate.as_ref(),
+                            runtime.mempool.as_ref(),
+                            runtime.wallet.as_ref(),
+                            chain_params.as_ref(),
+                            &state.data_dir,
+                        ) {
+                            state.update_managed_fluxnodes(snap);
+                        }
+                    }
                 } else {
                     state.wallet_detail_error = Some(wallet_ops_unavailable(state.is_remote));
                 }
@@ -11945,16 +12050,14 @@ pub fn run_tui(
         }
 
         if needs_redraw {
-            terminal
-                .draw(|frame| {
-                    draw(
-                        frame,
-                        &mut state,
-                        peer_registry.as_ref(),
-                        net_totals.as_ref(),
-                    )
-                })
-                .map_err(|err| err.to_string())?;
+            paint_terminal(
+                &mut terminal,
+                &mut state,
+                &peer_registry,
+                &net_totals,
+                &mut graphics,
+            )
+            .map_err(|err| err.to_string())?;
             needs_redraw = false;
         }
 
@@ -11968,9 +12071,6 @@ pub fn run_tui(
                 chain_params.as_ref(),
             );
             let outcome = dispatch_event(event, &mut state, &shutdown_tx, wallet_ops.as_ref())?;
-            if outcome.resized {
-                terminal.clear().map_err(|err| err.to_string())?;
-            }
             if outcome.redraw {
                 needs_redraw = true;
             }
@@ -12138,12 +12238,13 @@ pub fn run_remote_tui(
     if start_in_privacy {
         state.set_privacy_mode(true);
     }
-    state.startup_status = Some(format!("Attaching to {endpoint}..."));
+    state.startup_status = Some("Attaching to node…".to_owned());
     set_mouse_capture(state.mouse_capture)?;
 
     let poller = RemotePoller::spawn(endpoint);
     let mut next_tick = Instant::now();
     let mut next_splash_frame = Instant::now();
+    let mut graphics = graphics::Renderer::detect();
     let mut needs_redraw = true;
 
     loop {
@@ -12200,9 +12301,14 @@ pub fn run_remote_tui(
         }
 
         if needs_redraw {
-            terminal
-                .draw(|frame| draw(frame, &mut state, &peer_registry, &net_totals))
-                .map_err(|err| err.to_string())?;
+            paint_terminal(
+                &mut terminal,
+                &mut state,
+                &peer_registry,
+                &net_totals,
+                &mut graphics,
+            )
+            .map_err(|err| err.to_string())?;
             needs_redraw = false;
         }
 
@@ -12210,9 +12316,6 @@ pub fn run_remote_tui(
         if event::poll(poll_timeout).map_err(|err| err.to_string())? {
             let event = event::read().map_err(|err| err.to_string())?;
             let outcome = dispatch_event(event, &mut state, &shutdown_tx, None)?;
-            if outcome.resized {
-                terminal.clear().map_err(|err| err.to_string())?;
-            }
             if outcome.redraw {
                 needs_redraw = true;
             }
@@ -13033,6 +13136,7 @@ fn handle_key(
 ) -> Result<bool, String> {
     // Ctrl+C is the single global chord: graceful exit from every layer and every modal.
     if is_ctrl_char(&key, 'c') {
+        address_details::close(state);
         return ctrl_c_exit(state, shutdown_tx);
     }
     // Each non-base layer consumes every key it receives, so a keystroke meant for a modal can
@@ -13106,6 +13210,10 @@ fn handle_wallet_modal_key(
     state: &mut TuiState,
     wallet_ops: Option<&InProcessWalletOps<'_>>,
 ) {
+    if modal == WalletModal::AddressDetails {
+        address_details::handle_key(key, state, wallet_ops);
+        return;
+    }
     if modal == WalletModal::ConfirmCollateralUnlock {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -13488,14 +13596,16 @@ fn handle_wallet_modal_key(
         return;
     }
 
+    if modal == WalletModal::FusionAddress {
+        fusion_addresses::handle_key(state, key.code);
+        return;
+    }
+
     if modal == WalletModal::FusionClaim {
         match key.code {
             KeyCode::Esc => state.close_top_layer(),
             KeyCode::Char('r') | KeyCode::Char('R') => spawn_fusion_pa_check(state),
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                tui_fusion_cycle_address(state);
-                spawn_fusion_pa_check(state);
-            }
+            KeyCode::Char('n') | KeyCode::Char('N') => state.open_fusion_addresses(),
             KeyCode::Enter => spawn_fusion_pa_claim(state, wallet_ops),
             _ => {}
         }
@@ -13848,6 +13958,13 @@ fn handle_base_key(
         KeyCode::Esc => {
             if state.screen == Screen::Logs && !state.logs_search.is_empty() {
                 state.logs_search.clear();
+            } else if on_wallet
+                && state.wallet_mode == WalletMode::Standard
+                && state.wallet_coin_control_open
+            {
+                state.toggle_wallet_coin_control();
+            } else if on_wallet && state.wallet_mode == WalletMode::FluxNodes {
+                state.set_screen(state.managed_nodes_origin.unwrap_or(Screen::Monitor));
             } else if state.screen != Screen::Monitor {
                 state.set_screen(Screen::Monitor);
             } else {
@@ -13978,6 +14095,7 @@ fn handle_base_key(
         KeyCode::Char('D') if on_wallet && state.wallet_mode == WalletMode::FluxNodes => {
             open_fluxnode_delegates_modal(state);
         }
+        KeyCode::Char('D') if on_wallet => address_details::open(state),
         KeyCode::Char('F') if on_wallet && state.wallet_mode == WalletMode::FluxNodes => {
             spawn_fusion_pa_check(state);
         }
@@ -13988,9 +14106,7 @@ fn handle_base_key(
             open_fluxnode_delete_confirm(state);
         }
         KeyCode::Char('g') if state.screen == Screen::Fluxnode => {
-            state.set_screen(Screen::Wallet);
-            state.set_wallet_mode(WalletMode::FluxNodes);
-            tui_fluxnode_refresh(state, wallet_ops);
+            open_managed_nodes(state, wallet_ops);
         }
         KeyCode::Char('v') if on_wallet && state.wallet_mode == WalletMode::SspMultisig => {
             state.toggle_ssp_pairing_qr_revealed();
@@ -14120,7 +14236,7 @@ fn handle_base_key(
                     WalletMode::Standard => tui_wallet_new_sapling(state, wallet_ops)?,
                     WalletMode::SspMultisig => tui_ssp_poll_relay(state, wallet_ops),
                     WalletMode::PqVault => tui_pq_create_multisig(state, wallet_ops),
-                    WalletMode::FluxNodes => {}
+                    WalletMode::FluxNodes => state.open_fusion_addresses(),
                 }
             }
         }
@@ -14290,6 +14406,7 @@ fn apply_scroll(state: &mut TuiState, target: ScrollTarget, up: bool) {
         ScrollTarget::SspAddresses => state.ssp_move_selection(step),
         ScrollTarget::PqVaults => state.pq_move_selection(step),
         ScrollTarget::FluxNodes => state.fluxnode_move_selection(step),
+        ScrollTarget::FusionAddresses => state.move_fusion_cursor(step),
         ScrollTarget::SetupDataSets => {
             if let Some(setup) = state.setup.as_mut() {
                 setup.move_data_set(step as i32);
@@ -14390,12 +14507,16 @@ fn shell_layout(state: &TuiState, area: Rect) -> ShellLayout {
         Constraint::Length(1),
     ])
     .areas(area);
+    let body = body.inner(ratatui::layout::Margin {
+        horizontal: u16::from(area.width >= 124),
+        vertical: u16::from(area.height >= 38),
+    });
     let rail_width: u16 = match breakpoint_for(area.width) {
         Breakpoint::Compact => 30,
         Breakpoint::Standard => 34,
-        Breakpoint::Wide => 44,
+        Breakpoint::Wide => 40,
     };
-    if state.rail_visible() && area.width >= rail_width + 34 {
+    if state.rail_visible() {
         let [main, _gutter, rail] = Layout::horizontal([
             Constraint::Min(0),
             Constraint::Length(1),
@@ -14494,6 +14615,15 @@ fn begin_modal(
     dim_backdrop(frame, area);
     let rect = centered_fixed(width, height, area);
     state.hit.begin_modal(rect, dismiss_on_backdrop);
+    // Give dialogs a single-cell drop shadow without consuming form space.
+    if !is_mono() && rect.right() < area.right() && rect.bottom() < area.bottom() {
+        let shadow = Rect::new(rect.x + 1, rect.y + 1, rect.width, rect.height);
+        frame.render_widget(Clear, shadow);
+        frame.render_widget(
+            Block::default().style(Style::default().bg(th().scrim_bg)),
+            shadow,
+        );
+    }
     frame.render_widget(Clear, rect);
     let block = modal_block(title, accent);
     let inner = block.inner(rect);
@@ -14554,11 +14684,93 @@ fn split_scrollbar(area: Rect) -> (Rect, Rect) {
     (content, bar)
 }
 
+/// Paint the text and any changed images as a single terminal update. Capture
+/// the layer once so a splash timeout cannot place artwork over a wallet.
+fn paint_terminal<W: Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    state: &mut TuiState,
+    peers: &PeerRegistry,
+    totals: &NetTotals,
+    graphics: &mut graphics::Renderer,
+) -> io::Result<()> {
+    let progress = state.splash_progress();
+    let sync = graphics.enabled && progress.is_none();
+    if sync {
+        crossterm::queue!(
+            terminal.backend_mut(),
+            crossterm::terminal::BeginSynchronizedUpdate
+        )?;
+    }
+    let result = (|| {
+        if progress.is_none() && graphics.splash.take_visible() {
+            terminal.clear()?;
+        }
+        let mut image = Vec::new();
+        terminal.draw(|frame| {
+            let area = frame.area();
+            let cell = if graphics.enabled
+                && area.width >= MIN_TERM_WIDTH
+                && area.height >= MIN_TERM_HEIGHT
+            {
+                crate::sixel::CellSize::measure(area)
+            } else {
+                None
+            };
+            let placement = progress
+                .and(cell)
+                .and_then(|size| splash::Placement::new(area, size));
+            if let Some(target) = placement {
+                image = graphics.splash.prepare(target);
+            } else {
+                graphics.splash.take_visible();
+            }
+            let mut plots = Plots::new(cell);
+            draw_frame(frame, state, peers, totals, progress, placement, &mut plots);
+            graphics.finish(frame.buffer_mut(), plots, &mut image);
+        })?;
+        if !image.is_empty() {
+            let out = terminal.backend_mut();
+            out.write_all(&image)?;
+            out.flush()?;
+        }
+        Ok(())
+    })();
+    // End synchronization even when a draw failed.
+    if sync {
+        execute!(
+            terminal.backend_mut(),
+            crossterm::terminal::EndSynchronizedUpdate
+        )?;
+    }
+    result
+}
+
+#[cfg(test)]
 fn draw(
     frame: Frame<'_, '_>,
     state: &mut TuiState,
     peer_registry: &PeerRegistry,
     net_totals: &NetTotals,
+) {
+    draw_frame(
+        frame,
+        state,
+        peer_registry,
+        net_totals,
+        state.splash_progress(),
+        None,
+        &mut Plots::default(),
+    );
+}
+
+fn draw_frame(
+    frame: Frame<'_, '_>,
+    state: &mut TuiState,
+    peer_registry: &PeerRegistry,
+    net_totals: &NetTotals,
+    progress: Option<f64>,
+    pixels: Option<splash::Placement>,
+    plots: &mut Plots,
 ) {
     let area = frame.area();
     state.frame_size = (area.width, area.height);
@@ -14568,6 +14780,9 @@ fn draw(
     frame.render_widget(Block::default().style(style_base()), area);
 
     if area.width < MIN_TERM_WIDTH || area.height < MIN_TERM_HEIGHT {
+        if let Some(dialog) = state.address_details.as_mut() {
+            dialog.resized();
+        }
         let lines = vec![
             centered_line("fluxd-rust", style_key()),
             centered_line(
@@ -14584,28 +14799,44 @@ fn draw(
         return;
     }
 
-    if let Some(progress) = state.splash_progress() {
-        draw_startup_splash(frame, state, progress);
+    if let Some(progress) = progress {
+        draw_startup_splash(frame, state, progress, pixels);
         return;
     }
 
     let shell = shell_layout(state, area);
-    draw_header(frame, state, shell.header);
+    // A single peer snapshot keeps the table, monitor and side panel in sync on each redraw.
+    let (rows, summary) = if matches!(state.screen, Screen::Monitor | Screen::Peers)
+        || shell.rail.is_some_and(|rail| rail.height >= 29)
+    {
+        let rows = collect_peer_rows(state, peer_registry);
+        let summary = peer_summary(state, &rows, peer_registry, net_totals);
+        (rows, summary)
+    } else {
+        (Vec::new(), PeerSummary::default())
+    };
     if let Some(rail) = shell.rail {
-        draw_rail(frame, state, peer_registry, net_totals, rail);
+        telemetry::draw(frame, plots, state, &summary, rail);
     }
-    draw_footer(frame, state, shell.footer);
+    navigation::draw_header(frame, plots, state, shell.header);
+    navigation::draw_footer(frame, state, shell.footer);
 
     let main = shell.main;
     match state.screen {
-        Screen::Monitor => draw_monitor(frame, state, peer_registry, net_totals, main),
-        Screen::Fluxnode => draw_fluxnode(frame, state, main),
-        Screen::Stats => draw_stats(frame, state, main),
-        Screen::Peers => draw_peers(frame, state, peer_registry, net_totals, main),
-        Screen::Db => draw_db(frame, state, main),
-        Screen::Mempool => draw_mempool(frame, state, main),
-        Screen::Wallet => draw_wallet(frame, state, main),
+        Screen::Monitor => overview::draw(frame, plots, state, &summary, main),
+        Screen::Fluxnode => draw_fluxnode(frame, plots, state, main),
+        Screen::Stats => draw_stats(frame, plots, state, main),
+        Screen::Peers => draw_peers(frame, plots, state, rows, &summary, main),
+        Screen::Db => draw_db(frame, plots, state, main),
+        Screen::Mempool => draw_mempool(frame, plots, state, main),
+        Screen::Wallet => draw_wallet(frame, plots, state, main),
         Screen::Logs => draw_logs(frame, state, main),
+    }
+
+    // Keep the same layout under the scrim, but never put opaque graphics
+    // above an overlay, including a wallet review or pairing code.
+    if state.layer() != Layer::Base {
+        plots.clear();
     }
 
     // Overlays. Each one starts with `begin_modal`, which dims the frame and discards every
@@ -14624,6 +14855,7 @@ fn draw(
         Layer::Wallet(WalletModal::PqRecover) => draw_wallet_pq_recover_modal(frame, state),
         Layer::Wallet(WalletModal::ImportWatch) => draw_wallet_import_watch_modal(frame, state),
         Layer::Wallet(WalletModal::ImportKey) => draw_wallet_import_key_modal(frame, state),
+        Layer::Wallet(WalletModal::AddressDetails) => address_details::draw(frame, state),
         Layer::Wallet(WalletModal::ConfirmCollateralUnlock) => {
             draw_wallet_confirm_collateral_unlock_modal(frame, state);
         }
@@ -14644,154 +14876,64 @@ fn draw(
         Layer::Wallet(WalletModal::FluxnodeDeleteConfirm) => {
             draw_wallet_fluxnode_delete_confirm_modal(frame, state)
         }
+        Layer::Wallet(WalletModal::FusionAddress) => fusion_addresses::draw(frame, state),
         Layer::Wallet(WalletModal::FusionClaim) => draw_wallet_fusion_claim_modal(frame, state),
     }
 
-    // Suppress floating toasts while the QR popup is open so they never cover the QR quiet zone.
-    if state.layer() != Layer::Qr {
-        draw_toasts(frame, state, shell.footer);
+    // Forms have their own status rows. Never paint over a review, action bar or QR code.
+    if state.layer() == Layer::Base {
+        draw_toasts(frame, plots, state, shell.footer);
+    } else if let Some(toast) = state.toasts.back() {
+        let inline = matches!(state.layer(), Layer::Wallet(_))
+            && state.wallet_status.as_deref() == Some(toast.text.as_str());
+        if !inline
+            && state
+                .hit
+                .modal
+                .is_none_or(|rect| rect.bottom() <= shell.footer.y)
+        {
+            let (ink, glyph) = toast_style(toast.tone);
+            frame.render_widget(Clear, shell.footer);
+            let text = format!(
+                " {glyph} {}",
+                shorten(&toast.text, shell.footer.width.saturating_sub(3) as usize)
+            );
+            frame.render_widget(Paragraph::new(text).style(ink), shell.footer);
+        }
     }
 }
 
-fn startup_stage_index(state: &TuiState) -> usize {
-    match state.startup_status.as_deref().map(str::to_lowercase) {
-        Some(status) if status.contains("database") => 0,
-        Some(status) if status.contains("param") => 1,
-        Some(_) => 2,
-        None => 3,
-    }
-}
-
-fn draw_startup_splash(frame: Frame<'_, '_>, state: &mut TuiState, progress: f64) {
+fn draw_startup_splash(
+    frame: Frame<'_, '_>,
+    state: &mut TuiState,
+    progress: f64,
+    pixels: Option<splash::Placement>,
+) {
     let mode = match color_mode() {
         ColorMode::TrueColor => SplashPaletteMode::TrueColor,
         ColorMode::Ansi256 => SplashPaletteMode::Ansi256,
         ColorMode::Mono => SplashPaletteMode::Mono,
     };
-    let stage_index = startup_stage_index(state);
-    let startup_status = state.startup_status.as_deref();
+    let session = if state.is_remote {
+        "ATTACH"
+    } else {
+        match state.network {
+            Network::Mainnet => "MAINNET",
+            Network::Testnet => "TESTNET",
+            Network::Regtest => "REGTEST",
+        }
+    };
+    let status = state.startup_status.as_deref().map(sanitize_terminal_text);
     let params = SplashRenderParams {
         progress,
-        stage_index,
-        startup_status,
+        pixels,
+        session,
+        startup_status: status.as_deref(),
         version: env!("CARGO_PKG_VERSION"),
         mode,
         map_rgb: rgb,
     };
     splash::draw_emerald_splash(frame, &mut state.splash_cache, &params);
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TabLabels {
-    Full,
-    Short,
-    /// Digits for inactive tabs, full name for the active one.
-    Numbers,
-}
-
-fn tab_label(index: usize, active: bool, labels: TabLabels) -> String {
-    let (_, full, short) = HEADER_TABS[index];
-    match labels {
-        TabLabels::Full => full.to_string(),
-        TabLabels::Short => short.to_string(),
-        TabLabels::Numbers => {
-            if active {
-                full.to_string()
-            } else {
-                (index + 1).to_string()
-            }
-        }
-    }
-}
-
-/// How much room the header status cluster may take.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BadgeDensity {
-    /// Glyphs and full words.
-    Rich,
-    /// Abbreviated labels.
-    Compact,
-    /// Abbreviated labels without the memory badge (network, TOR, and sync always stay).
-    Minimal,
-}
-
-/// Status badges on the right edge of the header: network, TOR privacy, sync, memory.
-fn header_status_badges(state: &TuiState, density: BadgeDensity) -> Vec<(String, PillTone)> {
-    let rich = density == BadgeDensity::Rich;
-    let mut badges: Vec<(String, PillTone)> = Vec::with_capacity(4);
-    let snapshot = state.last_snapshot.as_ref();
-
-    let network = snapshot
-        .map(|snap| snap.network.to_ascii_uppercase())
-        .unwrap_or_else(|| {
-            match state.network {
-                Network::Mainnet => "MAINNET",
-                Network::Testnet => "TESTNET",
-                Network::Regtest => "REGTEST",
-            }
-            .to_string()
-        });
-    badges.push((
-        if rich {
-            format!("● {network}")
-        } else {
-            network.chars().take(4).collect()
-        },
-        PillTone::Active,
-    ));
-
-    // Privacy badge: shown whenever outbound P2P runs through a SOCKS5 / Tor proxy, both
-    // in-process (configured proxy) and in attach mode (daemon-reported `stats.tor_active`).
-    if state.privacy_mode_active() {
-        badges.push(("TOR".to_string(), PillTone::Violet));
-    }
-
-    if state.privacy_mode {
-        badges.push((
-            if rich { "PRIVACY" } else { "PRIV" }.to_string(),
-            PillTone::Warning,
-        ));
-    }
-
-    match snapshot {
-        Some(snap) if snap.header_gap <= 1 && snap.best_header_height > 0 => {
-            badges.push((
-                if rich { "● SYNCED" } else { "SYNCED" }.to_string(),
-                PillTone::Success,
-            ));
-        }
-        Some(snap) => {
-            let pct = sync_ratio(snap) * 100.0;
-            badges.push((
-                if rich {
-                    format!("◐ SYNC {pct:.1}%")
-                } else {
-                    format!("{pct:.1}%")
-                },
-                PillTone::Warning,
-            ));
-        }
-        None => badges.push((
-            if rich { "○ STARTING" } else { "START" }.to_string(),
-            PillTone::Normal,
-        )),
-    }
-
-    if density == BadgeDensity::Minimal {
-        return badges;
-    }
-    if let Some(rss) = snapshot.and_then(|snap| snap.process_rss_bytes) {
-        let mib = rss as f64 / (1024.0 * 1024.0);
-        badges.push((
-            if rich {
-                format!("RAM {mib:.0} MiB")
-            } else {
-                format!("{mib:.0}M")
-            },
-            PillTone::Normal,
-        ));
-    }
-    badges
 }
 
 fn sync_ratio(snapshot: &StatsSnapshot) -> f64 {
@@ -14805,250 +14947,6 @@ fn sync_ratio(snapshot: &StatsSnapshot) -> f64 {
 
 fn is_synced(snapshot: &StatsSnapshot) -> bool {
     snapshot.header_gap <= 1 && snapshot.best_header_height > 0
-}
-
-/// One-row header: Flux badge, tabs, then network / TOR / sync / RAM status on the right.
-/// Labels step down through progressively shorter forms until everything fits, so the row never
-/// overflows (down to 80 columns and below).
-fn draw_header(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
-    frame.render_widget(Block::default().style(style_panel()), area);
-
-    let mode_badge: Option<(&str, PillTone)> = if state.is_remote {
-        Some(if state.local_ssp_enabled {
-            ("ATTACH", PillTone::Active)
-        } else {
-            ("REMOTE", PillTone::Warning)
-        })
-    } else {
-        None
-    };
-
-    let left_width = |labels: TabLabels, brand: &str| -> u16 {
-        let mut width = width_u16(brand) + 3;
-        if let Some((label, _)) = mode_badge {
-            width += width_u16(label) + 3;
-        }
-        for (index, (screen, _, _)) in HEADER_TABS.iter().enumerate() {
-            let active = *screen == state.screen;
-            width += width_u16(&tab_label(index, active, labels)) + 3;
-        }
-        width
-    };
-    let status_width = |badges: &[(String, PillTone)]| -> u16 {
-        pills_width(badges.iter().map(|(label, _)| label.as_str())).saturating_sub(1)
-    };
-
-    let rich_badges = header_status_badges(state, BadgeDensity::Rich);
-    let compact_badges = header_status_badges(state, BadgeDensity::Compact);
-    let minimal_badges = header_status_badges(state, BadgeDensity::Minimal);
-    let candidates: [(TabLabels, &str, &Vec<(String, PillTone)>); 6] = [
-        (TabLabels::Full, "◆ FLUX", &rich_badges),
-        (TabLabels::Short, "◆ FLUX", &rich_badges),
-        (TabLabels::Short, "◆ FLUX", &compact_badges),
-        (TabLabels::Numbers, "◆ FLUX", &compact_badges),
-        (TabLabels::Numbers, "◆", &compact_badges),
-        (TabLabels::Numbers, "◆", &minimal_badges),
-    ];
-    let (labels, brand, badges) = candidates
-        .iter()
-        .find(|(labels, brand, badges)| {
-            left_width(*labels, brand) + status_width(badges) <= area.width
-        })
-        .copied()
-        .unwrap_or(candidates[5]);
-
-    // Right cluster first: it is always shown in full; tabs take whatever is left.
-    let status_w = status_width(badges).min(area.width);
-    let status_x = area.right() - status_w;
-    let mut right = PillRow::new(Rect::new(status_x, area.y, status_w, 1));
-    for (label, tone) in badges {
-        right.badge(label, *tone);
-    }
-    frame.render_widget(
-        Paragraph::new(right.line()).style(style_panel()),
-        Rect::new(status_x, area.y, status_w, 1),
-    );
-
-    let left_rect = Rect::new(area.x, area.y, status_x.saturating_sub(area.x), 1);
-    let mut left = PillRow::new(left_rect);
-    left.pill(
-        state,
-        brand,
-        UiButtonAction::Screen(Screen::Monitor),
-        PillTone::Primary,
-    );
-    if let Some((label, tone)) = mode_badge {
-        left.badge(label, tone);
-    }
-    for (index, (screen, _, _)) in HEADER_TABS.iter().enumerate() {
-        let screen = *screen;
-        let active = screen == state.screen;
-        let label = tab_label(index, active, labels);
-        let tone = if active {
-            PillTone::Active
-        } else {
-            PillTone::Normal
-        };
-        left.pill(state, &label, UiButtonAction::Screen(screen), tone);
-    }
-    frame.render_widget(Paragraph::new(left.line()).style(style_panel()), left_rect);
-}
-
-fn footer_hint(screen: Screen) -> &'static str {
-    match screen {
-        Screen::Monitor => "1-8 tabs · Tab cycle · / commands · b rail",
-        Screen::Fluxnode => "FluxNode tiers · PoN readiness · benchmark",
-        Screen::Peers => "↑↓ select · s sort · S reverse",
-        Screen::Db => "Fjall storage telemetry",
-        Screen::Mempool => "↑↓ select · s sort · S reverse · a advanced",
-        Screen::Wallet => "[ ] mode · n new · x send · Enter QR · c copy",
-        Screen::Logs => "f level · Space pause · / search · c clear",
-        Screen::Stats => "Supply and validation latency",
-    }
-}
-
-/// One-row footer: global action pills on the left, the most relevant notice on the right.
-fn draw_footer(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
-    frame.render_widget(Block::default().style(style_panel()), area);
-    let mut row = PillRow::new(area);
-
-    if state.quit_confirm_active() {
-        row.text(" Stop Flux node? ", style_warn());
-        row.gap(1);
-        row.pill(
-            state,
-            "Yes, stop (q)",
-            UiButtonAction::ConfirmQuit,
-            PillTone::Danger,
-        );
-        row.pill(
-            state,
-            "Cancel (Esc)",
-            UiButtonAction::CancelQuit,
-            PillTone::Normal,
-        );
-        frame.render_widget(Paragraph::new(row.line()).style(style_panel()), area);
-        return;
-    }
-
-    let compact = breakpoint_for(area.width) == Breakpoint::Compact;
-    let on_off = |flag: bool| if flag { "on" } else { "off" };
-    let active_if = |flag: bool| {
-        if flag {
-            PillTone::Active
-        } else {
-            PillTone::Normal
-        }
-    };
-    let rail = state.rail_visible();
-    let pills: Vec<(String, UiButtonAction, PillTone)> = if compact {
-        vec![
-            (
-                "/".to_string(),
-                UiButtonAction::OpenCommands,
-                PillTone::Normal,
-            ),
-            (
-                "?".to_string(),
-                UiButtonAction::ToggleHelp,
-                PillTone::Normal,
-            ),
-            (
-                "Setup".to_string(),
-                UiButtonAction::ToggleSetup,
-                PillTone::Normal,
-            ),
-            (
-                "Adv".to_string(),
-                UiButtonAction::ToggleAdvanced,
-                active_if(state.advanced),
-            ),
-            (
-                "Rail".to_string(),
-                UiButtonAction::ToggleRail,
-                active_if(rail),
-            ),
-            (
-                "Priv".to_string(),
-                UiButtonAction::TogglePrivacyMode,
-                if state.privacy_mode {
-                    PillTone::Warning
-                } else {
-                    PillTone::Normal
-                },
-            ),
-            (
-                "Quit".to_string(),
-                UiButtonAction::PromptQuit,
-                PillTone::Normal,
-            ),
-        ]
-    } else {
-        vec![
-            (
-                "⌘ Commands".to_string(),
-                UiButtonAction::OpenCommands,
-                PillTone::Normal,
-            ),
-            (
-                "⚙ Setup".to_string(),
-                UiButtonAction::ToggleSetup,
-                PillTone::Normal,
-            ),
-            (
-                format!("✦ Adv:{}", on_off(state.advanced)),
-                UiButtonAction::ToggleAdvanced,
-                active_if(state.advanced),
-            ),
-            (
-                format!("▤ Rail:{}", on_off(rail)),
-                UiButtonAction::ToggleRail,
-                active_if(rail),
-            ),
-            (
-                format!("Mouse:{}", on_off(state.mouse_capture)),
-                UiButtonAction::ToggleMouse,
-                active_if(state.mouse_capture),
-            ),
-            (
-                format!("Privacy:{}", on_off(state.privacy_mode)),
-                UiButtonAction::TogglePrivacyMode,
-                if state.privacy_mode {
-                    PillTone::Warning
-                } else {
-                    PillTone::Normal
-                },
-            ),
-            (
-                "? Help".to_string(),
-                UiButtonAction::ToggleHelp,
-                PillTone::Normal,
-            ),
-            (
-                "⏻ Quit".to_string(),
-                UiButtonAction::PromptQuit,
-                PillTone::Normal,
-            ),
-        ]
-    };
-    for (label, action, tone) in pills {
-        row.pill(state, &label, action, tone);
-    }
-
-    let (notice, style) = if let Some(err) = state.last_error.as_ref() {
-        (format!("Error: {err}"), style_error())
-    } else if let Some(status) = state.startup_status.as_ref() {
-        (status.clone(), style_warn())
-    } else {
-        (footer_hint(state.screen).to_string(), style_muted())
-    };
-    let available = row.remaining().saturating_sub(2) as usize;
-    if available >= 8 {
-        let clipped = shorten(&notice, available);
-        row.pad_to(area.right().saturating_sub(width_u16(&clipped) + 1));
-        row.text(clipped, style);
-    }
-    frame.render_widget(Paragraph::new(row.line()).style(style_panel()), area);
 }
 
 fn toast_style(tone: ToastTone) -> (Style, &'static str) {
@@ -15099,7 +14997,7 @@ fn toast_style(tone: ToastTone) -> (Style, &'static str) {
 
 /// Floating toast pills, newest at the bottom, stacked just above the footer on the right.
 /// They are painted last and register no hit-boxes, so they never intercept input.
-fn draw_toasts(frame: Frame<'_, '_>, state: &TuiState, footer: Rect) {
+fn draw_toasts(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState, footer: Rect) {
     let area = frame.area();
     if state.toasts.is_empty() || footer.y < 2 {
         return;
@@ -15126,6 +15024,16 @@ fn draw_toasts(frame: Frame<'_, '_>, state: &TuiState, footer: Rect) {
         let text = format!(" {glyph} {body} ");
         let width = width_u16(&text).min(area.width);
         let rect = Rect::new(area.right().saturating_sub(width + 1), y, width, 1);
+        if slot > 0
+            && state
+                .hit
+                .buttons
+                .iter()
+                .any(|btn| btn.rect.height == 1 && rect.intersects(btn.rect))
+        {
+            break;
+        }
+        plots.exclude(rect);
         frame.render_widget(Clear, rect);
         frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), rect);
     }
@@ -15158,6 +15066,7 @@ fn estimate_sync_eta(header_gap: i64, blocks_per_sec: Option<f64>) -> String {
     }
 }
 
+#[derive(Default)]
 struct PeerSummary {
     total: usize,
     outbound: usize,
@@ -15173,17 +15082,17 @@ fn collect_peer_rows(state: &TuiState, peer_registry: &PeerRegistry) -> Vec<Peer
             .remote_peers
             .iter()
             .map(|peer| PeerRow {
-                kind: peer.kind.clone(),
+                kind: sanitize_terminal_text(&peer.kind),
                 inbound: peer.inbound,
-                addr: peer.addr.clone(),
+                addr: sanitize_terminal_text(&peer.addr),
                 start_height: peer.start_height,
                 version: peer.version,
-                user_agent: peer.user_agent.clone(),
+                user_agent: sanitize_terminal_text(&peer.user_agent),
                 bytes_recv: peer.bytes_recv,
                 bytes_sent: peer.bytes_sent,
                 rtt_ms: peer.rtt_ms,
                 transport_v2: peer.transport_protocol_type.as_deref() == Some("v2"),
-                v2_session_id: peer.v2_session_id.clone(),
+                v2_session_id: peer.v2_session_id.as_deref().map(sanitize_terminal_text),
             })
             .collect()
     } else {
@@ -15241,546 +15150,6 @@ fn peer_summary(
     }
 }
 
-/// Telemetry rail: always-on node vitals beside the active tab. Cards are click targets that
-/// jump to the matching tab; the widescreen layout adds storage and network cards.
-fn draw_rail(
-    frame: Frame<'_, '_>,
-    state: &mut TuiState,
-    peer_registry: &PeerRegistry,
-    net_totals: &NetTotals,
-    area: Rect,
-) {
-    let theme = th();
-    let wide = area.width >= 40;
-    let meters_h: u16 = if area.height >= 30 { 7 } else { 6 };
-    let mut constraints = vec![Constraint::Length(10), Constraint::Length(meters_h)];
-    if wide && area.height >= 33 {
-        constraints.push(Constraint::Length(6));
-    }
-    constraints.push(Constraint::Min(0));
-    let chunks = Layout::vertical(constraints).split(area);
-    let label_w = 9usize;
-
-    // --- Node card -------------------------------------------------------------------------
-    let node_hovered = state.is_hovered(chunks[0], UiButtonAction::Screen(Screen::Monitor));
-    let node_block = panel_block_hover("Node", theme.brand, node_hovered);
-    let node_inner = node_block.inner(chunks[0]);
-    frame.render_widget(node_block, chunks[0]);
-    state.register_button(chunks[0], UiButtonAction::Screen(Screen::Monitor));
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(snapshot) = state.last_snapshot.as_ref() {
-        let bps = state.blocks_per_sec.unwrap_or(0.0);
-        let hps = state.headers_per_sec.unwrap_or(0.0);
-        let utxo_total = snapshot
-            .utxo_cache_hits
-            .saturating_add(snapshot.utxo_cache_misses);
-        let cache = if utxo_total > 0 {
-            format!(
-                "{:.1}%",
-                snapshot.utxo_cache_hits as f64 / utxo_total as f64 * 100.0
-            )
-        } else {
-            NA.to_string()
-        };
-        let (state_glyph, state_style) = if is_synced(snapshot) {
-            ("● ", style_ok())
-        } else {
-            ("◐ ", style_warn())
-        };
-        lines.push(kv_line(
-            "Network",
-            label_w,
-            vec![
-                Span::styled(snapshot.network.to_ascii_uppercase(), style_key()),
-                Span::styled(format!(" · {}", snapshot.backend), style_muted()),
-            ],
-        ));
-        lines.push(kv_line(
-            "Uptime",
-            label_w,
-            vec![
-                Span::styled(format_hms(snapshot.uptime_secs), style_text()),
-                Span::styled(format!(" · v{}", env!("CARGO_PKG_VERSION")), style_muted()),
-            ],
-        ));
-        lines.push(kv_line(
-            "State",
-            label_w,
-            vec![
-                Span::styled(format!("{state_glyph}{}", snapshot.sync_state), state_style),
-                Span::styled(
-                    format!(
-                        " · {}",
-                        estimate_sync_eta(snapshot.header_gap, state.blocks_per_sec)
-                    ),
-                    style_muted(),
-                ),
-            ],
-        ));
-        lines.push(kv_line(
-            "Blocks",
-            label_w,
-            vec![
-                Span::styled(
-                    fmt_int(i64::from(snapshot.best_block_height)),
-                    style_value(),
-                ),
-                Span::styled(" / ", style_muted()),
-                Span::styled(
-                    fmt_int(i64::from(snapshot.best_header_height)),
-                    style_accent(),
-                ),
-            ],
-        ));
-        lines.push(kv_line(
-            "Gap",
-            label_w,
-            vec![Span::styled(
-                format!("{} blk", fmt_int(snapshot.header_gap.max(0))),
-                style_text(),
-            )],
-        ));
-        lines.push(kv_line(
-            "Speed",
-            label_w,
-            vec![
-                Span::styled(format!("{bps:.1} b/s"), style_accent()),
-                Span::styled(" · ", style_muted()),
-                Span::styled(format!("{hps:.1} h/s"), fg(theme.success)),
-            ],
-        ));
-        lines.push(kv_line(
-            "Memory",
-            label_w,
-            vec![
-                Span::styled(
-                    snapshot
-                        .process_rss_bytes
-                        .map(fmt_mib)
-                        .unwrap_or_else(|| NA.to_string()),
-                    style_text(),
-                ),
-                Span::styled(" · cache ", style_muted()),
-                Span::styled(cache, fg(theme.success)),
-            ],
-        ));
-        let (overlay, overlay_style) = if snapshot.ibd_overlay_active {
-            (
-                format!(
-                    "active ({:.1} MiB)",
-                    snapshot.ibd_overlay_dirty_bytes as f64 / (1024.0 * 1024.0)
-                ),
-                fg(theme.success),
-            )
-        } else if snapshot.ibd_overlay_flushes > 0 {
-            (
-                format!("{} flushes", fmt_int(snapshot.ibd_overlay_flushes as i64)),
-                style_muted(),
-            )
-        } else {
-            ("standby".to_string(), style_muted())
-        };
-        lines.push(kv_line(
-            "IBD buf",
-            label_w,
-            vec![Span::styled(overlay, overlay_style)],
-        ));
-    } else {
-        lines.push(Line::from(Span::styled(
-            state
-                .startup_status
-                .clone()
-                .unwrap_or_else(|| "Starting node...".to_string()),
-            style_warn(),
-        )));
-    }
-    render_lines(
-        frame,
-        node_inner,
-        lines,
-        if node_hovered {
-            Style::default().fg(theme.text).bg(theme.raised)
-        } else {
-            style_panel()
-        },
-    );
-
-    // --- Meters card -----------------------------------------------------------------------
-    let meters_hovered = state.is_hovered(chunks[1], UiButtonAction::Screen(Screen::Mempool));
-    let meters_block = panel_block_hover("Meters & Pulse", theme.accent, meters_hovered);
-    let meters_inner = meters_block.inner(chunks[1]);
-    frame.render_widget(meters_block, chunks[1]);
-    state.register_button(chunks[1], UiButtonAction::Screen(Screen::Mempool));
-    let bar_w = meters_inner.width as usize;
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(snapshot) = state.last_snapshot.as_ref() {
-        let ratio = sync_ratio(snapshot);
-        let sync_color = if ratio >= 0.999 {
-            theme.success
-        } else {
-            theme.accent
-        };
-        lines.push(spread_line(
-            "Sync",
-            style_muted(),
-            &format!("{:.1}%", ratio * 100.0),
-            fg_bold(sync_color),
-            bar_w,
-        ));
-        lines.push(Line::from(render_block_gauge(ratio, bar_w, sync_color)));
-        let pool_ratio = if snapshot.mempool_max_bytes > 0 {
-            snapshot.mempool_bytes as f64 / snapshot.mempool_max_bytes as f64
-        } else {
-            0.0
-        };
-        lines.push(spread_line(
-            &format!("Pool {} tx", fmt_int(snapshot.mempool_size as i64)),
-            style_muted(),
-            &format!(
-                "{:.1}/{:.0} MiB",
-                snapshot.mempool_bytes as f64 / (1024.0 * 1024.0),
-                snapshot.mempool_max_bytes as f64 / (1024.0 * 1024.0)
-            ),
-            style_text(),
-            bar_w,
-        ));
-        lines.push(Line::from(render_block_gauge(
-            pool_ratio,
-            bar_w,
-            load_color(pool_ratio),
-        )));
-        if snapshot.assumeutxo_mismatch {
-            lines.push(Line::from(Span::styled(
-                shorten("! ASSUMEUTXO MISMATCH · FAIL-CLOSED", bar_w),
-                style_error(),
-            )));
-        } else if snapshot.assumeutxo_verified == Some(false) {
-            if let Some(p) = snapshot.assumeutxo_progress {
-                lines.push(spread_line(
-                    "AssumeUTXO BG",
-                    style_muted(),
-                    &format!("{:.1}%", (p.clamp(0.0, 1.0)) * 100.0),
-                    fg_bold(theme.success),
-                    bar_w,
-                ));
-                lines.push(Line::from(render_block_gauge(p, bar_w, theme.success)));
-            }
-        } else if meters_inner.height >= 5 && bar_w >= 12 {
-            // Live single-row Braille pulse showing recent block/sync cadence.
-            let pulse_vals: Vec<f64> = if !state.recent_blocks.is_empty() {
-                state
-                    .recent_blocks
-                    .iter()
-                    .map(|b| f64::from(b.tx_count.unwrap_or(b.interval_secs.max(1))))
-                    .collect()
-            } else {
-                state
-                    .bps_history
-                    .as_vec()
-                    .into_iter()
-                    .map(|(_, v)| v)
-                    .collect()
-            };
-            let prefix = "Pulse ";
-            let spark_w = bar_w.saturating_sub(prefix.len());
-            let mut spans = vec![Span::styled(prefix, style_faint())];
-            spans.extend(tui_visuals::render_mini_braille_spark(
-                &pulse_vals,
-                spark_w,
-                (14, 126, 96),
-                (92, 255, 206),
-                theme.border,
-                is_mono(),
-                rgb,
-            ));
-            lines.push(Line::from(spans));
-        }
-    } else {
-        lines.push(Line::from(Span::styled(
-            "Waiting for telemetry...",
-            style_muted(),
-        )));
-    }
-    render_lines(
-        frame,
-        meters_inner,
-        lines,
-        if meters_hovered {
-            Style::default().fg(theme.text).bg(theme.raised)
-        } else {
-            style_panel()
-        },
-    );
-
-    let mut next = 2;
-    // --- Network card (widescreen) -----------------------------------------------------------
-    if chunks.len() == 4 {
-        let rows = collect_peer_rows(state, peer_registry);
-        let summary = peer_summary(state, &rows, peer_registry, net_totals);
-        let net_hovered = state.is_hovered(chunks[next], UiButtonAction::Screen(Screen::Peers));
-        let block = panel_block_hover("Network", theme.success, net_hovered);
-        let inner = block.inner(chunks[next]);
-        frame.render_widget(block, chunks[next]);
-        state.register_button(chunks[next], UiButtonAction::Screen(Screen::Peers));
-        let fmt_bytes =
-            |value: Option<u64>| value.map(fmt_bytes_short).unwrap_or_else(|| NA.to_string());
-        let peer_breakdown = if summary.v2 > 0 {
-            format!(
-                " · {} out · {} in · {} v2",
-                summary.outbound, summary.inbound, summary.v2
-            )
-        } else {
-            format!(" · {} out · {} in", summary.outbound, summary.inbound)
-        };
-        let lines = vec![
-            kv_line(
-                "Peers",
-                label_w,
-                vec![
-                    Span::styled(summary.total.to_string(), style_value()),
-                    Span::styled(peer_breakdown, style_muted()),
-                ],
-            ),
-            kv_line(
-                "Traffic",
-                label_w,
-                vec![
-                    Span::styled(
-                        format!("↓ {}", fmt_bytes(summary.bytes_recv)),
-                        fg(theme.success),
-                    ),
-                    Span::styled(
-                        format!("  ↑ {}", fmt_bytes(summary.bytes_sent)),
-                        style_accent(),
-                    ),
-                ],
-            ),
-            kv_line(
-                "Storage",
-                label_w,
-                vec![Span::styled(
-                    state
-                        .last_snapshot
-                        .as_ref()
-                        .map(|snap| {
-                            format!(
-                                "buf {} · {} compactions",
-                                fmt_opt_mib(snap.db_write_buffer_bytes),
-                                fmt_opt_u64(snap.db_compactions_completed)
-                            )
-                        })
-                        .unwrap_or_else(|| NA.to_string()),
-                    style_text(),
-                )],
-            ),
-        ];
-        render_lines(
-            frame,
-            inner,
-            lines,
-            if net_hovered {
-                Style::default().fg(theme.text).bg(theme.raised)
-            } else {
-                style_panel()
-            },
-        );
-        next += 1;
-    }
-
-    // --- FluxNode / privacy card -------------------------------------------------------------
-    let fn_rect = chunks[next];
-    let fn_block = panel_block_accent("FluxNode & PoN", theme.success);
-    let fn_inner = fn_block.inner(fn_rect);
-    frame.render_widget(fn_block, fn_rect);
-    state.register_button(fn_rect, UiButtonAction::Screen(Screen::Fluxnode));
-    if fn_inner.width < 6 || fn_inner.height == 0 {
-        return;
-    }
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(active) = crate::active_fluxnode() {
-        let runtime = active.runtime_snapshot();
-        let running = active.is_pon_minter_running();
-        lines.push(kv_line(
-            "Role",
-            label_w,
-            vec![Span::styled("● ACTIVE FLUXNODE", style_ok())],
-        ));
-        lines.push(kv_line(
-            "Minter",
-            label_w,
-            vec![
-                Span::styled(
-                    if running { "RUNNING" } else { "STANDBY" },
-                    if running { style_ok() } else { style_warn() },
-                ),
-                Span::styled(
-                    format!(" · {} minted", active.pon_blocks_minted()),
-                    style_muted(),
-                ),
-            ],
-        ));
-        lines.push(kv_line(
-            "Slot",
-            label_w,
-            vec![Span::styled(
-                format!(
-                    "{} · rank {}",
-                    if runtime.last_slot_checked > 0 {
-                        format!("#{}", runtime.last_slot_checked)
-                    } else {
-                        NA.to_string()
-                    },
-                    runtime
-                        .last_rank
-                        .map(|rank| format!("#{rank}"))
-                        .unwrap_or_else(|| NA.to_string())
-                ),
-                style_text(),
-            )],
-        ));
-    } else {
-        lines.push(kv_line(
-            "Role",
-            label_w,
-            vec![Span::styled(
-                if state.is_remote {
-                    "● ATTACHED VIEW"
-                } else {
-                    "● FULL NODE"
-                },
-                style_key(),
-            )],
-        ));
-        lines.push(kv_line(
-            "PoN",
-            label_w,
-            vec![Span::styled("Validator (standby)", style_muted())],
-        ));
-    }
-    lines.push(kv_line(
-        "Proto",
-        label_w,
-        vec![Span::styled("170021 · BIP152", style_muted())],
-    ));
-    lines.push(kv_line(
-        "Privacy",
-        label_w,
-        match state.proxy_endpoint() {
-            Some(endpoint) => vec![
-                Span::styled("● Tor ", style_violet()),
-                Span::styled(endpoint, style_muted()),
-            ],
-            None if state.privacy_mode_active() => vec![
-                Span::styled("● Tor ", style_violet()),
-                Span::styled("proxy active", style_muted()),
-            ],
-            None => vec![Span::styled("clearnet", style_muted())],
-        },
-    ));
-    let local_onion_opt = state
-        .last_snapshot
-        .as_ref()
-        .and_then(|s| s.local_onion.clone());
-    if let Some(onion) = local_onion_opt {
-        let safe_onion = sanitize_terminal_text(&onion);
-        let shown_onion = if state.onion_revealed {
-            safe_onion
-        } else {
-            crate::tui_features::format_redacted_onion(&safe_onion)
-        };
-        let onion_y = fn_inner.y + lines.len() as u16;
-        if onion_y < fn_inner.bottom() {
-            let mut row = PillRow::new(Rect::new(fn_inner.x, onion_y, fn_inner.width, 1));
-            row.text(pad_right("Onion", label_w), style_muted());
-            let pill_label = if state.onion_revealed { "Hide" } else { "Show" };
-            let max_onion_w =
-                (fn_inner.width as usize).saturating_sub(label_w + pill_label.len() + 4);
-            row.text(
-                format!("{} ", shorten(&shown_onion, max_onion_w)),
-                style_violet(),
-            );
-            row.pill(
-                state,
-                pill_label,
-                UiButtonAction::ToggleOnionReveal,
-                PillTone::Normal,
-            );
-            lines.push(row.line());
-        }
-    }
-    if state.advanced {
-        if let Some(snap) = state.last_snapshot.as_ref() {
-            let mut svc_parts: Vec<&str> = Vec::new();
-            if snap.dashboard_addr.is_some() {
-                svc_parts.push("Explorer");
-            }
-            if snap.electrum_enabled {
-                svc_parts.push("Electrum");
-            }
-            if snap.esplora_enabled {
-                svc_parts.push("Esplora");
-            }
-            if snap.block_filter_index_enabled {
-                svc_parts.push("BIP157");
-            }
-            let svc_text = if svc_parts.is_empty() {
-                "RPC only".to_string()
-            } else {
-                svc_parts.join(" · ")
-            };
-            lines.push(kv_line(
-                "Services",
-                label_w,
-                vec![Span::styled(
-                    shorten(&svc_text, (fn_inner.width as usize).saturating_sub(label_w)),
-                    fg(theme.accent),
-                )],
-            ));
-        }
-    }
-
-    if fn_inner.height as usize > lines.len() + 1 {
-        lines.push(Line::raw(""));
-        let pill_y = fn_inner.y + lines.len() as u16;
-        let mut row = PillRow::new(Rect::new(fn_inner.x, pill_y, fn_inner.width, 1));
-        for (label, action, active) in [
-            (
-                "⬡ Node",
-                UiButtonAction::Screen(Screen::Fluxnode),
-                state.screen == Screen::Fluxnode,
-            ),
-            (
-                "◈ Wallet",
-                UiButtonAction::Screen(Screen::Wallet),
-                state.screen == Screen::Wallet,
-            ),
-            ("⚙ Setup", UiButtonAction::ToggleSetup, false),
-            (
-                if state.advanced { "✦ Adv" } else { "Adv" },
-                UiButtonAction::ToggleAdvanced,
-                state.advanced,
-            ),
-        ] {
-            let tone = if active {
-                PillTone::Active
-            } else {
-                PillTone::Normal
-            };
-            row.pill(state, label, action, tone);
-        }
-        if state.local_explorer_url().is_some() {
-            row.pill(
-                state,
-                "↗ Exp",
-                UiButtonAction::OpenLocalExplorer,
-                PillTone::Normal,
-            );
-        }
-        lines.push(row.line());
-    }
-    render_lines(frame, fn_inner, lines, style_panel());
-}
-
 /// Vertical stack of one-row lines painted into `area`. A row that would fall below the area is
 /// never created, so a pill can only be clickable where it is actually visible.
 struct RowStack {
@@ -15828,8 +15197,9 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("?  h  F1", "This help"),
             ("s  F2", "Setup wizard"),
             ("a", "Advanced metrics"),
-            ("b", "Telemetry rail"),
-            ("Shift+P", "Privacy / streamer mode"),
+            ("b", "Side panel"),
+            ("g", "Manage on FluxNode"),
+            ("Shift+P", "Privacy mode"),
             ("q", "Quit (asks first)"),
             ("Esc", "Back / close"),
             ("Ctrl+C ×2", "Graceful exit"),
@@ -15879,10 +15249,14 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("u", "UTXOs / Coin Control"),
             ("Space  x", "Lock / select UTXO"),
             ("T", "Focus txs (Standard)"),
-            ("r  k", "Relay / QR step (2-of-2)"),
-            ("v", "Show/hide pairing QR (2-of-2)"),
+            ("D", "Address details / export"),
+            ("K", "Import key"),
+            ("B  W  R", "Seed, backup, restore"),
+            ("E  L", "Encrypt, unlock, lock"),
+            ("r  k", "SSP relay / QR step"),
+            ("v", "Show/hide pairing QR"),
             ("S  R", "Seed / recover (PQ)"),
-            ("z  u", "Archive / show archived"),
+            ("z  u", "Archive / view old"),
         ],
     ),
     (
@@ -15893,7 +15267,8 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("D  V", "Delegates / VPS info"),
             ("X Del", "Remove saved node"),
             ("F  C", "Check / Claim PA"),
-            ("n  r", "Next PA addr / refresh"),
+            ("n  N", "Next / choose PA address"),
+            ("r", "Refresh nodes"),
         ],
     ),
     (
@@ -16054,7 +15429,7 @@ fn draw_help(frame: Frame<'_, '_>, state: &mut TuiState) {
 fn draw_command_palette(frame: Frame<'_, '_>, state: &mut TuiState) {
     let area = frame.area();
     let width = area.width.saturating_sub(6).min(76);
-    let height = area.height.saturating_sub(4).min(17);
+    let height = area.height.saturating_sub(4).min(19);
     let inner = begin_modal(
         frame,
         state,
@@ -16067,8 +15442,9 @@ fn draw_command_palette(frame: Frame<'_, '_>, state: &mut TuiState) {
     if inner.width < 16 || inner.height < 3 {
         return;
     }
-    let [input_area, list_area, hint_area] = Layout::vertical([
+    let [input_area, _, list_area, hint_area] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(u16::from(inner.height > 8)),
         Constraint::Min(1),
         Constraint::Length(1),
     ])
@@ -16079,18 +15455,25 @@ fn draw_command_palette(frame: Frame<'_, '_>, state: &mut TuiState) {
     } else {
         state.command_input.clone()
     };
-    let field_width = (input_area.width as usize).saturating_sub(2);
+    let suggestions = command_suggestions(&state.command_input);
+    let count = match suggestions.len() {
+        1 => " 1 result ".to_owned(),
+        n => format!(" {n} results "),
+    };
+    let field_width = (input_area.width as usize).saturating_sub(2 + text_width(&count));
+    let field = pad_right(&input_view(&input, true, field_width), field_width);
+    let ink = field_style(true);
     render_lines(
         frame,
         input_area,
         vec![Line::from(vec![
-            Span::styled("› ", style_key()),
-            Span::styled(input_view(&input, true, field_width), style_value()),
+            Span::styled("› ", ink.fg(th().accent)),
+            Span::styled(field, ink),
+            Span::styled(count, style_muted()),
         ])],
         style_surface(),
     );
 
-    let suggestions = command_suggestions(&state.command_input);
     let (content, bar) = split_scrollbar(list_area);
     state.hit.push_scroll(list_area, ScrollTarget::Palette);
     let view = content.height.max(1) as usize;
@@ -16098,17 +15481,27 @@ fn draw_command_palette(frame: Frame<'_, '_>, state: &mut TuiState) {
         .command_selected
         .min(suggestions.len().saturating_sub(1));
     state.command_selected = selected;
-    let max_start = suggestions.len().saturating_sub(view);
-    let start = selected.saturating_sub(view / 2).min(max_start);
+    let start = list_window_start(
+        &mut state.offsets.palette,
+        selected,
+        suggestions.len(),
+        view,
+    );
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(view);
     if suggestions.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No matching commands",
+            "No matches. Try a shorter name.",
             style_muted(),
         )));
     }
-    let command_width = 20usize.min((content.width as usize) / 2);
+    let command_width = suggestions
+        .iter()
+        .map(|s| text_width(s.command))
+        .max()
+        .unwrap_or(0)
+        .clamp(12, 32)
+        .min(content.width as usize / 2);
     for (offset, spec) in suggestions.iter().skip(start).take(view).enumerate() {
         let index = start + offset;
         let row_rect = Rect::new(content.x, content.y + offset as u16, content.width, 1);
@@ -16117,15 +15510,45 @@ fn draw_command_palette(frame: Frame<'_, '_>, state: &mut TuiState) {
         let is_selected = index == selected;
         let hovered = state.is_hovered(row_rect, action);
         let rest = (content.width as usize).saturating_sub(command_width + 3);
-        let detail = shorten(&format!("{} · {}", spec.category, spec.description), rest);
+        let detail = if matches!(spec.action, CommandAction::Quit) && state.is_remote {
+            "Detach from the node"
+        } else {
+            spec.description
+        };
+        let key = match spec.action {
+            CommandAction::Navigate(screen) => HEADER_TABS
+                .iter()
+                .position(|tab| tab.0 == screen)
+                .map(|idx| (idx + 1).to_string()),
+            CommandAction::ToggleSetup => Some("F2".into()),
+            CommandAction::ToggleHelp => Some("?".into()),
+            CommandAction::TogglePrivacyMode => Some("P".into()),
+            CommandAction::Quit => Some("q".into()),
+            _ => None,
+        };
+        let hint = key.unwrap_or_default();
+        let detail_width = rest.saturating_sub(text_width(&hint) + 1);
+        let detail = shorten(detail, detail_width);
         let line = Line::from(vec![
             Span::styled(if is_selected { "▸ " } else { "  " }, style_key()),
             Span::styled(
                 pad_right(&shorten(spec.command, command_width), command_width),
-                style_key(),
+                if is_selected {
+                    style_key()
+                } else {
+                    style_value()
+                },
             ),
             Span::raw(" "),
-            Span::styled(pad_right(&detail, rest), style_muted()),
+            Span::styled(
+                pad_right(&detail, detail_width + 1),
+                if is_selected {
+                    style_value()
+                } else {
+                    style_muted()
+                },
+            ),
+            Span::styled(hint, style_accent()),
         ]);
         lines.push(if is_selected {
             line.style(style_selected())
@@ -16144,10 +15567,14 @@ fn draw_command_palette(frame: Frame<'_, '_>, state: &mut TuiState) {
         hint_area,
         vec![Line::from(Span::styled(
             shorten(
-                "type to search · ↑ ↓ select · Enter or click runs · Esc closes",
+                if hint_area.width >= 46 {
+                    "↑ ↓ select   Enter or click to run   Esc close"
+                } else {
+                    "↑↓ select  Enter run  Esc close"
+                },
                 hint_area.width as usize,
             ),
-            style_faint(),
+            style_muted(),
         ))],
         style_surface(),
     );
@@ -16750,11 +16177,14 @@ fn draw_activity_feed(
         let ts = format_log_ts(entry.ts_ms);
         let short_ts = ts.get(0..8).unwrap_or(&ts).to_string();
         lines.push(Line::from(vec![
-            Span::styled(short_ts, style_faint()),
+            Span::styled(short_ts, style_muted()),
             Span::raw("  "),
             Span::styled(
                 pad_right(entry.level.as_str(), 5),
-                log_level_style(entry.level),
+                match entry.level {
+                    logging::Level::Info => style_muted(),
+                    level => log_level_style(level),
+                },
             ),
             Span::raw("  "),
             Span::styled(shorten(&entry.msg, msg_budget), style_text()),
@@ -16796,111 +16226,10 @@ fn format_span_secs(seconds: f64) -> String {
     }
 }
 
-/// Hero card: sync state, a full-width progress gauge, and the vitals that matter at a glance.
-fn draw_sync_hero(frame: Frame<'_, '_>, state: &TuiState, summary: &PeerSummary, area: Rect) {
-    let theme = th();
-    let Some(snapshot) = state.last_snapshot.as_ref() else {
-        let block = panel_block_accent("Chain", theme.warning);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let mut lines = vec![Line::from(Span::styled(
-            state
-                .startup_status
-                .clone()
-                .unwrap_or_else(|| "Waiting for node telemetry...".to_string()),
-            style_warn(),
-        ))];
-        lines.push(Line::from(render_block_gauge(
-            0.0,
-            inner.width as usize,
-            theme.accent,
-        )));
-        if let Some(err) = state.last_error.as_ref() {
-            lines.push(Line::from(Span::styled(
-                shorten(err, inner.width as usize),
-                style_error(),
-            )));
-        }
-        render_lines(frame, inner, lines, style_panel());
-        return;
-    };
-
-    let synced = is_synced(snapshot);
-    let ratio = sync_ratio(snapshot);
-    let accent = if synced { theme.success } else { theme.accent };
-    let block = panel_block_accent(
-        if synced {
-            "Chain · Synced"
-        } else {
-            "Chain · Syncing"
-        },
-        accent,
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let width = inner.width as usize;
-    if width < 12 || inner.height == 0 {
-        return;
-    }
-
-    let left = format!(
-        "{} {} / {}",
-        if synced { "●" } else { "◐" },
-        fmt_int(i64::from(snapshot.best_block_height)),
-        fmt_int(i64::from(snapshot.best_header_height)),
-    );
-    let right = format!(
-        "{:.2}% · {}",
-        ratio * 100.0,
-        estimate_sync_eta(snapshot.header_gap, state.blocks_per_sec)
-    );
-    let mut lines = vec![
-        spread_line(&left, style_value(), &right, fg_bold(accent), width),
-        Line::from(render_block_gauge(ratio, width, accent)),
-    ];
-    if snapshot.assumeutxo_mismatch {
-        lines.push(Line::from(Span::styled(
-            shorten(
-                "! ASSUMEUTXO MISMATCH: fail-closed shutdown active · wipe db/, blocks/, assumeutxo-verify/ & resync",
-                width,
-            ),
-            style_error(),
-        )));
-    } else if let Some(err) = state.last_error.as_ref() {
-        lines.push(Line::from(Span::styled(
-            shorten(&format!("Error: {err}"), width),
-            style_error(),
-        )));
-    } else {
-        let au_tag = match (snapshot.assumeutxo_verified, snapshot.assumeutxo_progress) {
-            (Some(true), _) => " · AssumeUTXO ✓".to_string(),
-            (Some(false), Some(p)) => format!(" · AssumeUTXO {:.1}%", p.clamp(0.0, 1.0) * 100.0),
-            _ => String::new(),
-        };
-        let vitals = format!(
-            "gap {} · {} b/s · {} h/s · {} peers ({}↑ {}↓) · RSS {}{au_tag}",
-            fmt_int(snapshot.header_gap.max(0)),
-            format_rate(state.blocks_per_sec.unwrap_or(0.0)),
-            format_rate(state.headers_per_sec.unwrap_or(0.0)),
-            summary.total,
-            summary.outbound,
-            summary.inbound,
-            snapshot
-                .process_rss_bytes
-                .map(fmt_mib)
-                .unwrap_or_else(|| NA.to_string()),
-        );
-        lines.push(Line::from(Span::styled(
-            shorten(&vitals, width),
-            style_muted(),
-        )));
-    }
-    render_lines(frame, inner, lines, style_panel());
-}
-
 /// Throughput sparkline with a gradient fill, a three-tick Y axis, and a relative time axis.
 fn draw_throughput_panel(
     frame: Frame<'_, '_>,
+    plots: &mut Plots,
     area: Rect,
     title: &str,
     history: &RateHistory,
@@ -16932,7 +16261,9 @@ fn draw_throughput_panel(
     let avg = values.iter().sum::<f64>() / values.len() as f64;
     let now = current.unwrap_or_else(|| values.last().copied().unwrap_or(0.0));
 
-    let title_line = if area.width >= 76 {
+    let title_line = if area.width < 50 {
+        format!("{title} · {}/s", format_rate(now))
+    } else if area.width >= 76 {
         let interval = if show_interval {
             let per_block = if now <= 0.0 {
                 "∞".to_string()
@@ -16995,26 +16326,33 @@ fn draw_throughput_panel(
     // Sample directly at 2x horizontal sub-pixel resolution for flush 2x2 quadrant waveforms.
     let visible = resample_window_smooth(&points, window_start_t, window_secs, width * 2);
 
-    let mut sorted = visible.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let p95 = sorted
-        .get(sorted.len().saturating_sub(1) * 95 / 100)
-        .copied()
-        .unwrap_or(0.0);
-    let display_max = p95.max(avg).max(now).max(1.0);
+    // Keep spikes within the axis range at every terminal width. Samples
+    // outside the current time window must not compress the visible trace.
+    let display_max = points
+        .iter()
+        .filter(|(t, _)| *t >= window_start_t)
+        .map(|(_, v)| *v)
+        .fold(now.max(1.), f64::max);
 
-    let chart_max = display_max.max(1.0);
     let ridge_rgb = (
         high_rgb.0.saturating_add(72),
         high_rgb.1.saturating_add(58),
         high_rgb.2.saturating_add(64),
     );
     let theme = th();
+    plots.throughput(
+        chart_area,
+        &points,
+        window_start_t,
+        window_secs,
+        display_max,
+        high_rgb,
+    );
     tui_visuals::render_braille_area_chart(
         frame,
         chart_area,
         &visible,
-        chart_max,
+        display_max,
         low_rgb,
         high_rgb,
         ridge_rgb,
@@ -17110,9 +16448,10 @@ fn compact_count(value: u64) -> String {
 }
 
 /// Bar chart over the newest blocks that fit: smooth 1/8th vertical sub-block gradient bars
-/// with crisp value badges, last-three-digit height labels, and an optional PoN target guide.
+/// with crisp value badges, two-digit height suffixes, and an optional PoN target guide.
 fn draw_block_bar_chart(
     frame: Frame<'_, '_>,
+    plots: &mut Plots,
     area: Rect,
     title: String,
     blocks: &[RecentBlock],
@@ -17126,9 +16465,7 @@ fn draw_block_bar_chart(
     if inner.width < 4 || inner.height < 3 || blocks.is_empty() {
         return;
     }
-    const BAR_WIDTH: u16 = 2;
-    const BAR_GAP: u16 = 1;
-    let capacity = ((inner.width + BAR_GAP) / (BAR_WIDTH + BAR_GAP)).max(1) as usize;
+    let capacity = tui_visuals::bar_capacity(inner.width);
     let shown = &blocks[blocks.len().saturating_sub(capacity)..];
     let values: Vec<u64> = shown.iter().map(&value_of).collect();
     let mut sorted = values.clone();
@@ -17162,7 +16499,7 @@ fn draw_block_bar_chart(
         None
     };
 
-    tui_visuals::render_gradient_bars(
+    let plot = tui_visuals::render_gradient_bars(
         frame,
         inner,
         &items,
@@ -17173,15 +16510,16 @@ fn draw_block_bar_chart(
         (178, 112, 18),
         (251, 198, 72),
         theme.text,
-        theme.faint,
+        theme.muted,
         theme.panel,
         is_mono(),
         rgb,
     );
+    plots.bars(plot, &items, max, target_guide, high_rgb);
 }
 
 /// Near-tip view: block interval and transactions-per-block bar charts.
-fn draw_recent_blocks(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
+fn draw_recent_blocks(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState, area: Rect) {
     let theme = th();
     let blocks: Vec<RecentBlock> = state.recent_blocks.iter().cloned().collect();
     if blocks.is_empty() {
@@ -17222,7 +16560,7 @@ fn draw_recent_blocks(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     let tx_of = |entry: &RecentBlock| u64::from(entry.tx_count.unwrap_or(0));
     let interval_of = |entry: &RecentBlock| u64::from(entry.interval_secs);
 
-    if has_tx && area.width >= 96 {
+    if has_tx && area.width >= 72 {
         let [left, _gap, right] = Layout::horizontal([
             Constraint::Fill(1),
             Constraint::Length(1),
@@ -17231,6 +16569,7 @@ fn draw_recent_blocks(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         .areas(area);
         draw_block_bar_chart(
             frame,
+            plots,
             left,
             interval_title,
             &blocks,
@@ -17240,6 +16579,7 @@ fn draw_recent_blocks(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         );
         draw_block_bar_chart(
             frame,
+            plots,
             right,
             tx_title(),
             &blocks,
@@ -17252,6 +16592,7 @@ fn draw_recent_blocks(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
         draw_block_bar_chart(
             frame,
+            plots,
             top,
             interval_title,
             &blocks,
@@ -17261,6 +16602,7 @@ fn draw_recent_blocks(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         );
         draw_block_bar_chart(
             frame,
+            plots,
             bottom,
             tx_title(),
             &blocks,
@@ -17271,6 +16613,7 @@ fn draw_recent_blocks(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     } else {
         draw_block_bar_chart(
             frame,
+            plots,
             area,
             interval_title,
             &blocks,
@@ -17281,160 +16624,11 @@ fn draw_recent_blocks(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     }
 }
 
-/// Live tip card shown beside the cadence charts once the node is at (or within a few blocks
-/// of) the network tip.
-fn draw_tip_card(frame: Frame<'_, '_>, state: &TuiState, summary: &PeerSummary, area: Rect) {
-    let theme = th();
-    let block = panel_block_accent("Live Tip", theme.success);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let Some(snapshot) = state.last_snapshot.as_ref() else {
-        return;
-    };
-    if inner.width < 12 || inner.height == 0 {
-        return;
-    }
-    let label_w = 9usize;
-    let value_w = (inner.width as usize).saturating_sub(label_w);
-    let mut lines = vec![
-        kv_line(
-            "Height",
-            label_w,
-            vec![Span::styled(
-                fmt_int(i64::from(snapshot.best_block_height)),
-                fg_bold(theme.success),
-            )],
-        ),
-        kv_line(
-            "Hash",
-            label_w,
-            vec![Span::styled(
-                snapshot
-                    .best_block_hash
-                    .as_deref()
-                    .map(|hash| shorten_middle(hash, value_w))
-                    .unwrap_or_else(|| NA.to_string()),
-                style_text(),
-            )],
-        ),
-        kv_line(
-            "Headers",
-            label_w,
-            vec![
-                Span::styled(
-                    fmt_int(i64::from(snapshot.best_header_height)),
-                    style_accent(),
-                ),
-                Span::styled(
-                    format!(" · gap {}", fmt_int(snapshot.header_gap.max(0))),
-                    style_muted(),
-                ),
-            ],
-        ),
-    ];
-    if let Some(last) = state.recent_blocks.back() {
-        let count = state.recent_blocks.len() as u64;
-        let avg = state
-            .recent_blocks
-            .iter()
-            .map(|entry| u64::from(entry.interval_secs))
-            .sum::<u64>()
-            / count.max(1);
-        lines.push(kv_line(
-            "Interval",
-            label_w,
-            vec![
-                Span::styled(format!("{}s", last.interval_secs), style_value()),
-                Span::styled(format!(" · avg {avg}s ({count})"), style_muted()),
-            ],
-        ));
-        if let Some(tx_count) = last.tx_count {
-            lines.push(kv_line(
-                "Tip txs",
-                label_w,
-                vec![Span::styled(fmt_int(i64::from(tx_count)), style_text())],
-            ));
-        }
-    }
-    lines.push(kv_line(
-        "Pool",
-        label_w,
-        vec![
-            Span::styled(
-                format!("{} tx", fmt_int(snapshot.mempool_size as i64)),
-                style_text(),
-            ),
-            Span::styled(
-                format!(" · {}", fmt_bytes_short(snapshot.mempool_bytes)),
-                style_muted(),
-            ),
-        ],
-    ));
-    lines.push(kv_line(
-        "Peers",
-        label_w,
-        vec![
-            Span::styled(summary.total.to_string(), style_text()),
-            Span::styled(
-                format!(" · {} out · {} in", summary.outbound, summary.inbound),
-                style_muted(),
-            ),
-        ],
-    ));
-    lines.push(kv_line(
-        "Traffic",
-        label_w,
-        vec![
-            Span::styled(
-                format!(
-                    "↓ {}",
-                    summary
-                        .bytes_recv
-                        .map(fmt_bytes_short)
-                        .unwrap_or_else(|| NA.to_string())
-                ),
-                fg(theme.success),
-            ),
-            Span::styled(
-                format!(
-                    " · ↑ {}",
-                    summary
-                        .bytes_sent
-                        .map(fmt_bytes_short)
-                        .unwrap_or_else(|| NA.to_string())
-                ),
-                fg(theme.cyan),
-            ),
-        ],
-    ));
-    if state.advanced {
-        let stages = latency_stages(snapshot);
-        let script_avg = stages
-            .get(1)
-            .filter(|s| s.samples > 0)
-            .map(|s| fmt_duration_us(s.total_us as f64 / s.samples as f64))
-            .unwrap_or_else(|| NA.to_string());
-        let connect_avg = stages
-            .get(3)
-            .filter(|s| s.samples > 0)
-            .map(|s| fmt_duration_us(s.total_us as f64 / s.samples as f64))
-            .unwrap_or_else(|| NA.to_string());
-        lines.push(kv_line(
-            "Pipeline",
-            label_w,
-            vec![
-                Span::styled(format!("script {script_avg}"), style_accent()),
-                Span::styled(format!(" · conn {connect_avg}"), style_muted()),
-            ],
-        ));
-    }
-    render_lines(frame, inner, lines, style_panel());
-}
-
 /// Four-tile interactive emerald KPI strip on the Monitor tab. Each tile highlights on mouse
 /// hover and navigates directly to its corresponding screen on click.
 fn draw_monitor_kpi_strip(
     frame: Frame<'_, '_>,
+    plots: &mut Plots,
     state: &mut TuiState,
     summary: &PeerSummary,
     area: Rect,
@@ -17467,17 +16661,22 @@ fn draw_monitor_kpi_strip(
                 .iter()
                 .map(|b| u64::from(b.interval_secs))
                 .sum();
-            sum / state.recent_blocks.len() as u64
+            format!("{}s avg / 30s", sum / state.recent_blocks.len() as u64)
         } else {
-            30
+            "Awaiting block".to_string()
         };
         let elapsed_slot = (unix_seconds() % 30) as f64;
         let slot_ratio = elapsed_slot / 30.0;
-        let lbl = format!("slot {:02}s ", elapsed_slot as u64);
+        let lbl = format!("Slot {:02}s ", elapsed_slot as u64);
         let meter_w = inner_w1.saturating_sub(lbl.len());
+        let meter = plots.meter(
+            plot_row(tile1, 2, 2 + lbl.len(), meter_w),
+            slot_ratio,
+            theme.success,
+        );
         let mut spans = vec![Span::styled(lbl, style_muted())];
-        spans.extend(render_block_gauge(slot_ratio, meter_w, theme.success));
-        ("PoN Pulse", format!("{avg_s}s / 30s"), Line::from(spans))
+        spans.extend(meter);
+        ("Block time", avg_s, Line::from(spans))
     } else {
         let bps = state.blocks_per_sec.unwrap_or(0.0);
         let vals: Vec<f64> = state
@@ -17486,15 +16685,7 @@ fn draw_monitor_kpi_strip(
             .into_iter()
             .map(|(_, v)| v)
             .collect();
-        let spark = tui_visuals::render_mini_braille_spark(
-            &vals,
-            inner_w1,
-            (14, 126, 94),
-            (92, 255, 206),
-            theme.border,
-            is_mono(),
-            rgb,
-        );
+        let spark = plots.spark(plot_row(tile1, 2, 2, inner_w1), &vals);
         (
             "Sync Rate",
             format!("{} blk/s", format_rate(bps)),
@@ -17508,8 +16699,8 @@ fn draw_monitor_kpi_strip(
         hero1,
         sub1,
         theme.success,
-        theme.border,
-        theme.panel,
+        theme.muted,
+        theme.surface,
         theme.raised,
         theme.text,
         hov1,
@@ -17523,7 +16714,7 @@ fn draw_monitor_kpi_strip(
     let mesh_tag = if state.privacy_mode_active() {
         "TOR"
     } else if summary.v2 > 0 {
-        "BIP324 v2"
+        "v2"
     } else {
         "P2P"
     };
@@ -17544,12 +16735,12 @@ fn draw_monitor_kpi_strip(
     tui_visuals::render_kpi_tile(
         frame,
         tile2,
-        "Network Mesh",
+        "Network",
         format!("{} peers", summary.total),
         sub2,
         theme.cyan,
-        theme.border,
-        theme.panel,
+        theme.muted,
+        theme.surface,
         theme.raised,
         theme.text,
         hov2,
@@ -17568,8 +16759,13 @@ fn draw_monitor_kpi_strip(
         };
         let sz = format!("{} ", fmt_bytes_short(snap.mempool_bytes));
         let bar_w = (tile3.width.saturating_sub(4) as usize).saturating_sub(sz.len());
+        let meter = plots.meter(
+            plot_row(tile3, 2, 2 + sz.len(), bar_w),
+            ratio,
+            load_color(ratio),
+        );
         let mut spans = vec![Span::styled(sz, style_muted())];
-        spans.extend(render_block_gauge(ratio, bar_w, load_color(ratio)));
+        spans.extend(meter);
         (
             format!("{} tx", fmt_int(snap.mempool_size as i64)),
             Line::from(spans),
@@ -17587,8 +16783,8 @@ fn draw_monitor_kpi_strip(
         hero3,
         sub3,
         theme.violet,
-        theme.border,
-        theme.panel,
+        theme.muted,
+        theme.surface,
         theme.raised,
         theme.text,
         hov3,
@@ -17609,9 +16805,20 @@ fn draw_monitor_kpi_strip(
         let cache_str = if total_cache > 0 {
             format!("cache {:.1}%", hits as f64 / total_cache as f64 * 100.0)
         } else {
-            format!("backend {}", snap.backend)
+            format!("backend {}", sanitize_terminal_text(&snap.backend))
         };
-        (rss, Line::from(Span::styled(cache_str, style_muted())))
+        let width = usize::from(tile4.width).saturating_sub(5 + text_width(&cache_str));
+        let mut detail = vec![Span::styled(cache_str, style_muted())];
+        if total_cache > 0 && width >= 4 {
+            detail.push(Span::raw(" "));
+            let ratio = hits as f64 / total_cache as f64;
+            detail.extend(plots.meter(
+                plot_row(tile4, 2, usize::from(tile4.width) - 2 - width, width),
+                ratio,
+                theme.accent,
+            ));
+        }
+        (rss, Line::from(detail))
     } else {
         (
             NA.to_string(),
@@ -17621,12 +16828,12 @@ fn draw_monitor_kpi_strip(
     tui_visuals::render_kpi_tile(
         frame,
         tile4,
-        "Footprint",
+        "Memory",
         hero4,
         sub4,
         theme.brand,
-        theme.border,
-        theme.panel,
+        theme.muted,
+        theme.surface,
         theme.raised,
         theme.text,
         hov4,
@@ -17636,135 +16843,6 @@ fn draw_monitor_kpi_strip(
     state.register_button(tile2, action2);
     state.register_button(tile3, action3);
     state.register_button(tile4, action4);
-}
-
-/// Monitor tab. During initial block download it shows a hero sync bar above Braille throughput
-/// waveforms; within `NEAR_TIP_GAP` blocks of the tip it switches to smooth gradient block-cadence
-/// charts and a live tip card. A clickable four-tile emerald KPI strip and activity feed frame the
-/// view whenever terminal height permits.
-fn draw_monitor(
-    frame: Frame<'_, '_>,
-    state: &mut TuiState,
-    peer_registry: &PeerRegistry,
-    net_totals: &NetTotals,
-    area: Rect,
-) {
-    if area.width < 20 || area.height < 5 {
-        return;
-    }
-    let theme = th();
-    let rows = collect_peer_rows(state, peer_registry);
-    let summary = peer_summary(state, &rows, peer_registry, net_totals);
-    let kpi_rows: u16 = if area.height >= 26 && area.width >= 74 {
-        4
-    } else {
-        0
-    };
-    let feed_rows: u16 = if area.height >= 34 {
-        8
-    } else if area.height >= 22 {
-        6
-    } else {
-        0
-    };
-    let [hero, kpi_area, middle, feed] = Layout::vertical([
-        Constraint::Length(5),
-        Constraint::Length(kpi_rows),
-        Constraint::Min(0),
-        Constraint::Length(feed_rows),
-    ])
-    .areas(area);
-
-    draw_sync_hero(frame, state, &summary, hero);
-    if kpi_rows > 0 {
-        draw_monitor_kpi_strip(frame, state, &summary, kpi_area);
-    }
-
-    let near_tip = state
-        .last_snapshot
-        .as_ref()
-        .is_some_and(|snap| snap.header_gap <= NEAR_TIP_GAP && snap.best_header_height > 0);
-    if middle.height >= 4 {
-        if near_tip {
-            if middle.width >= 72 {
-                let card_width = if middle.width >= 100 {
-                    36
-                } else if middle.width >= 82 {
-                    34
-                } else {
-                    31
-                };
-                let [charts, _gap, card] = Layout::horizontal([
-                    Constraint::Min(0),
-                    Constraint::Length(1),
-                    Constraint::Length(card_width),
-                ])
-                .areas(middle);
-                draw_recent_blocks(frame, state, charts);
-                draw_tip_card(frame, state, &summary, card);
-            } else {
-                draw_recent_blocks(frame, state, middle);
-            }
-        } else {
-            let block_chart = |frame: Frame<'_, '_>, rect: Rect| {
-                draw_throughput_panel(
-                    frame,
-                    rect,
-                    "Block Throughput",
-                    &state.bps_history,
-                    state.blocks_per_sec,
-                    theme.brand,
-                    (14, 114, 86),
-                    (52, 240, 178),
-                    true,
-                );
-            };
-            let header_chart = |frame: Frame<'_, '_>, rect: Rect| {
-                draw_throughput_panel(
-                    frame,
-                    rect,
-                    "Header Throughput",
-                    &state.hps_history,
-                    state.headers_per_sec,
-                    theme.cyan,
-                    (16, 112, 138),
-                    (66, 224, 242),
-                    false,
-                );
-            };
-            if middle.height >= 10 {
-                let [top, bottom] =
-                    Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
-                        .areas(middle);
-                block_chart(frame, top);
-                header_chart(frame, bottom);
-            } else if middle.width >= 100 {
-                let [left, _gap, right] = Layout::horizontal([
-                    Constraint::Fill(1),
-                    Constraint::Length(1),
-                    Constraint::Fill(1),
-                ])
-                .areas(middle);
-                block_chart(frame, left);
-                header_chart(frame, right);
-            } else {
-                block_chart(frame, middle);
-            }
-        }
-    }
-
-    if feed_rows > 0 {
-        let entries = collect_activity(state, feed.height as usize, |_, _| true);
-        draw_activity_feed(
-            frame,
-            feed,
-            "Live Activity",
-            theme.brand,
-            &entries,
-            "Listening for network and consensus events...",
-        );
-        state.register_button(feed, UiButtonAction::Screen(Screen::Logs));
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -17784,7 +16862,7 @@ fn check_line(ok: bool, pending_glyph: &str, label: &str, detail: String) -> Lin
     ])
 }
 
-fn draw_fluxnode_tier_cards(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
+fn draw_fluxnode_tier_cards(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState, area: Rect) {
     let theme = th();
     let tiers = state.fluxnode_tiers;
     let total = tiers.map(FluxnodeTierCounts::total).unwrap_or(0);
@@ -17825,13 +16903,10 @@ fn draw_fluxnode_tier_cards(frame: Frame<'_, '_>, state: &TuiState, area: Rect) 
         if width < 6 || inner.height == 0 {
             continue;
         }
+        let share = count.unwrap_or(0) as f64 / total.max(1) as f64;
+        let meter = Line::from(plots.meter(plot_row(inner, 1, 0, width), share, color));
         let lines = match count {
             Some(count) => {
-                let share = if total > 0 {
-                    count as f64 / total as f64
-                } else {
-                    0.0
-                };
                 vec![
                     spread_line(
                         &fmt_int(count as i64),
@@ -17840,7 +16915,7 @@ fn draw_fluxnode_tier_cards(frame: Frame<'_, '_>, state: &TuiState, area: Rect) 
                         style_muted(),
                         width,
                     ),
-                    Line::from(render_meter_spans(share, width, color)),
+                    meter,
                     spread_line(
                         &format!("{:.1}%", share * 100.0),
                         style_text(),
@@ -17852,7 +16927,7 @@ fn draw_fluxnode_tier_cards(frame: Frame<'_, '_>, state: &TuiState, area: Rect) 
             }
             None => vec![
                 Line::from(Span::styled(NA, fg_bold(color))),
-                Line::from(render_meter_spans(0.0, width, color)),
+                meter,
                 Line::from(Span::styled(
                     shorten(
                         if state.is_remote {
@@ -17911,7 +16986,7 @@ fn draw_fluxnode_readiness(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
                 if active.is_some() {
                     "operator key and collateral loaded"
                 } else {
-                    "not configured (validator only)"
+                    "No local FluxNode configured"
                 },
                 detail_w,
             ),
@@ -17972,7 +17047,10 @@ fn draw_fluxnode_readiness(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     ];
     let show_guide = active_missing && !state.is_remote;
     let guide_title = Line::from(Span::styled(
-        shorten("Activate in flux.conf, then restart:", width),
+        shorten(
+            "Hosting a FluxNode here? Set these in flux.conf and restart.",
+            width,
+        ),
         style_value(),
     ));
     let guide_full: Vec<Line<'static>> = DIRECTIVES
@@ -18172,16 +17250,16 @@ fn draw_fluxnode_benchmark(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             "Benchmark",
             label_w,
             vec![Span::styled(
-                shorten("not required for validation", value_w),
+                shorten("Only for FluxNodes", value_w),
                 style_muted(),
             )],
         ));
         lines.push(kv_line(
-            "",
+            "fluxbenchd",
             label_w,
             vec![Span::styled(
-                shorten("fluxbenchd starts with fluxnode=1", value_w),
-                style_faint(),
+                shorten("Starts with fluxnode=1", value_w),
+                style_muted(),
             )],
         ));
         if let Some(snap) = state.last_snapshot.as_ref() {
@@ -18280,38 +17358,25 @@ fn draw_fluxnode_watchtower(frame: Frame<'_, '_>, state: &TuiState, area: Rect) 
     let rows = inner.height as usize;
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(rows);
 
-    let Some(snap) = snap else {
-        lines.push(Line::from(Span::styled(
-            shorten("No watched FluxNodes configured.", width),
-            style_muted(),
-        )));
+    if snap.is_none_or(|s| s.nodes.is_empty() && s.alerts.is_empty()) {
+        lines.push(muted_line("No watched FluxNodes configured."));
         if rows >= 2 {
-            lines.push(Line::from(Span::styled(
-                shorten(
-                    "Use --watch-fluxnode <txid:vout|ip|addr> or RPC watchfluxnode add.",
-                    width,
-                ),
-                style_faint(),
-            )));
+            let hint = if width >= 66 {
+                "Use --watch-fluxnode <txid:vout|ip|addr> or RPC watchfluxnode add."
+            } else {
+                "Use --watch-fluxnode <ip>"
+            };
+            lines.push(Line::from(Span::styled(hint, style_accent())));
         }
+        if rows >= 3 && width < 66 && (rows >= 4 || !snap.is_some_and(|s| s.webhook.configured)) {
+            lines.push(muted_line("or RPC watchfluxnode add."));
+        }
+    }
+    let Some(snap) = snap else {
         render_lines(frame, inner, lines, style_panel());
         return;
     };
-
     if snap.nodes.is_empty() && snap.alerts.is_empty() {
-        lines.push(Line::from(Span::styled(
-            shorten("No watched FluxNodes configured.", width),
-            style_muted(),
-        )));
-        if rows >= 2 {
-            lines.push(Line::from(Span::styled(
-                shorten(
-                    "Use --watch-fluxnode <txid:vout|ip|addr> or RPC watchfluxnode add.",
-                    width,
-                ),
-                style_faint(),
-            )));
-        }
         if rows >= 3 && snap.webhook.configured {
             let wh_line = if snap.webhook.blocked_by_proxy {
                 "Webhook: blocked in Tor/proxy mode (fail-closed)".to_string()
@@ -18331,7 +17396,10 @@ fn draw_fluxnode_watchtower(frame: Frame<'_, '_>, state: &TuiState, area: Rect) 
             } else {
                 style_muted()
             };
-            lines.push(Line::from(Span::styled(shorten(&wh_line, width), style)));
+            lines.push(Line::from(Span::styled(
+                shorten(&sanitize_terminal_text(&wh_line), width),
+                style,
+            )));
         }
         render_lines(frame, inner, lines, style_panel());
         return;
@@ -18536,7 +17604,26 @@ fn draw_fluxnode_watchtower(frame: Frame<'_, '_>, state: &TuiState, area: Rect) 
 
 /// FluxNode tab: tier census cards, PoN validator readiness, benchmark / operator state,
 /// Fleet Watchtower panel, and a FluxNode-scoped activity feed.
-fn draw_fluxnode(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
+fn draw_fluxnode(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut TuiState, area: Rect) {
+    let area = if area.height >= 21 && !state.is_remote {
+        let [actions, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        let mut row = PillRow::new(actions);
+        row.pill(
+            state,
+            "Manage my nodes (g)",
+            UiButtonAction::ManageNodes,
+            PillTone::Primary,
+        );
+        let hint = "Wallet collateral, delegates and Fusion rewards";
+        if row.remaining() >= width_u16(hint) {
+            row.text(hint, style_muted());
+        }
+        frame.render_widget(Paragraph::new(row.line()), actions);
+        body
+    } else {
+        area
+    };
     if area.width < 24 || area.height < 6 {
         return;
     }
@@ -18561,7 +17648,7 @@ fn draw_fluxnode(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         ])
         .areas(area);
 
-        draw_fluxnode_tier_cards(frame, state, tiers);
+        draw_fluxnode_tier_cards(frame, plots, state, tiers);
 
         if middle.height >= 3 {
             if middle.width >= 104 {
@@ -18622,7 +17709,7 @@ fn draw_fluxnode(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     // Compact terminal heights (< 26 rows, e.g. 80x24): preserve activation guide legibility
     // while giving Fleet Watchtower dedicated space whenever nodes are watched.
     let [tiers, body] = Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).areas(area);
-    draw_fluxnode_tier_cards(frame, state, tiers);
+    draw_fluxnode_tier_cards(frame, plots, state, tiers);
     if body.height < 3 {
         return;
     }
@@ -18825,7 +17912,12 @@ fn draw_stats_supply_cards(frame: Frame<'_, '_>, snapshot: Option<&StatsSnapshot
     }
 }
 
-fn draw_stats_distribution(frame: Frame<'_, '_>, snapshot: Option<&StatsSnapshot>, area: Rect) {
+fn draw_stats_distribution(
+    frame: Frame<'_, '_>,
+    plots: &mut Plots,
+    snapshot: Option<&StatsSnapshot>,
+    area: Rect,
+) {
     let theme = th();
     let block = panel_block_accent("Supply Distribution", theme.violet);
     let inner = block.inner(area);
@@ -18845,13 +17937,13 @@ fn draw_stats_distribution(frame: Frame<'_, '_>, snapshot: Option<&StatsSnapshot
             "Sprout",
             snapshot.and_then(|snap| snap.supply_sprout_zat),
             theme.warning,
-            "legacy shielded pool (zc addresses)",
+            "legacy shielded pool (zc)",
         ),
         (
             "Sapling",
             snapshot.and_then(|snap| snap.supply_sapling_zat),
             theme.violet,
-            "current shielded pool (z addresses)",
+            "current shielded pool (z)",
         ),
     ];
     let sum: f64 = pools
@@ -18860,6 +17952,10 @@ fn draw_stats_distribution(frame: Frame<'_, '_>, snapshot: Option<&StatsSnapshot
         .sum();
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(4);
+    plots.shares(
+        plot_row(inner, 0, 0, width),
+        &pools.map(|(_, amount, color, _)| (amount.unwrap_or(0).max(0) as f64, color)),
+    );
     if sum > 0.0 {
         // Largest-remainder style fill: each pool gets its rounded share, the last absorbs drift.
         let mut spans: Vec<Span<'static>> = Vec::with_capacity(3);
@@ -18910,7 +18006,12 @@ fn draw_stats_distribution(frame: Frame<'_, '_>, snapshot: Option<&StatsSnapshot
     render_lines(frame, inner, lines, style_panel());
 }
 
-fn draw_stats_latency(frame: Frame<'_, '_>, snapshot: Option<&StatsSnapshot>, area: Rect) {
+fn draw_stats_latency(
+    frame: Frame<'_, '_>,
+    plots: &mut Plots,
+    snapshot: Option<&StatsSnapshot>,
+    area: Rect,
+) {
     let theme = th();
     let block = panel_block_accent("Validation Latency", theme.accent);
     let inner = block.inner(area);
@@ -18990,7 +18091,16 @@ fn draw_stats_latency(frame: Frame<'_, '_>, snapshot: Option<&StatsSnapshot>, ar
         ];
         if bar_w >= 6 {
             spans.push(Span::raw(" "));
-            spans.extend(render_meter_spans(share, bar_w, stage.color));
+            spans.extend(plots.meter(
+                plot_row(
+                    inner,
+                    lines.len(),
+                    spans.iter().map(Span::width).sum(),
+                    bar_w,
+                ),
+                share,
+                stage.color,
+            ));
         }
         if detail_w >= 12 {
             spans.push(Span::styled(
@@ -19167,7 +18277,7 @@ fn draw_stats_chain(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
 
 /// Stats tab: supply by pool (Transparent, Sprout, Sapling with an explicit legend), validation
 /// latency by stage, and chain / consensus facts.
-fn draw_stats(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
+fn draw_stats(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut TuiState, area: Rect) {
     if area.width < 24 || area.height < 6 {
         return;
     }
@@ -19179,7 +18289,7 @@ fn draw_stats(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     ])
     .areas(area);
     draw_stats_supply_cards(frame, snapshot, cards);
-    draw_stats_distribution(frame, snapshot, distribution);
+    draw_stats_distribution(frame, plots, snapshot, distribution);
     if bottom.height < 3 {
         return;
     }
@@ -19190,15 +18300,15 @@ fn draw_stats(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             Constraint::Length(46),
         ])
         .areas(bottom);
-        draw_stats_latency(frame, snapshot, latency);
+        draw_stats_latency(frame, plots, snapshot, latency);
         draw_stats_chain(frame, state, chain);
     } else if bottom.height >= 12 {
         let [latency, chain] =
             Layout::vertical([Constraint::Length(8), Constraint::Min(0)]).areas(bottom);
-        draw_stats_latency(frame, snapshot, latency);
+        draw_stats_latency(frame, plots, snapshot, latency);
         draw_stats_chain(frame, state, chain);
     } else {
-        draw_stats_latency(frame, snapshot, bottom);
+        draw_stats_latency(frame, plots, snapshot, bottom);
     }
 }
 
@@ -19250,17 +18360,19 @@ fn sort_arrow(descending: bool) -> &'static str {
 }
 
 /// `out 8 ██████████████░░░░░░ in 4` bar: outbound and inbound shares of the connection set.
-fn peer_direction_bar(summary: &PeerSummary, width: usize) -> Line<'static> {
+fn peer_direction_bar(plots: &mut Plots, summary: &PeerSummary, rect: Rect) -> Line<'static> {
     let theme = th();
     let left = format!("out {} ", summary.outbound);
     let right = format!(" in {}", summary.inbound);
-    let bar = width.saturating_sub(text_width(&left) + text_width(&right));
+    let bar = (rect.width as usize).saturating_sub(text_width(&left) + text_width(&right));
+    let segments = [
+        (summary.outbound as f64, theme.cyan),
+        (summary.inbound as f64, theme.success),
+    ];
+    plots.shares(plot_row(rect, 0, text_width(&left), bar), &segments);
     let mut spans = vec![Span::styled(left, fg_bold(theme.cyan))];
     spans.extend(tui_visuals::render_stacked_bar(
-        &[
-            (summary.outbound as f64, theme.cyan),
-            (summary.inbound as f64, theme.success),
-        ],
+        &segments,
         bar,
         theme.border,
         is_mono(),
@@ -19290,22 +18402,21 @@ fn shorten_onion(addr: &str, max: usize) -> String {
 /// the sort column (Height, RTT, Role, Dir, Client) and `S` reverses it.
 fn draw_peers(
     frame: Frame<'_, '_>,
+    plots: &mut Plots,
     state: &mut TuiState,
-    peer_registry: &PeerRegistry,
-    net_totals: &NetTotals,
+    mut rows: Vec<PeerRow>,
+    summary: &PeerSummary,
     area: Rect,
 ) {
     if area.width < 24 || area.height < 6 {
         return;
     }
     let theme = th();
-    let mut rows = collect_peer_rows(state, peer_registry);
-    let summary = peer_summary(state, &rows, peer_registry, net_totals);
     sort_peer_rows(&mut rows, state.peers_sort, state.peers_sort_desc);
     let sort = state.peers_sort;
     let arrow = sort_arrow(state.peers_sort_desc);
     let [summary_area, table_area] =
-        Layout::vertical([Constraint::Length(4), Constraint::Min(0)]).areas(area);
+        Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).areas(area);
 
     // --- Summary bar -------------------------------------------------------------------------
     let block = panel_block_accent("Network", theme.success);
@@ -19313,9 +18424,34 @@ fn draw_peers(
     frame.render_widget(block, summary_area);
     if inner.width >= 12 && inner.height > 0 {
         let mut stack = RowStack::new(inner);
+        let fmt_bytes =
+            |value: Option<u64>| value.map(fmt_bytes_short).unwrap_or_else(|| NA.to_owned());
+        let traffic = format!(
+            "↓ {}   ↑ {}",
+            fmt_bytes(summary.bytes_recv),
+            fmt_bytes(summary.bytes_sent)
+        );
+        let totals = format!(
+            "{} peers   {} v2   {} FluxdRust   {} onion",
+            summary.total,
+            summary.v2,
+            rows.iter().filter(|peer| peer.is_fluxd_rust()).count(),
+            rows.iter().filter(|peer| peer.is_onion()).count()
+        );
+        stack.push(spread_line(
+            &totals,
+            style_value(),
+            &traffic,
+            style_accent(),
+            inner.width as usize,
+        ));
+        if let Some(rect) = stack.next_row() {
+            stack.push(peer_direction_bar(plots, summary, rect));
+        }
         if let Some(rect) = stack.next_row() {
             let mut row = PillRow::new(rect);
             if rect.width >= 56 {
+                row.text("Sort by  ", style_muted());
                 for option in [
                     PeerSort::Height,
                     PeerSort::Rtt,
@@ -19349,23 +18485,8 @@ fn draw_peers(
                     PillTone::Active,
                 );
             }
-            let fmt_bytes =
-                |value: Option<u64>| value.map(fmt_bytes_short).unwrap_or_else(|| NA.to_string());
-            row.text(
-                format!(
-                    "{} peers · {} v2 · ↓ {} ↑ {} · {} FluxdRust · {} onion",
-                    summary.total,
-                    summary.v2,
-                    fmt_bytes(summary.bytes_recv),
-                    fmt_bytes(summary.bytes_sent),
-                    rows.iter().filter(|peer| peer.is_fluxd_rust()).count(),
-                    rows.iter().filter(|peer| peer.is_onion()).count(),
-                ),
-                style_muted(),
-            );
             stack.push(row.line());
         }
-        stack.push(peer_direction_bar(&summary, inner.width as usize));
         stack.render(frame, style_panel());
     }
 
@@ -19581,25 +18702,39 @@ fn draw_peers(
         } else {
             "v1".to_string()
         };
-        let text = format!(
-            "▸ {} · {} · {} · proto {} · ↓ {} ↑ {}",
-            peer.addr,
-            transport,
-            if peer.user_agent.is_empty() {
-                "unknown client"
-            } else {
-                peer.user_agent.as_str()
-            },
-            peer.version,
+        let traffic = format!(
+            "↓ {} ↑ {}",
             fmt_bytes_short(peer.bytes_recv),
-            fmt_bytes_short(peer.bytes_sent),
+            fmt_bytes_short(peer.bytes_sent)
         );
+        let w = detail.width as usize;
+        // The client is already in the selected row. Drop its duplicate before cutting a
+        // transport identifier, protocol number or traffic unit in half.
+        let addr = shorten_onion(&peer.addr, w.saturating_sub(44).max(16));
+        let client = if peer.user_agent.is_empty() {
+            "unknown client"
+        } else {
+            peer.user_agent.as_str()
+        };
+        let mut text = format!(
+            "▸ {addr} · {transport} · {client} · proto {} · {traffic}",
+            peer.version
+        );
+        if text_width(&text) > w {
+            text = format!(
+                "▸ {addr} · {transport} · proto {} · {traffic}",
+                peer.version
+            );
+        }
+        if text_width(&text) > w {
+            text = format!("▸ {transport} · proto {} · {traffic}", peer.version);
+        }
         render_lines(
             frame,
             detail,
             vec![Line::from(Span::styled(
                 shorten(&text, detail.width as usize),
-                style_faint(),
+                style_muted(),
             ))],
             style_panel(),
         );
@@ -19636,7 +18771,7 @@ fn avg_us(total_us: u64, ops: u64) -> String {
     }
 }
 
-fn draw_db_engine(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
+fn draw_db_engine(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState, area: Rect) {
     let theme = th();
     let block = panel_block_accent("Fjall 3.1 LSM Engine", theme.brand);
     let inner = block.inner(area);
@@ -19681,9 +18816,9 @@ fn draw_db_engine(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         style_value(),
         width,
     ));
-    lines.push(Line::from(render_block_gauge(
+    lines.push(Line::from(plots.gauge(
+        plot_row(inner, lines.len(), 0, width),
         budget_ratio,
-        width,
         load_color(budget_ratio),
     )));
     lines.push(spread_line(
@@ -19698,9 +18833,9 @@ fn draw_db_engine(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         style_text(),
         width,
     ));
-    lines.push(Line::from(render_meter_spans(
+    lines.push(Line::from(plots.meter(
+        plot_row(inner, lines.len(), 0, width),
         journal_ratio,
-        width,
         load_color(journal_ratio),
     )));
     let compact_time = snapshot
@@ -19832,7 +18967,12 @@ fn draw_db_engine(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     render_lines(frame, inner, lines, style_panel());
 }
 
-fn draw_db_keyspaces(frame: Frame<'_, '_>, snapshot: &StatsSnapshot, area: Rect) {
+fn draw_db_keyspaces(
+    frame: Frame<'_, '_>,
+    plots: &mut Plots,
+    snapshot: &StatsSnapshot,
+    area: Rect,
+) {
     let theme = th();
     let block = panel_block("LSM Keyspaces");
     let inner = block.inner(area);
@@ -19884,9 +19024,8 @@ fn draw_db_keyspaces(frame: Frame<'_, '_>, snapshot: &StatsSnapshot, area: Rect)
     let total_sealed: u64 = keyspaces.iter().fold(0u64, |acc, (_, _, sealed)| {
         acc.saturating_add(sealed.unwrap_or(0))
     });
-    let bar_w = (inner.width as usize)
-        .saturating_sub(18 + 13 + 8 + 3)
-        .min(40);
+    const BAR_COL: usize = 18 + 13 + 8 + 3;
+    let bar_w = (inner.width as usize).saturating_sub(BAR_COL).min(40);
 
     let mut rows: Vec<Row<'static>> = keyspaces
         .iter()
@@ -19894,6 +19033,12 @@ fn draw_db_keyspaces(frame: Frame<'_, '_>, snapshot: &StatsSnapshot, area: Rect)
         .map(|(index, (name, segments, sealed))| {
             let segments_value = segments.unwrap_or(0);
             let sealed_value = sealed.unwrap_or(0);
+            let ratio = segments_value as f64 / max_segments as f64;
+            let meter = plots.meter(
+                plot_row(inner, index + 1, BAR_COL, bar_w),
+                ratio,
+                theme.brand,
+            );
             Row::new(vec![
                 Cell::from(Span::styled(*name, style_accent())),
                 Cell::from(fmt_opt_u64(*segments)),
@@ -19905,11 +19050,7 @@ fn draw_db_keyspaces(frame: Frame<'_, '_>, snapshot: &StatsSnapshot, area: Rect)
                         style_muted()
                     },
                 )),
-                Cell::from(Line::from(render_meter_spans(
-                    segments_value as f64 / max_segments as f64,
-                    bar_w,
-                    theme.brand,
-                ))),
+                Cell::from(Line::from(meter)),
             ])
             .style(Style::default().fg(theme.text).bg(zebra_bg(index)))
         })
@@ -20030,14 +19171,14 @@ fn draw_db_io(frame: Frame<'_, '_>, snapshot: &StatsSnapshot, area: Rect) {
 
 /// DB tab: Fjall 3.1 telemetry. Memory budget and journal gauges, compaction and flush counters,
 /// then SST segment and sealed-memtable counts per keyspace (plus write-path counters when wide).
-fn draw_db(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
+fn draw_db(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState, area: Rect) {
     if area.width < 28 || area.height < 6 {
         return;
     }
     let engine_rows: u16 = if state.last_error.is_some() { 11 } else { 10 };
     let [engine, lower] =
         Layout::vertical([Constraint::Length(engine_rows), Constraint::Min(0)]).areas(area);
-    draw_db_engine(frame, state, engine);
+    draw_db_engine(frame, plots, state, engine);
     let Some(snapshot) = state.last_snapshot.as_ref() else {
         return;
     };
@@ -20051,15 +19192,15 @@ fn draw_db(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             Constraint::Length(42),
         ])
         .areas(lower);
-        draw_db_keyspaces(frame, snapshot, keyspaces);
+        draw_db_keyspaces(frame, plots, snapshot, keyspaces);
         draw_db_io(frame, snapshot, io);
     } else if state.advanced && lower.height >= 20 {
         let [keyspaces, io] =
             Layout::vertical([Constraint::Length(10), Constraint::Min(0)]).areas(lower);
-        draw_db_keyspaces(frame, snapshot, keyspaces);
+        draw_db_keyspaces(frame, plots, snapshot, keyspaces);
         draw_db_io(frame, snapshot, io);
     } else {
-        draw_db_keyspaces(frame, snapshot, lower);
+        draw_db_keyspaces(frame, plots, snapshot, lower);
     }
 }
 
@@ -20117,6 +19258,9 @@ fn pool_breakdown(rows: &[MempoolRow], now: u64) -> PoolBreakdown {
 }
 
 fn breakdown_lines(
+    plots: &mut Plots,
+    area: Rect,
+    first: usize,
     title: &str,
     buckets: &[(&'static str, u64)],
     color: Color,
@@ -20137,7 +19281,11 @@ fn breakdown_lines(
             0.0
         };
         let mut spans = vec![Span::styled(pad_right(label, label_w), style_muted())];
-        spans.extend(render_meter_spans(share, bar_w, color));
+        spans.extend(plots.meter(
+            plot_row(area, first + lines.len(), label_w, bar_w),
+            share,
+            color,
+        ));
         spans.push(Span::styled(
             format!(" {:>5}", compact_count(*count)),
             style_text(),
@@ -20147,7 +19295,7 @@ fn breakdown_lines(
     lines
 }
 
-fn draw_pool_summary(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
+fn draw_pool_summary(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState, area: Rect) {
     let theme = th();
     let block = panel_block_accent("Transaction Pool", theme.success);
     let inner = block.inner(area);
@@ -20187,7 +19335,7 @@ fn draw_pool_summary(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             style_muted(),
             width,
         ),
-        Line::from(render_block_gauge(ratio, width, load_color(ratio))),
+        Line::from(plots.gauge(plot_row(inner, 1, 0, width), ratio, load_color(ratio))),
     ];
     let detail = state.mempool_detail.as_ref();
     lines.push(kv_line(
@@ -20283,7 +19431,7 @@ fn draw_pool_summary(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     render_lines(frame, inner, lines, style_panel());
 }
 
-fn draw_pool_breakdown(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
+fn draw_pool_breakdown(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState, area: Rect) {
     let theme = th();
     let block = panel_block_accent("Fee · Size · Age", theme.violet);
     let inner = block.inner(area);
@@ -20297,6 +19445,9 @@ fn draw_pool_breakdown(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         match state.mempool_detail.as_ref() {
             Some(detail) => {
                 lines.extend(breakdown_lines(
+                    plots,
+                    inner,
+                    lines.len(),
                     "FEE",
                     &[("free", detail.fee_zero), ("paying", detail.fee_nonzero)],
                     theme.success,
@@ -20336,6 +19487,9 @@ fn draw_pool_breakdown(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     } else {
         let breakdown = pool_breakdown(state.sorted_mempool_rows(), unix_seconds());
         lines.extend(breakdown_lines(
+            plots,
+            inner,
+            lines.len(),
             "FEE RATE",
             &breakdown.fee,
             theme.success,
@@ -20343,13 +19497,24 @@ fn draw_pool_breakdown(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         ));
         lines.push(Line::raw(""));
         lines.extend(breakdown_lines(
+            plots,
+            inner,
+            lines.len(),
             "SIZE",
             &breakdown.size,
             theme.accent,
             width,
         ));
         lines.push(Line::raw(""));
-        lines.extend(breakdown_lines("AGE", &breakdown.age, theme.violet, width));
+        lines.extend(breakdown_lines(
+            plots,
+            inner,
+            lines.len(),
+            "AGE",
+            &breakdown.age,
+            theme.violet,
+            width,
+        ));
     }
     render_lines(frame, inner, lines, style_panel());
 }
@@ -20419,7 +19584,13 @@ fn draw_pool_table(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             UiButtonAction::WalletOpenTxSimulate,
             PillTone::Normal,
         );
-        row.text("click row to copy · right-click explorer", style_faint());
+        let hint = ["Click to copy · right-click for explorer", "Click to copy"]
+            .into_iter()
+            .find(|label| width_u16(label) <= row.remaining());
+        if let Some(hint) = hint {
+            row.pad_to(toolbar.right() - width_u16(hint));
+            row.text(hint, style_muted());
+        }
         frame.render_widget(Paragraph::new(row.line()).style(style_panel()), toolbar);
     }
 
@@ -20530,7 +19701,7 @@ fn draw_pool_table(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
 
 /// Pool tab: utilization gauge and accept / reject counters, a sortable mempool table, and a
 /// fee / size / age breakdown (side pane on wide terminals).
-fn draw_mempool(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
+fn draw_mempool(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut TuiState, area: Rect) {
     if area.width < 28 || area.height < 6 {
         return;
     }
@@ -20543,7 +19714,7 @@ fn draw_mempool(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     }
     let [summary, lower] =
         Layout::vertical([Constraint::Length(summary_rows), Constraint::Min(0)]).areas(area);
-    draw_pool_summary(frame, state, summary);
+    draw_pool_summary(frame, plots, state, summary);
     if lower.height < 3 {
         return;
     }
@@ -20555,12 +19726,12 @@ fn draw_mempool(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         ])
         .areas(lower);
         draw_pool_table(frame, state, table);
-        draw_pool_breakdown(frame, state, breakdown);
+        draw_pool_breakdown(frame, plots, state, breakdown);
     } else if lower.height >= 24 {
         let [table, breakdown] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(16)]).areas(lower);
         draw_pool_table(frame, state, table);
-        draw_pool_breakdown(frame, state, breakdown);
+        draw_pool_breakdown(frame, plots, state, breakdown);
     } else {
         draw_pool_table(frame, state, lower);
     }
@@ -20777,11 +19948,25 @@ fn draw_dimmed_qr_placeholder(
 // Rendering: Wallet
 // ---------------------------------------------------------------------------------------------
 
-/// First visible index that keeps `selected` roughly centered within `view` rows.
-fn list_window_start(selected: usize, len: usize, view: usize) -> usize {
-    selected
-        .saturating_sub(view / 2)
-        .min(len.saturating_sub(view))
+/// Keep each list still until the selection actually crosses an edge. Otherwise clicking
+/// a visible row moves it away from the pointer, changing the target of the next click.
+#[derive(Default)]
+struct ListOffsets {
+    addresses: usize,
+    transactions: usize,
+    coins: usize,
+    ssp: usize,
+    vaults: usize,
+    nodes: usize,
+    palette: usize,
+}
+
+fn list_window_start(offset: &mut usize, selected: usize, len: usize, view: usize) -> usize {
+    *offset = (*offset)
+        .min(selected)
+        .max(selected.saturating_add(1).saturating_sub(view))
+        .min(len.saturating_sub(view));
+    *offset
 }
 
 fn panel_message(frame: Frame<'_, '_>, area: Rect, lines: Vec<Line<'static>>) {
@@ -20792,20 +19977,19 @@ fn muted_line(text: impl Into<String>) -> Line<'static> {
     Line::from(Span::styled(text.into(), style_muted()))
 }
 
-/// Wallet tab: mode selector, then the Standard (t/z), 2-of-2 Mobile Multisig, or Post Quantum
-/// Hash Vault view.
-fn draw_wallet(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
+/// Wallet mode selector and the active wallet, vault or node workspace.
+fn draw_wallet(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut TuiState, area: Rect) {
     if area.width < 30 || area.height < 8 {
         return;
     }
     let banner_rows = u16::from(state.ssp_vault_error.is_some());
     let [mode_bar, banner, body] = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(1 + u16::from(area.height >= 28)),
         Constraint::Length(banner_rows),
         Constraint::Min(0),
     ])
     .areas(area);
-    draw_wallet_mode_bar(frame, state, mode_bar);
+    draw_wallet_mode_bar(frame, plots, state, mode_bar);
     if let Some(message) = state.ssp_vault_error.as_ref() {
         let style = if is_mono() {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
@@ -20816,7 +20000,10 @@ fn draw_wallet(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 .add_modifier(Modifier::BOLD)
         };
         let text = pad_right(
-            &shorten(&format!(" ⚠ {message}"), banner.width as usize),
+            &shorten(
+                &format!(" ⚠ {}", sanitize_terminal_text(message)),
+                banner.width as usize,
+            ),
             banner.width as usize,
         );
         render_lines(
@@ -20827,375 +20014,77 @@ fn draw_wallet(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         );
     }
     match state.wallet_mode {
-        WalletMode::Standard => draw_wallet_standard(frame, state, body),
+        WalletMode::Standard => wallet_home::draw(frame, state, body),
         WalletMode::SspMultisig => draw_wallet_ssp(frame, state, body),
         WalletMode::PqVault => draw_wallet_pq(frame, state, body),
-        WalletMode::FluxNodes => draw_wallet_fluxnodes(frame, state, body),
+        WalletMode::FluxNodes => managed_nodes::draw(frame, state, body),
     }
 }
 
-fn draw_wallet_mode_bar(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
+fn draw_wallet_mode_bar(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut TuiState, area: Rect) {
     frame.render_widget(Block::default().style(style_base()), area);
     // Canonical names when they fit, abbreviated selector labels otherwise.
-    let use_full = pills_width(WalletMode::ALL.iter().map(|mode| mode.label())) <= area.width;
+    let full_width = pills_width(WalletMode::ALL.iter().map(|mode| mode.label()));
+    let short_width = pills_width(WalletMode::ALL.iter().map(|mode| mode.short_label()));
+    let use_full = full_width <= area.width;
+    let compact = short_width > area.width;
+    let label_width = if use_full { full_width } else { short_width };
+    // Give labels and the keyboard hint priority over icons.
+    let icons =
+        plots.has_pixels() && area.width >= label_width + 2 * WalletMode::ALL.len() as u16 + 12;
     let active = state.wallet_mode;
     let mut row = PillRow::new(area);
     for mode in WalletMode::ALL {
         let label = if use_full {
             mode.label()
+        } else if compact {
+            match mode {
+                WalletMode::Standard => "Standard",
+                WalletMode::SspMultisig => "SSP",
+                WalletMode::PqVault => "Vaults",
+                WalletMode::FluxNodes => "Nodes & PA",
+            }
         } else {
             mode.short_label()
         };
         let tone = match (mode == active, mode) {
             (false, _) => PillTone::Normal,
             (true, WalletMode::PqVault) => PillTone::Violet,
-            (true, WalletMode::Standard) => PillTone::Primary,
-            (true, WalletMode::SspMultisig) => PillTone::Active,
-            (true, WalletMode::FluxNodes) => PillTone::Success,
+            (true, _) => PillTone::Active,
         };
-        row.pill(state, label, UiButtonAction::WalletSetMode(mode), tone);
+        let action = UiButtonAction::WalletSetMode(mode);
+        if icons {
+            let icon = match mode {
+                WalletMode::Standard => graphics::Icon::Tab(Screen::Wallet),
+                WalletMode::SspMultisig => graphics::Icon::Mobile,
+                WalletMode::PqVault => graphics::Icon::Vault,
+                WalletMode::FluxNodes => graphics::Icon::Tab(Screen::Fluxnode),
+            };
+            plots.icon(Rect::new(row.x, area.y, 3, 1), icon);
+            row.pill(state, &format!("  {label}"), action, tone);
+        } else {
+            row.pill(state, label, action, tone);
+        }
     }
     if row.remaining() >= 12 {
-        row.text("[ ] switch", style_faint());
+        row.pad_to(area.right().saturating_sub(12));
+        row.text("[ ] switch", style_muted());
     }
     frame.render_widget(Paragraph::new(row.line()).style(style_base()), area);
 }
 
 // --- Standard (t/z) --------------------------------------------------------------------------
 
-fn draw_wallet_standard(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
-    let theme = th();
-    let show_error = state.wallet_detail_error.is_some() && !state.is_remote;
-    let show_integrity_alert = state.wallet_integrity_alert.is_some();
-    let summary_rows = 8 + u16::from(show_error) + u16::from(show_integrity_alert);
-    let [summary_area, lower] =
-        Layout::vertical([Constraint::Length(summary_rows), Constraint::Min(0)]).areas(area);
-
-    let block = panel_block_accent("Standard Wallet (t/z)", theme.brand);
-    let inner = block.inner(summary_area);
-    frame.render_widget(block, summary_area);
-    if inner.width >= 20 && inner.height > 0 {
-        let label_w = 12usize;
-        let now = unix_seconds();
-        let unlocked_until = state.wallet_unlocked_until.unwrap_or(0);
-        let is_encrypted = state.wallet_encrypted == Some(true);
-        let is_unlocked = is_encrypted && unlocked_until > now;
-        let (badge, badge_style) = match state.wallet_encrypted {
-            Some(false) => ("○ Unencrypted".to_string(), style_warn()),
-            Some(true) if is_unlocked => (
-                if unlocked_until == crate::wallet::WALLET_UNLOCK_NO_TIMEOUT {
-                    "● Unlocked (No auto-lock)".to_string()
-                } else {
-                    format!(
-                        "● Unlocked ({})",
-                        format_unlock_duration(unlocked_until.saturating_sub(now))
-                    )
-                },
-                style_ok(),
-            ),
-            Some(true) => ("● Locked".to_string(), style_error()),
-            None => (NA.to_string(), style_muted()),
-        };
-        let count = |value: Option<usize>| {
-            value
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| NA.to_string())
-        };
-        let mut stack = RowStack::new(inner);
-        stack.push(kv_line(
-            "Keys",
-            label_w,
-            vec![
-                Span::styled(badge, badge_style),
-                Span::styled(
-                    format!(
-                        " · {} keys (pool {}) · {} txs · fee {}",
-                        count(state.wallet_key_count),
-                        count(state.wallet_keypool_size),
-                        count(state.wallet_tx_count),
-                        state
-                            .wallet_pay_tx_fee_per_kb
-                            .map(|value| format!("{value} zat/kB"))
-                            .unwrap_or_else(|| NA.to_string()),
-                    ),
-                    style_muted(),
-                ),
-            ],
-        ));
-        let hd_spans = if let Some(meta) = state.wallet_hd_meta.as_ref() {
-            let (backup_txt, backup_style) = if meta.seed_backed_up {
-                ("✓ Backed Up", style_ok())
-            } else {
-                ("⚠ Backup Seed", style_warn())
-            };
-            let imported_count = state.wallet_imported_keys.unwrap_or(0);
-            let imported_suffix = match imported_count {
-                0 => String::new(),
-                n => format!(" · ⚠ {n} imported (wallet.dat only)"),
-            };
-            let retired_suffix = match state.wallet_retired_seeds.unwrap_or(0) {
-                0 => String::new(),
-                n => format!(" · {n} retired seed(s)"),
-            };
-            let fp_display = if state.privacy_mode {
-                "••••••••".to_string()
-            } else {
-                meta.fingerprint_hex()
-            };
-            let mut spans = vec![
-                Span::styled(format!("BIP-39 HD · fp:{fp_display} · "), style_text()),
-                Span::styled(backup_txt, backup_style),
-                Span::styled(
-                    imported_suffix,
-                    if imported_count > 0 {
-                        style_warn()
-                    } else {
-                        style_muted()
-                    },
-                ),
-            ];
-            if !retired_suffix.is_empty() {
-                spans.push(Span::styled(retired_suffix, style_warn()));
-            }
-            spans
-        } else {
-            vec![Span::styled("Legacy non-HD wallet", style_muted())]
-        };
-        stack.push(kv_line("HD Seed", label_w, hd_spans));
-        if let Some(alert) = state.wallet_integrity_alert.as_ref() {
-            stack.push(Line::from(Span::styled(
-                shorten(&format!("⚠ INTEGRITY ALERT: {alert}"), inner.width as usize),
-                style_error(),
-            )));
-        }
-        let transparent = state.wallet_transparent.as_ref();
-        let masked_flux = crate::tui_features::MASKED_FLUX;
-        stack.push(kv_line(
-            "Transparent",
-            label_w,
-            vec![
-                Span::styled(
-                    if state.privacy_mode {
-                        masked_flux.to_string()
-                    } else {
-                        format!(
-                            "{} FLUX",
-                            fmt_opt_amount(transparent.map(|bucket| bucket.confirmed))
-                        )
-                    },
-                    fg_bold(theme.accent),
-                ),
-                Span::styled(
-                    if state.privacy_mode {
-                        format!(
-                            " · unconfirmed {masked_flux} · immature {masked_flux} · watch-only {masked_flux}"
-                        )
-                    } else {
-                        format!(
-                            " · unconfirmed {} · immature {} · watch-only {}",
-                            fmt_opt_amount(transparent.map(|bucket| bucket.unconfirmed)),
-                            fmt_opt_amount(transparent.map(|bucket| bucket.immature)),
-                            fmt_opt_amount(
-                                state
-                                    .wallet_transparent_watchonly
-                                    .as_ref()
-                                    .map(|bucket| bucket.confirmed)
-                            ),
-                        )
-                    },
-                    style_muted(),
-                ),
-            ],
-        ));
-        stack.push(kv_line(
-            "Shielded",
-            label_w,
-            vec![
-                Span::styled(
-                    if state.privacy_mode {
-                        masked_flux.to_string()
-                    } else {
-                        format!("{} FLUX", fmt_opt_amount(state.wallet_sapling_spendable))
-                    },
-                    fg_bold(theme.violet),
-                ),
-                Span::styled(
-                    format!(
-                        " · watch-only {} · {} notes · scanned to {}",
-                        if state.privacy_mode {
-                            masked_flux.to_string()
-                        } else {
-                            fmt_opt_amount(state.wallet_sapling_watchonly)
-                        },
-                        count(state.wallet_sapling_note_count),
-                        state
-                            .wallet_sapling_scan_height
-                            .filter(|height| *height >= 0)
-                            .map(|height| fmt_int(i64::from(height)))
-                            .unwrap_or_else(|| NA.to_string()),
-                    ),
-                    style_muted(),
-                ),
-            ],
-        ));
-        if state.is_remote {
-            stack.push(kv_line(
-                "Note",
-                label_w,
-                vec![Span::styled(
-                    "wallet controls need the in-process TUI",
-                    style_warn(),
-                )],
-            ));
-        } else if let Some(rect) = stack.next_row() {
-            let mut row = PillRow::new(rect);
-            row.pill(
-                state,
-                "+ t-addr (n)",
-                UiButtonAction::WalletNewTransparent,
-                PillTone::Primary,
-            );
-            row.pill(
-                state,
-                "+ z-addr (N)",
-                UiButtonAction::WalletNewSapling,
-                PillTone::Violet,
-            );
-            row.pill(
-                state,
-                if state.wallet_coin_control_open {
-                    "Send (S)"
-                } else {
-                    "Send (x)"
-                },
-                UiButtonAction::WalletOpenSend,
-                PillTone::Active,
-            );
-            row.pill(
-                state,
-                "UTXOs (u)",
-                UiButtonAction::WalletToggleCoinControl,
-                tone_if(state.wallet_coin_control_open, PillTone::Active),
-            );
-            row.pill(
-                state,
-                "Watch (i)",
-                UiButtonAction::WalletOpenWatch,
-                PillTone::Normal,
-            );
-            row.pill(
-                state,
-                "QR (Enter)",
-                UiButtonAction::WalletExpandQr,
-                PillTone::Normal,
-            );
-            row.pill(
-                state,
-                "Dry-Run VM (m)",
-                UiButtonAction::WalletOpenTxSimulate,
-                PillTone::Normal,
-            );
-            stack.push(row.line());
-            if let Some(sec_rect) = stack.next_row() {
-                let mut sec_row = PillRow::new(sec_rect);
-                if !is_encrypted {
-                    sec_row.pill(
-                        state,
-                        "Encrypt Wallet (E)",
-                        UiButtonAction::WalletOpenEncrypt,
-                        PillTone::Warning,
-                    );
-                } else if is_unlocked {
-                    sec_row.pill(
-                        state,
-                        "Lock (L)",
-                        UiButtonAction::WalletLockNow,
-                        PillTone::Danger,
-                    );
-                } else {
-                    sec_row.pill(
-                        state,
-                        "Unlock (E)",
-                        UiButtonAction::WalletOpenUnlock,
-                        PillTone::Warning,
-                    );
-                }
-                let seed_unbacked = state
-                    .wallet_hd_meta
-                    .as_ref()
-                    .is_none_or(|m| !m.seed_backed_up);
-                sec_row.pill(
-                    state,
-                    "24-Word Seed (B)",
-                    UiButtonAction::WalletOpenHdSeed,
-                    tone_if(seed_unbacked, PillTone::Warning),
-                );
-                sec_row.pill(
-                    state,
-                    "Restore Seed (R)",
-                    UiButtonAction::WalletOpenHdRestore,
-                    PillTone::Normal,
-                );
-                sec_row.pill(
-                    state,
-                    "Backup .dat (W)",
-                    UiButtonAction::WalletOpenBackupFile,
-                    PillTone::Normal,
-                );
-                sec_row.pill(
-                    state,
-                    "Import Key (K)",
-                    UiButtonAction::WalletOpenImportKey,
-                    PillTone::Normal,
-                );
-                stack.push(sec_row.line());
-            }
-        }
-        if show_error {
-            if let Some(err) = state.wallet_detail_error.as_ref() {
-                stack.push(Line::from(Span::styled(
-                    shorten(&format!("Wallet: {err}"), inner.width as usize),
-                    style_error(),
-                )));
-            }
-        }
-        stack.render(frame, style_panel());
+fn wallet_table_body(frame: Frame<'_, '_>, inner: Rect, left: &str, right: &str) -> (Rect, Rect) {
+    if inner.height < 4 {
+        return split_scrollbar(inner);
     }
-
-    if lower.height < 3 {
-        return;
-    }
-    if state.wallet_coin_control_open {
-        draw_wallet_coin_control(frame, state, lower);
-        return;
-    }
-    if lower.width >= 96 {
-        let [left, _gap, right] = Layout::horizontal([
-            Constraint::Percentage(58),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .areas(lower);
-        let [addresses, txs] =
-            Layout::vertical([Constraint::Percentage(58), Constraint::Percentage(42)]).areas(left);
-        draw_wallet_addresses(frame, state, addresses);
-        draw_wallet_txs(frame, state, txs);
-        let ops_rows: u16 = if right.height >= 28 { 7 } else { 0 };
-        let [qr, ops] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(ops_rows)]).areas(right);
-        draw_wallet_receive_qr(frame, state, qr);
-        if ops_rows > 0 {
-            draw_wallet_ops(frame, state, ops);
-        }
-    } else {
-        let tx_rows: u16 = if lower.height >= 12 { 6 } else { 0 };
-        let [addresses, txs] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(tx_rows)]).areas(lower);
-        draw_wallet_addresses(frame, state, addresses);
-        if tx_rows > 0 {
-            draw_wallet_txs(frame, state, txs);
-        }
-    }
+    let [header, rows] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    let (content, bar) = split_scrollbar(rows);
+    let ink = style_table_header();
+    let line = spread_line(left, ink, right, ink, content.width as usize);
+    frame.render_widget(Paragraph::new(line).style(ink), header);
+    (content, bar)
 }
 
 fn draw_wallet_addresses(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
@@ -21235,7 +20124,7 @@ fn draw_wallet_addresses(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
         return;
     }
 
-    let (content, bar) = split_scrollbar(inner);
+    let (content, bar) = wallet_table_body(frame, inner, "  Type     Address", "FLUX");
     state.hit.push_scroll(inner, ScrollTarget::WalletAddresses);
     let view = content.height as usize;
     if focused {
@@ -21245,7 +20134,12 @@ fn draw_wallet_addresses(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
         .iter()
         .position(|index| *index == state.wallet_selected_address)
         .unwrap_or(0);
-    let start = list_window_start(selected_pos, visible.len(), view);
+    let start = list_window_start(
+        &mut state.offsets.addresses,
+        selected_pos,
+        visible.len(),
+        view,
+    );
     let width = content.width as usize;
     const KIND_W: usize = 8;
 
@@ -21303,10 +20197,17 @@ fn draw_wallet_addresses(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
         };
         let address = shorten_middle(&display_addr, budget.saturating_sub(text_width(&label)));
         let pad = budget.saturating_sub(text_width(&address) + text_width(&label));
-        let line = Line::from(vec![
+        let mut line = Line::from(vec![
             Span::styled(if selected { "▸ " } else { "  " }, style_key()),
             Span::styled(
-                pad_right(row.kind.label(), KIND_W),
+                pad_right(
+                    match row.kind {
+                        WalletAddressKind::TransparentReceive => "Public",
+                        WalletAddressKind::Sapling => "Shielded",
+                        other => other.label(),
+                    },
+                    KIND_W,
+                ),
                 if row.kind.is_imported() {
                     style_warn()
                 } else {
@@ -21324,15 +20225,16 @@ fn draw_wallet_addresses(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             ),
             Span::styled(label, style_muted()),
             Span::raw(" ".repeat(pad + 1)),
-            Span::styled(balance, fg(theme.success)),
         ]);
+        line.spans
+            .extend(wallet_home::amount_spans(&balance, fg(theme.success)));
         let hovered = state.hovered_button == Some(UiButtonAction::WalletSelectAddress(index));
-        lines.push(if selected {
+        lines.push(if selected && focused {
             line.style(style_selected())
         } else if hovered {
             line.style(Style::default().fg(theme.text).bg(theme.raised))
         } else {
-            line
+            line.style(Style::default().bg(zebra_bg(start + offset)))
         });
         hits.push((
             Rect::new(content.x, content.y + offset as u16, content.width, 1),
@@ -21350,8 +20252,13 @@ fn draw_wallet_txs(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let theme = th();
     let total = state.wallet_recent_txs.len();
     let focused = state.wallet_pane == WalletPane::Transactions;
+    let count = state
+        .wallet_tx_count
+        .filter(|n| *n > total)
+        .map(|n| format!("{total} of {n}"))
+        .unwrap_or_else(|| total.to_string());
     let block = panel_block_focus(
-        format!("Recent Transactions ({total}) · T focus"),
+        format!("Recent Transactions ({count}) · T focus"),
         theme.accent,
         focused,
     );
@@ -21376,7 +20283,7 @@ fn draw_wallet_txs(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         );
         return;
     }
-    let (content, bar) = split_scrollbar(inner);
+    let (content, bar) = wallet_table_body(frame, inner, "  Age   Transaction ID", "");
     state.hit.push_scroll(inner, ScrollTarget::WalletTxs);
     let view = content.height as usize;
     if focused {
@@ -21384,7 +20291,7 @@ fn draw_wallet_txs(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     }
     let selected = state.wallet_tx_selected.min(total - 1);
     state.wallet_tx_selected = selected;
-    let start = list_window_start(selected, total, view);
+    let start = list_window_start(&mut state.offsets.transactions, selected, total, view);
     let now = unix_seconds();
     let txid_w = (content.width as usize).saturating_sub(2 + 6);
 
@@ -21410,7 +20317,8 @@ fn draw_wallet_txs(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 style_muted(),
             ),
             Span::styled(txid_display, style_text()),
-        ]);
+        ])
+        .style(Style::default().bg(zebra_bg(index)));
         let hovered = state.hovered_button == Some(UiButtonAction::WalletSelectTx(index));
         lines.push(if is_selected {
             line.style(style_selected())
@@ -21432,7 +20340,7 @@ fn draw_wallet_txs(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
 
 fn draw_wallet_receive_qr(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     let hovered = state.is_hovered(area, UiButtonAction::WalletExpandQr);
-    let block = panel_block_hover("Receive QR (click to zoom)", th().accent, hovered);
+    let block = panel_block_hover("Receive QR", th().accent, hovered);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 12 || inner.height < 2 {
@@ -21479,6 +20387,31 @@ fn draw_wallet_receive_qr(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect
         return;
     }
     state.register_button(area, UiButtonAction::WalletExpandQr);
+    // Keep actions in the title line. Neither action occupies any QR or quiet-zone cells.
+    let copy = if state.wallet_pane == WalletPane::Addresses {
+        "Copy address (c)"
+    } else {
+        "Copy address"
+    };
+    let zoom = "Zoom";
+    let width = pills_width([copy, zoom]);
+    if width + 14 <= area.width {
+        let buttons = Rect::new(area.right() - width - 1, area.y, width, 1);
+        let mut row = PillRow::new(buttons);
+        row.pill(
+            state,
+            copy,
+            UiButtonAction::WalletCopyReceiveAddress,
+            PillTone::Normal,
+        );
+        row.pill(
+            state,
+            zoom,
+            UiButtonAction::WalletExpandQr,
+            PillTone::Active,
+        );
+        frame.render_widget(Paragraph::new(row.line()).style(style_panel()), buttons);
+    }
     render_lines(
         frame,
         label,
@@ -21493,7 +20426,7 @@ fn draw_wallet_receive_qr(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect
 
 fn draw_wallet_ops(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     let theme = th();
-    let block = panel_block("Async Operations");
+    let block = panel_block("Shielded operations");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width < 16 || inner.height == 0 {
@@ -21503,9 +20436,7 @@ fn draw_wallet_ops(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
         panel_message(
             frame,
             inner,
-            vec![muted_line(
-                "Shielded RPC jobs (z_sendmany, z_shieldcoinbase) appear here.",
-            )],
+            vec![muted_line("No shielded operations in progress.")],
         );
         return;
     }
@@ -21697,7 +20628,7 @@ fn draw_wallet_coin_control(frame: Frame<'_, '_>, state: &mut TuiState, area: Re
 
     let selected = state.wallet_utxo_selected.min(total - 1);
     state.wallet_utxo_selected = selected;
-    let start = list_window_start(selected, total, view);
+    let start = list_window_start(&mut state.offsets.coins, selected, total, view);
     let width = content.width as usize;
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(view);
@@ -21827,10 +20758,7 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                     style_warn(),
                 )),
                 Line::raw(""),
-                muted_line(
-                    "Stop the daemon and run `fluxd-rust start` for the in-process wallet, or use \
-                     `fluxd-rust ssp init` and `fluxd-rust ssp pair` from a shell.",
-                ),
+                muted_line("Open the wallet on the node to set up mobile signing."),
             ],
         );
         return;
@@ -21896,7 +20824,10 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             label_w,
             vec![
                 Span::styled(
-                    shorten(&relay, width.saturating_sub(label_w + relay_kind.len() + 4)),
+                    shorten(
+                        &sanitize_terminal_text(&relay),
+                        width.saturating_sub(label_w + relay_kind.len() + 4),
+                    ),
                     style_accent(),
                 ),
                 Span::styled(
@@ -21921,28 +20852,25 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             };
             if vault.is_none() {
                 vec![Span::styled(
-                    format!(
-                        "✓ Unified 24-Word HD (fp:{fp}) · links automatically on Initialize (n)"
-                    ),
+                    format!("Unified 24-Word HD ({fp}) · links on initialization"),
                     style_ok(),
                 )]
             } else if ssp_covered {
                 vec![
-                    Span::styled(format!("✓ Linked to Unified HD (fp:{fp})"), style_ok()),
-                    Span::styled(
-                        " · local half covered (phone holds 2nd half)",
-                        style_muted(),
-                    ),
+                    Span::styled(format!("Linked to Unified HD ({fp})"), style_ok()),
+                    Span::styled(" · back up the phone key separately", style_muted()),
                 ]
             } else {
                 vec![Span::styled(
-                    "⚠ Separate local SSP seed · press B for Seed Info or align to 24-word HD",
+                    "Separate local SSP seed · press B for backup and alignment",
                     style_warn(),
                 )]
             }
+        } else if vault.is_none() {
+            vec![Span::styled("No local SSP key yet.", style_muted())]
         } else {
             vec![Span::styled(
-                "Legacy standalone seed (not covered by an HD recovery phrase)",
+                "Separate local seed · press B for backup details",
                 style_muted(),
             )]
         };
@@ -21962,6 +20890,14 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                     UiButtonAction::SspInitOrNewAddr,
                     PillTone::Active,
                 );
+                if !state.is_remote && state.ssp_vault_error.is_none() {
+                    row.pill(
+                        state,
+                        "D Details",
+                        UiButtonAction::WalletOpenDetails,
+                        PillTone::Normal,
+                    );
+                }
             } else if awaiting_confirm {
                 row.pill(
                     state,
@@ -21992,12 +20928,14 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                     UiButtonAction::SspInitOrNewAddr,
                     PillTone::Primary,
                 );
-                row.pill(
-                    state,
-                    "Sync (N)",
-                    UiButtonAction::SspPollRelay,
-                    PillTone::Active,
-                );
+                if vault.is_some() {
+                    row.pill(
+                        state,
+                        "Sync (N)",
+                        UiButtonAction::SspPollRelay,
+                        PillTone::Active,
+                    );
+                }
             }
             row.pill(
                 state,
@@ -22019,24 +20957,26 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 UiButtonAction::SspToggleRelay,
                 PillTone::Normal,
             );
-            let qr_label = match state.ssp_qr_step {
-                0 => "Step 1 (k)",
-                1 => "Step 2 (k)",
-                3 => "Offline (k)",
-                _ => "Receive (k)",
-            };
-            row.pill(
-                state,
-                qr_label,
-                UiButtonAction::SspCycleQr,
-                PillTone::Normal,
-            );
-            row.pill(
-                state,
-                "QR (Enter)",
-                UiButtonAction::WalletExpandQr,
-                PillTone::Normal,
-            );
+            if vault.is_some() {
+                let qr_label = match state.ssp_qr_step {
+                    0 => "Step 1 (k)",
+                    1 => "Step 2 (k)",
+                    3 => "Offline (k)",
+                    _ => "Receive (k)",
+                };
+                row.pill(
+                    state,
+                    qr_label,
+                    UiButtonAction::SspCycleQr,
+                    PillTone::Normal,
+                );
+                row.pill(
+                    state,
+                    "QR (Enter)",
+                    UiButtonAction::WalletExpandQr,
+                    PillTone::Normal,
+                );
+            }
             stack.push(row.line());
         }
         let (label, text, style) = match pending.as_ref() {
@@ -22061,21 +21001,34 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 },
                 style_warn(),
             ),
+            None if awaiting_wk_confirm => (
+                "Verify",
+                "Compare the fingerprint on your phone before pressing V.".into(),
+                style_warn(),
+            ),
+            None if awaiting_flux_confirm => (
+                "Verify",
+                "Compare Flux address #0 on your phone before pressing V.".into(),
+                style_warn(),
+            ),
             None if paired => (
                 "Guide",
-                "x sends with phone approval · n derives a fresh 2-of-2 receive address"
-                    .to_string(),
+                "x sends with phone approval · n creates a new receive address".to_string(),
+                style_muted(),
+            ),
+            None if vault.as_ref().is_some_and(|v| v.is_paired_identity()) => (
+                "Guide",
+                "Press N to sync the Flux key with your phone.".into(),
                 style_muted(),
             ),
             None if vault.is_some() => (
                 "Guide",
-                "scan the Step 1 QR in your SSP Key app, then press N to sync the Flux key"
-                    .to_string(),
+                "Scan the Step 1 QR in SSP Key, then press N to sync.".to_string(),
                 style_muted(),
             ),
             None => (
                 "Guide",
-                "press n to create the node-side key and the pairing QR".to_string(),
+                "Press n to create the local key and pairing QR.".to_string(),
                 style_muted(),
             ),
         };
@@ -22091,6 +21044,10 @@ fn draw_wallet_ssp(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     }
 
     if lower.height < 3 {
+        return;
+    }
+    if vault.is_none() {
+        draw_ssp_identity(frame, state, None, lower);
         return;
     }
     let derived = vault
@@ -22139,22 +21096,24 @@ fn draw_ssp_identity(
         return;
     }
     let Some(vault) = vault else {
-        panel_message(
-            frame,
-            inner,
-            vec![
-                Line::from(Span::styled(
-                    "2-of-2 multisig: this node holds one key, your phone holds the other.",
-                    style_key(),
-                )),
-                muted_line("• BIP 48 path m/48'/19167'/0'/0', standard 2-of-2 P2SH"),
-                muted_line("• Works with SSP-compatible key apps"),
-                muted_line(format!(
-                    "• Uses {SSP_PUBLIC_RELAY_HOST} (a third-party public relay) or your own relay"
-                )),
-                muted_line("Press n to generate keys and the pairing QR."),
-            ],
-        );
+        let mut lines = vec![
+            Line::from(Span::styled(
+                "Both the node and your phone must sign every payment.",
+                style_value(),
+            )),
+            Line::raw(""),
+            muted_line("1  Initialize here, then scan the pairing QR in SSP Key on your phone."),
+            muted_line("2  Compare the fingerprint and first Flux address on both devices."),
+            muted_line("3  Confirm only if they match. Back up each key separately."),
+        ];
+        if state.advanced {
+            lines.push(Line::raw(""));
+            lines.push(muted_line("BIP 48 path m/48'/19167'/0'/0' · 2-of-2 P2SH"));
+            lines.push(muted_line(format!(
+                "Public relay at {SSP_PUBLIC_RELAY_HOST} · r changes the relay"
+            )));
+        }
+        render_wrapped(frame, inner, lines, style_panel());
         return;
     };
     let label_w = 11usize;
@@ -22316,7 +21275,7 @@ fn draw_ssp_addresses(
     let view = content.height as usize;
     state.wallet_view_rows = view.max(1);
     let selected = state.ssp_selected_addr.min(addresses.len() - 1);
-    let start = list_window_start(selected, addresses.len(), view);
+    let start = list_window_start(&mut state.offsets.ssp, selected, addresses.len(), view);
     let address_w = (content.width as usize).saturating_sub(2 + 7);
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(view);
     for (offset, (address_index, address)) in addresses.iter().skip(start).take(view).enumerate() {
@@ -22548,16 +21507,18 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         stack.push(kv_line("Balance", label_w, balance));
         if let Some(rect) = stack.next_row() {
             let mut row = PillRow::new(rect);
-            row.pill(
-                state,
-                "Sweep (x)",
-                UiButtonAction::PqOpenSweep,
-                if selected_funded {
-                    PillTone::Primary
-                } else {
-                    PillTone::Normal
-                },
-            );
+            if selected.is_some() {
+                row.pill(
+                    state,
+                    "Sweep (x)",
+                    UiButtonAction::PqOpenSweep,
+                    if selected_funded {
+                        PillTone::Primary
+                    } else {
+                        PillTone::Normal
+                    },
+                );
+            }
             row.pill(
                 state,
                 "+ 1-of-1 (n)",
@@ -22570,12 +21531,14 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 UiButtonAction::PqNewMultisig,
                 PillTone::Violet,
             );
-            row.pill(
-                state,
-                "QR (Enter)",
-                UiButtonAction::WalletExpandQr,
-                PillTone::Normal,
-            );
+            if selected.is_some() {
+                row.pill(
+                    state,
+                    "QR (Enter)",
+                    UiButtonAction::WalletExpandQr,
+                    PillTone::Normal,
+                );
+            }
             row.pill(
                 state,
                 "Dry-Run VM (m)",
@@ -22598,35 +21561,51 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 UiButtonAction::PqOpenRecover,
                 PillTone::Normal,
             );
-            row.pill(
-                state,
-                if selected_archived {
-                    "Unarchive (z)"
-                } else {
-                    "Archive (z)"
-                },
-                UiButtonAction::PqToggleArchive,
-                PillTone::Normal,
-            );
-            let show_archived = state.pq_show_archived;
-            row.pill(
-                state,
-                if show_archived {
-                    "Archived: shown (u)"
-                } else {
-                    "Archived: hidden (u)"
-                },
-                UiButtonAction::PqToggleShowArchived,
-                if show_archived {
-                    PillTone::Active
-                } else {
-                    PillTone::Normal
-                },
-            );
+            if selected.is_some() {
+                if !state.is_remote
+                    && !state.pq_timelock_open
+                    && !selected_archived
+                    && selected.as_ref().is_some_and(|v| v.spent_txid.is_none())
+                {
+                    row.pill(
+                        state,
+                        "D Details",
+                        UiButtonAction::WalletOpenDetails,
+                        PillTone::Normal,
+                    );
+                }
+                row.pill(
+                    state,
+                    if selected_archived {
+                        "Unarchive (z)"
+                    } else {
+                        "Archive (z)"
+                    },
+                    UiButtonAction::PqToggleArchive,
+                    PillTone::Normal,
+                );
+            }
+            if archived_count > 0 || state.pq_show_archived {
+                let show_archived = state.pq_show_archived;
+                row.pill(
+                    state,
+                    if show_archived {
+                        "Hide old (u)"
+                    } else {
+                        "Archived (u)"
+                    },
+                    UiButtonAction::PqToggleShowArchived,
+                    if show_archived {
+                        PillTone::Active
+                    } else {
+                        PillTone::Normal
+                    },
+                );
+            }
             let tl_count = state.pq_timelock_snapshot.rows.len();
             let tl_alerts = state.pq_timelock_snapshot.alerts.len();
             let tl_label = if tl_alerts > 0 {
-                format!("! Timelock ({tl_alerts} alarm) (k)")
+                format!("! {tl_alerts} alarms (k)")
             } else if tl_count > 0 {
                 format!("Timelock ({tl_count}) (k)")
             } else {
@@ -22651,7 +21630,7 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             label_w,
             vec![Span::styled(
                 shorten(
-                    "single-use vaults: a sweep reveals the preimage, so the vault is archived",
+                    "Use once. A sweep reveals the preimage. Never reuse the address.",
                     (inner.width as usize).saturating_sub(label_w),
                 ),
                 style_muted(),
@@ -22665,6 +21644,10 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     }
     if state.pq_timelock_open {
         draw_pq_timelock_view(frame, state, lower);
+        return;
+    }
+    if vaults.is_empty() {
+        draw_pq_details(frame, state, None, lower);
         return;
     }
     if lower.width >= 96 {
@@ -22982,7 +21965,7 @@ fn draw_pq_inventory(
     state.hit.push_scroll(inner, ScrollTarget::PqVaults);
     let view = content.height as usize;
     state.wallet_view_rows = view.max(1);
-    let start = list_window_start(selected_pos, visible.len(), view);
+    let start = list_window_start(&mut state.offsets.vaults, selected_pos, visible.len(), view);
     let width = content.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(view);
     for (offset, &real_index) in visible.iter().skip(start).take(view).enumerate() {
@@ -23062,19 +22045,20 @@ fn draw_pq_details(
         return;
     }
     let Some(record) = selected else {
-        panel_message(
-            frame,
-            inner,
-            vec![
-                Line::from(Span::styled(
-                    "How Post Quantum Hash Vaults work",
-                    style_violet(),
-                )),
-                muted_line("OP_SHA256 <32-byte commit> OP_EQUALVERIFY <pubkey> OP_CHECKSIG"),
-                muted_line("Deposit to the t3 address, then press x to sweep. A spent vault is"),
-                muted_line("archived automatically and must never be reused."),
-            ],
-        );
+        let mut lines = vec![
+            Line::from(Span::styled("Choose a vault", style_violet())),
+            muted_line("n  Create a 1-of-1 vault."),
+            muted_line("N  Create a 2-of-2 vault."),
+            Line::raw(""),
+            muted_line("Review the backup under Seed before making a deposit."),
+            muted_line("To spend, select the vault and press x to sweep its full balance."),
+        ];
+        if state.advanced {
+            lines.push(muted_line(
+                "OP_SHA256 <32-byte commit> OP_EQUALVERIFY <pubkey> OP_CHECKSIG",
+            ));
+        }
+        render_wrapped(frame, inner, lines, style_panel());
         return;
     };
     let label_w = 10usize;
@@ -23284,6 +22268,31 @@ fn draw_pq_qr(
         return;
     }
     state.register_button(area, UiButtonAction::WalletExpandQr);
+    // Keep actions in the title line. Neither action occupies any QR or quiet-zone cells.
+    let copy = if state.wallet_pane == WalletPane::Addresses {
+        "Copy address (c)"
+    } else {
+        "Copy address"
+    };
+    let zoom = "Zoom";
+    let width = pills_width([copy, zoom]);
+    if width + 14 <= area.width {
+        let buttons = Rect::new(area.right() - width - 1, area.y, width, 1);
+        let mut row = PillRow::new(buttons);
+        row.pill(
+            state,
+            copy,
+            UiButtonAction::WalletCopyReceiveAddress,
+            PillTone::Normal,
+        );
+        row.pill(
+            state,
+            zoom,
+            UiButtonAction::WalletExpandQr,
+            PillTone::Active,
+        );
+        frame.render_widget(Paragraph::new(row.line()).style(style_panel()), buttons);
+    }
     render_lines(
         frame,
         label,
@@ -23374,11 +22383,18 @@ fn push_form_field(
         .max(4);
     let text_w = field_w.saturating_sub(2);
     let text = format!(
-        " {} ",
+        "{} ",
         pad_right(&input_view(value, focused, text_w), text_w)
     );
     let mut spans = vec![
-        Span::styled(pad_right(label, FORM_LABEL_W), style_muted()),
+        Span::styled(
+            pad_right(label, FORM_LABEL_W),
+            if focused { style_key() } else { style_muted() },
+        ),
+        Span::styled(
+            if focused && !is_mono() { "▏" } else { " " },
+            field_style(focused).fg(th().accent),
+        ),
         Span::styled(text, field_style(focused)),
     ];
     if !suffix.is_empty() {
@@ -23401,7 +22417,10 @@ fn draw_modal_status(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
     render_wrapped(
         frame,
         area,
-        vec![Line::from(Span::styled(status.clone(), style))],
+        vec![Line::from(Span::styled(
+            sanitize_terminal_text(status),
+            style,
+        ))],
         style_surface(),
     );
 }
@@ -23421,7 +22440,8 @@ fn draw_modal_actions(
         row.pill(state, label, *action, *tone);
     }
     if !hint.is_empty() && row.remaining() as usize >= text_width(hint) {
-        row.text(hint, style_faint());
+        row.pad_to(area.right().saturating_sub(width_u16(hint)));
+        row.text(hint, style_muted());
     }
     frame.render_widget(Paragraph::new(row.line()).style(style_surface()), area);
 }
@@ -23460,10 +22480,17 @@ fn draw_wallet_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let body_w = areas.body.width as usize;
     let mut stack = RowStack::new(areas.body);
     let (selected_count, selected_total) = state.wallet_selected_inputs_summary();
+    let amount = |value| {
+        if state.privacy_mode {
+            crate::tui_features::MASKED_FLUX.to_owned()
+        } else {
+            format!("{} FLUX", fmt_opt_amount(value))
+        }
+    };
     let from_summary = if selected_count > 0 {
         format!(
-            "Manual Coin Control · {selected_count} selected ({} FLUX)",
-            crate::format_amount(i128::from(selected_total))
+            "Manual Coin Control · {selected_count} selected ({})",
+            amount(Some(selected_total))
         )
     } else {
         let spendable_zat = if state.wallet_utxo_health.total_utxos > 0 {
@@ -23474,10 +22501,7 @@ fn draw_wallet_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
                 .as_ref()
                 .map(|bucket| bucket.confirmed)
         };
-        format!(
-            "Standard wallet · {} FLUX spendable",
-            fmt_opt_amount(spendable_zat)
-        )
+        format!("Standard wallet · {} spendable", amount(spendable_zat))
     };
     stack.push(kv_line(
         "From",
@@ -23497,6 +22521,9 @@ fn draw_wallet_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         0,
         "",
     );
+    if areas.body.height >= 10 {
+        stack.blank();
+    }
     push_form_field(
         &mut stack,
         state,
@@ -23506,6 +22533,9 @@ fn draw_wallet_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         1,
         "FLUX",
     );
+    if areas.body.height >= 10 {
+        stack.blank();
+    }
     push_form_field(
         &mut stack,
         state,
@@ -23516,21 +22546,15 @@ fn draw_wallet_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         "",
     );
     let memo_bytes = form.memo.trim().len();
-    let (memo_hint, memo_style) = if memo_bytes == 0 {
+    let (memo_hint, memo_style) = if memo_bytes > 80 {
         (
-            "Optional OP_RETURN memo (e.g. Flux Cloud app hash · public on-chain · max 80 bytes)"
-                .to_string(),
-            style_faint(),
-        )
-    } else if memo_bytes <= 80 {
-        (
-            format!("OP_RETURN · {memo_bytes}/80 bytes (public on-chain)"),
-            style_accent(),
+            format!("Public on-chain · {memo_bytes}/80 bytes · shorten memo"),
+            style_error(),
         )
     } else {
         (
-            format!("⚠ {memo_bytes}/80 bytes (exceeds 80-byte OP_RETURN limit)"),
-            style_error(),
+            format!("Public on-chain · {memo_bytes}/80 bytes · optional OP_RETURN"),
+            style_warn(),
         )
     };
     stack.push(kv_line(
@@ -23541,15 +22565,18 @@ fn draw_wallet_send_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             memo_style,
         )],
     ));
+    if areas.body.height >= 10 {
+        stack.blank();
+    }
     if let Some(rect) = stack.next_row() {
         let mut row = PillRow::new(rect);
         row.text(pad_right("Fee", FORM_LABEL_W), style_muted());
         row.pill(
             state,
             if form.subtract_fee {
-                "Subtract fee from amount: yes (Ctrl+F)"
+                "Deduct from amount (Ctrl+F)"
             } else {
-                "Subtract fee from amount: no (Ctrl+F)"
+                "Add to total (Ctrl+F)"
             },
             UiButtonAction::ModalToggleOption,
             tone_if(form.subtract_fee, PillTone::Active),
@@ -25997,546 +25024,6 @@ fn push_wrapped_kv(
     }
 }
 
-fn draw_wallet_fluxnodes(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
-    let theme = th();
-    if area.width < 30 || area.height < 10 {
-        render_lines(
-            frame,
-            area,
-            vec![Line::from(Span::styled(
-                "Terminal too small for Nodes & PA (min 30x10)",
-                style_muted(),
-            ))],
-            style_panel(),
-        );
-        return;
-    }
-
-    let pa_height: u16 = if area.height >= 24 { 5 } else { 4 };
-    let detail_height: u16 = if area.height >= 22 { 4 } else { 0 };
-    let [pa_area, nodes_area, detail_area] = Layout::vertical([
-        Constraint::Length(pa_height),
-        Constraint::Min(6),
-        Constraint::Length(detail_height),
-    ])
-    .areas(area);
-
-    // 1. Top Panel: Fusion Parallel Assets (PA) — on-demand, Tor/SOCKS5-compatible.
-    let route_badge = if state.privacy_mode_active() {
-        "via Tor/SOCKS5 · on-demand"
-    } else {
-        "HTTPS · on-demand"
-    };
-    let pa_title = format!("Fusion Parallel Assets (PA) · {route_badge}");
-    let pa_block = panel_block_accent(&pa_title, theme.brand);
-    let pa_inner = pa_block.inner(pa_area);
-    frame.render_widget(pa_block, pa_area);
-    if pa_inner.width >= 24 && pa_inner.height > 0 {
-        let w = pa_inner.width as usize;
-        let mut stack = RowStack::new(pa_inner);
-        let active_pa = state.active_fusion_pa_address();
-        let addr_count = state.managed_fluxnodes.claimable_addresses.len();
-        let addr_line = match active_pa.as_ref() {
-            Some((addr, label, _is_ssp)) => {
-                let shown_addr = if state.privacy_mode {
-                    crate::tui_features::mask_address(addr)
-                } else {
-                    addr.clone()
-                };
-                let idx_suffix = if addr_count > 1 {
-                    format!(
-                        " ({}/{})",
-                        (state.fusion_pa_addr_index % addr_count) + 1,
-                        addr_count
-                    )
-                } else {
-                    String::new()
-                };
-                Line::from(vec![
-                    Span::styled("Address  ", style_muted()),
-                    Span::styled(
-                        shorten(
-                            &format!("{shown_addr} [{label}]{idx_suffix}"),
-                            w.saturating_sub(9),
-                        ),
-                        style_text(),
-                    ),
-                ])
-            }
-            None => Line::from(Span::styled(
-                shorten(
-                    "No Standard (t1) or SSP (t3) collateral address detected yet.",
-                    w,
-                ),
-                style_muted(),
-            )),
-        };
-        stack.push(addr_line);
-
-        let status_line = if state.fusion_pa_inflight {
-            Line::from(Span::styled("◐ Contacting Fusion API...", style_warn()))
-        } else if let Some(err) = state.fusion_pa_error.as_ref() {
-            Line::from(Span::styled(shorten(&format!("✗ {err}"), w), style_error()))
-        } else if let Some(txid) = state.fusion_last_claim_txid.as_ref() {
-            let shown_txid = if state.privacy_mode {
-                "•••••••••••• (privacy mode)".to_string()
-            } else {
-                shorten(txid, w.saturating_sub(29))
-            };
-            Line::from(vec![
-                Span::styled("✓ Claimed native FLUX · txid ", style_ok()),
-                Span::styled(shown_txid, style_accent()),
-            ])
-        } else if let Some(q) = state.fusion_pa_quote.as_ref() {
-            if state.privacy_mode {
-                Line::from(vec![
-                    Span::styled("Claimable  ", style_muted()),
-                    Span::styled(crate::tui_features::MASKED_FLUX, style_ok()),
-                    Span::styled(" (privacy mode active)", style_faint()),
-                ])
-            } else {
-                let net_style = if q.is_claimable() {
-                    fg_bold(theme.success)
-                } else {
-                    style_muted()
-                };
-                Line::from(vec![
-                    Span::styled("Gross ", style_muted()),
-                    Span::styled(format!("{:.4}", q.total_claim_flux), style_text()),
-                    Span::styled("  ·  Fee ", style_muted()),
-                    Span::styled(format!("{:.4}", q.total_fee_flux), style_warn()),
-                    Span::styled("  ·  Net Native FLUX ", style_muted()),
-                    Span::styled(format!("{:.4} FLUX", q.total_reward_flux), net_style),
-                ])
-            }
-        } else {
-            Line::from(Span::styled(
-                shorten(
-                    "Zero background polling. Press 'F' to check claimable Parallel Asset rewards.",
-                    w,
-                ),
-                style_faint(),
-            ))
-        };
-        stack.push(status_line);
-
-        if let Some(rect) = stack.next_row() {
-            let claim_ready = state
-                .fusion_pa_quote
-                .as_ref()
-                .is_some_and(crate::fusion::FusionPaQuote::is_claimable);
-            let mut row = PillRow::new(rect);
-            row.pill(
-                state,
-                "Check PA (F)",
-                UiButtonAction::FluxnodeCheckPa,
-                PillTone::Active,
-            );
-            row.pill(
-                state,
-                "Claim PA (C)",
-                UiButtonAction::FluxnodeOpenFusionClaim,
-                if claim_ready {
-                    PillTone::Success
-                } else {
-                    PillTone::Normal
-                },
-            );
-            if addr_count > 1 {
-                row.pill(
-                    state,
-                    "Next Addr (n)",
-                    UiButtonAction::FluxnodeNextPaAddr,
-                    PillTone::Normal,
-                );
-            }
-            stack.push(row.line());
-        }
-        stack.render(frame, style_panel());
-    }
-
-    // 2. Middle Panel: My FluxNodes (wallet-integrated, no external fluxnode.conf).
-    let startable_count = state
-        .managed_fluxnodes
-        .nodes
-        .iter()
-        .filter(|n| n.can_start && n.name.is_some())
-        .count();
-    let del_count = state.managed_fluxnodes.delegates.len();
-    let nodes_title = format!(
-        "My FluxNodes ({}) · Wallet Store (no fluxnode.conf)",
-        state.managed_fluxnodes.nodes.len()
-    );
-    let nodes_block = panel_block_accent(&nodes_title, theme.success);
-    let nodes_inner = nodes_block.inner(nodes_area);
-    frame.render_widget(nodes_block, nodes_area);
-    if nodes_inner.width >= 24 && nodes_inner.height >= 2 {
-        // U1: Wrap toolbar onto 2 rows below 94 columns so Start, VPS Info, Delete, and Refresh
-        // remain visible and clickable even on an 80-column terminal.
-        let two_row_toolbar = nodes_inner.width < 94 && nodes_inner.height >= 4;
-        let toolbar_h = if two_row_toolbar { 2 } else { 1 };
-        let [toolbar_area, list_area] =
-            Layout::vertical([Constraint::Length(toolbar_h), Constraint::Min(1)])
-                .areas(nodes_inner);
-        let selected_node = state.selected_managed_fluxnode().cloned();
-        let selected_can_start = selected_node.as_ref().is_some_and(|n| n.can_start);
-        let selected_is_named = selected_node.as_ref().is_some_and(|n| n.name.is_some());
-
-        let start_all_lbl = if startable_count > 0 {
-            format!("Start All ({startable_count}) (A)")
-        } else {
-            "Start All (A)".to_string()
-        };
-        let del_lbl = format!(
-            "Delegates {del_count}/{} (D)",
-            crate::fluxnode_manager::MAX_NAMED_DELEGATES
-        );
-        let start_all_tone = if startable_count > 0 {
-            PillTone::Success
-        } else {
-            PillTone::Normal
-        };
-        let setup_tone = if selected_node.is_some() && !selected_is_named {
-            PillTone::Primary
-        } else {
-            PillTone::Normal
-        };
-        let start_tone = if selected_can_start {
-            PillTone::Success
-        } else {
-            PillTone::Normal
-        };
-
-        if two_row_toolbar {
-            let [tb_row1, tb_row2] =
-                Layout::vertical([Constraint::Length(1), Constraint::Length(1)])
-                    .areas(toolbar_area);
-            let mut row1 = PillRow::new(tb_row1);
-            row1.pill(
-                state,
-                &start_all_lbl,
-                UiButtonAction::FluxnodeOpenStartAll,
-                start_all_tone,
-            );
-            row1.pill(
-                state,
-                &del_lbl,
-                UiButtonAction::FluxnodeOpenDelegates,
-                PillTone::Normal,
-            );
-            row1.pill(
-                state,
-                "Setup (e)",
-                UiButtonAction::FluxnodeOpenSetup,
-                setup_tone,
-            );
-            row1.pill(
-                state,
-                "Start (S)",
-                UiButtonAction::FluxnodeOpenStart,
-                start_tone,
-            );
-            frame.render_widget(Paragraph::new(row1.line()).style(style_panel()), tb_row1);
-
-            let mut row2 = PillRow::new(tb_row2);
-            row2.pill(
-                state,
-                "VPS Info (V)",
-                UiButtonAction::FluxnodeOpenInfo,
-                PillTone::Normal,
-            );
-            row2.pill(
-                state,
-                "Delete (X)",
-                UiButtonAction::FluxnodeDelete,
-                PillTone::Normal,
-            );
-            row2.pill(
-                state,
-                "Refresh (r)",
-                UiButtonAction::FluxnodeRefresh,
-                PillTone::Normal,
-            );
-            frame.render_widget(Paragraph::new(row2.line()).style(style_panel()), tb_row2);
-        } else {
-            let mut row = PillRow::new(toolbar_area);
-            row.pill(
-                state,
-                &start_all_lbl,
-                UiButtonAction::FluxnodeOpenStartAll,
-                start_all_tone,
-            );
-            row.pill(
-                state,
-                &del_lbl,
-                UiButtonAction::FluxnodeOpenDelegates,
-                PillTone::Normal,
-            );
-            row.pill(
-                state,
-                "Setup (e)",
-                UiButtonAction::FluxnodeOpenSetup,
-                setup_tone,
-            );
-            row.pill(
-                state,
-                "Start (S)",
-                UiButtonAction::FluxnodeOpenStart,
-                start_tone,
-            );
-            row.pill(
-                state,
-                "VPS Info (V)",
-                UiButtonAction::FluxnodeOpenInfo,
-                PillTone::Normal,
-            );
-            row.pill(
-                state,
-                "Delete (X)",
-                UiButtonAction::FluxnodeDelete,
-                PillTone::Normal,
-            );
-            row.pill(
-                state,
-                "Refresh (r)",
-                UiButtonAction::FluxnodeRefresh,
-                PillTone::Normal,
-            );
-            frame.render_widget(
-                Paragraph::new(row.line()).style(style_panel()),
-                toolbar_area,
-            );
-        }
-
-        state.hit.push_scroll(list_area, ScrollTarget::FluxNodes);
-        state.wallet_view_rows = list_area.height.saturating_sub(1).max(1) as usize;
-
-        if state.managed_fluxnodes.nodes.is_empty() {
-            let lw = list_area.width as usize;
-            let empty_lines = vec![
-                Line::raw(""),
-                Line::from(Span::styled(
-                    shorten(
-                        "No FluxNode collaterals (1,000 / 12,500 / 40,000 FLUX) detected yet.",
-                        lw,
-                    ),
-                    style_text(),
-                )),
-                Line::from(Span::styled(
-                    shorten(
-                        "Send a tier collateral to any Standard (t1) or SSP 2-of-2 (t3) address — it will appear here automatically.",
-                        lw,
-                    ),
-                    style_muted(),
-                )),
-                Line::from(Span::styled(
-                    shorten(
-                        "No external fluxnode.conf needed: name nodes, configure up to 4 delegates, start nodes, and claim PA right here.",
-                        lw,
-                    ),
-                    style_faint(),
-                )),
-            ];
-            render_lines(frame, list_area, empty_lines, style_panel());
-        } else {
-            let lw = list_area.width as usize;
-            let show_ip = lw >= 78;
-            let show_coll = lw >= 96;
-            let mut stack = RowStack::new(list_area);
-            let mut hdr = format!("{:<16} {:<8} {:<6} ", "NAME", "TIER", "WALLET");
-            if show_ip {
-                hdr.push_str(&format!("{:<16} ", "IP"));
-            }
-            hdr.push_str(&format!("{:<16}", "STATUS"));
-            if show_coll {
-                hdr.push_str(" COLLATERAL");
-            }
-            stack.push(Line::from(Span::styled(shorten(&hdr, lw), style_faint())));
-
-            let total = state.managed_fluxnodes.nodes.len();
-            let visible_rows = list_area.height.saturating_sub(1) as usize;
-            let sel = state.managed_fluxnode_selected.min(total.saturating_sub(1));
-            let offset = if visible_rows == 0 || sel < visible_rows {
-                0
-            } else {
-                sel + 1 - visible_rows
-            };
-            let nodes_snapshot = state.managed_fluxnodes.nodes.clone();
-            for (idx, node) in nodes_snapshot
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(visible_rows)
-            {
-                let Some(row_rect) = stack.next_row() else {
-                    break;
-                };
-                state.register_button(row_rect, UiButtonAction::FluxnodeSelect(idx));
-                let is_sel = idx == sel;
-                let base_style = if is_sel {
-                    style_selected()
-                } else {
-                    style_text()
-                };
-                let marker = if is_sel { "▸ " } else { "  " };
-                let name_s = shorten(node.display_name(), 14);
-                let tier_s = node.tier_label();
-                let wal_s = node.ownership.compact_badge();
-                let ip_raw = if state.privacy_mode && !node.ip.is_empty() {
-                    "•••.•••.•••.•••".to_string()
-                } else if node.ip.is_empty() {
-                    "-".to_string()
-                } else {
-                    node.ip.clone()
-                };
-                let status_s = node.status.label();
-                let st_style = if is_sel {
-                    fluxnode_status_style(&node.status).bg(theme.select)
-                } else {
-                    fluxnode_status_style(&node.status)
-                };
-                let mut spans = vec![Span::styled(
-                    format!("{marker}{name_s:<14} {tier_s:<8} {wal_s:<6} "),
-                    base_style,
-                )];
-                if show_ip {
-                    let ip_pad = shorten(&ip_raw, 15);
-                    spans.push(Span::styled(format!("{ip_pad:<16} "), base_style));
-                }
-                let st_short = shorten(&status_s, 16);
-                spans.push(Span::styled(format!("{st_short:<16}"), st_style));
-                if show_coll {
-                    let coll_disp = if state.privacy_mode {
-                        format!(" ••••••••:{}", node.vout)
-                    } else if node.txid.len() >= 12 {
-                        format!(
-                            " {}..{}:{}",
-                            &node.txid[..6],
-                            &node.txid[node.txid.len() - 6..],
-                            node.vout
-                        )
-                    } else {
-                        format!(" {}", node.outpoint_str())
-                    };
-                    spans.push(Span::styled(
-                        coll_disp,
-                        if is_sel { base_style } else { style_muted() },
-                    ));
-                }
-                stack.push(Line::from(spans));
-            }
-            stack.render(frame, style_panel());
-        }
-    }
-
-    // 3. Bottom Detail & Next-Step Guidance Strip.
-    if detail_area.height >= 3 {
-        let det_block = panel_block("Selected FluxNode");
-        let det_inner = det_block.inner(detail_area);
-        frame.render_widget(det_block, detail_area);
-        if det_inner.width >= 20 && det_inner.height > 0 {
-            let dw = det_inner.width as usize;
-            let lines = if let Some(node) = state.selected_managed_fluxnode() {
-                let op = if state.privacy_mode {
-                    format!("••••••••:{}", node.vout)
-                } else {
-                    node.outpoint_str()
-                };
-                let addr = if state.privacy_mode && !node.address.is_empty() {
-                    crate::tui_features::mask_address(&node.address)
-                } else if node.address.is_empty() {
-                    "-".to_string()
-                } else {
-                    node.address.clone()
-                };
-                let key_mode = if node.has_custom_node_key {
-                    "custom WIF (sealed)"
-                } else if matches!(
-                    node.ownership,
-                    crate::fluxnode_manager::FluxnodeOwnershipKind::SspMultisig { .. }
-                ) {
-                    "auto SSP BIP-48"
-                } else if node.deterministic_key_supported {
-                    "auto HD seed"
-                } else {
-                    "custom WIF needed"
-                };
-                let hint = match &node.status {
-                    crate::fluxnode_manager::ManagedFluxnodeStatus::Unassigned => {
-                        "Next: press 'e' (Setup) to name this collateral — no fluxnode.conf needed."
-                            .to_string()
-                    }
-                    crate::fluxnode_manager::ManagedFluxnodeStatus::Offline if node.can_start => {
-                        "Ready to start! Press 'S' to start this node or 'A' to Start All."
-                            .to_string()
-                    }
-                    crate::fluxnode_manager::ManagedFluxnodeStatus::Immature { confirmations } => {
-                        format!(
-                            "Waiting for collateral maturity ({confirmations}/{} confirmations) before starting.",
-                            crate::fluxnode_manager::COLLATERAL_MIN_CONFIRMATIONS
-                        )
-                    }
-                    crate::fluxnode_manager::ManagedFluxnodeStatus::Confirmed => {
-                        let dels = node.on_chain_delegates_count.unwrap_or(0);
-                        let paid = node
-                            .last_paid_height
-                            .map(|h| format!("last paid #{h}"))
-                            .unwrap_or_else(|| "awaiting first payout".to_string());
-                        format!(
-                            "Active & CONFIRMED ({paid} · {dels} on-chain delegate(s)). Press 'V' for VPS info."
-                        )
-                    }
-                    crate::fluxnode_manager::ManagedFluxnodeStatus::Started => {
-                        "STARTED on-chain — waiting for VPS daemon to confirm.".to_string()
-                    }
-                    crate::fluxnode_manager::ManagedFluxnodeStatus::Starting => {
-                        "START broadcast recently — allow up to 20 minutes to confirm.".to_string()
-                    }
-                    crate::fluxnode_manager::ManagedFluxnodeStatus::Dos { blocks_remaining } => {
-                        format!(
-                            "In DoS protection (~{blocks_remaining} blocks remaining) before restart."
-                        )
-                    }
-                    crate::fluxnode_manager::ManagedFluxnodeStatus::Syncing => {
-                        "Chain is still syncing — collateral status will update automatically once synced."
-                            .to_string()
-                    }
-                    crate::fluxnode_manager::ManagedFluxnodeStatus::Spent => {
-                        "Collateral UTXO was spent. Press 'X' to remove this entry (asks to confirm)."
-                            .to_string()
-                    }
-                    crate::fluxnode_manager::ManagedFluxnodeStatus::Offline => node
-                        .start_blocked_reason
-                        .clone()
-                        .unwrap_or_else(|| "Node cannot be started right now.".to_string()),
-                };
-                vec![
-                    Line::from(Span::styled(
-                        shorten(
-                            &format!(
-                                "OutPoint: {op} · Confs: {} · Owner: {addr} · Key: {key_mode}",
-                                node.confirmations
-                            ),
-                            dw,
-                        ),
-                        style_text(),
-                    )),
-                    Line::from(Span::styled(shorten(&hint, dw), style_muted())),
-                ]
-            } else {
-                vec![Line::from(Span::styled(
-                    shorten(
-                        "Shortcuts: [F] Check PA · [C] Claim PA · [e] Setup · [S] Start · [A] Start All · [D] Delegates · [V] VPS Info · [X] Delete",
-                        dw,
-                    ),
-                    style_muted(),
-                ))]
-            };
-            render_lines(frame, det_inner, lines, style_panel());
-        }
-    }
-}
-
 fn draw_wallet_fluxnode_setup_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let has_existing_key = state.fluxnode_setup_form.has_existing_custom_key;
     let clear_key = state.fluxnode_setup_form.clear_custom_key;
@@ -27228,7 +25715,12 @@ fn draw_wallet_fusion_claim_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             vec![Span::styled(shown_txid, style_accent())],
         ));
     } else if let Some(err) = state.fusion_pa_error.as_ref() {
-        stack.push(modal_note(&format!("✗ {err}"), body_w, style_error()));
+        let message = if state.privacy_mode {
+            "Fusion request failed. Details hidden.".to_string()
+        } else {
+            sanitize_terminal_text(err)
+        };
+        stack.push(modal_note(&message, body_w, style_error()));
     } else if let Some(q) = state
         .fusion_pa_quote
         .as_ref()
@@ -27327,7 +25819,7 @@ fn draw_wallet_fusion_claim_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             ),
             ("Close (Esc)", UiButtonAction::ModalClose, PillTone::Normal),
         ],
-        "n cycles address",
+        "N choose address",
     );
 }
 
@@ -28167,6 +26659,9 @@ fn log_level_style(level: logging::Level) -> Style {
 
 #[cfg(test)]
 mod tests {
+    mod address_details;
+    mod fusion_addresses;
+    mod layout;
     use super::*;
     use ratatui::backend::TestBackend;
     use std::sync::atomic::AtomicUsize;
@@ -32224,14 +30719,14 @@ mod tests {
 
         // Monitor renders all four clickable emerald KPI tiles when height >= 26.
         let text = h.render(160, 44);
-        for title in ["PoN Pulse", "Network Mesh", "Mempool", "Footprint"] {
+        for title in ["Block time", "Network", "Mempool", "Memory"] {
             assert!(
                 text.contains(title),
                 "Monitor should render KPI tile {title}"
             );
         }
 
-        // Hovering and clicking the Network Mesh KPI tile switches directly to Peers.
+        // Hovering and clicking the Network KPI tile switches directly to Peers.
         let peers_tile = h
             .state
             .hit
@@ -32242,7 +30737,7 @@ mod tests {
                     && b.rect.y > 0
                     && b.rect.height >= 4
             })
-            .expect("Network Mesh KPI tile hit-box")
+            .expect("Network KPI tile hit-box")
             .rect;
         assert!(h.state.update_hover(peers_tile.x + 2, peers_tile.y + 1));
         assert_eq!(
@@ -33421,6 +31916,7 @@ mod tests {
                 label: "SSP · Nimbus-SSP".to_string(),
             }],
         };
+        h.state.refresh_fusion_addresses();
         h.state.fusion_pa_quote = Some(crate::fusion::FusionPaQuote {
             address: "t3TestSspMultisigAddr22222222222222".to_string(),
             total_claim_flux: 25.5,
@@ -33449,6 +31945,26 @@ mod tests {
         assert!(compact.contains("VPS Info (V)"));
         assert!(compact.contains("Delete (X)"));
         assert!(compact.contains("Refresh (r)"));
+        for action in [
+            UiButtonAction::FluxnodeCheckPa,
+            UiButtonAction::FluxnodeOpenFusionClaim,
+            UiButtonAction::FluxnodeOpenStartAll,
+            UiButtonAction::FluxnodeRefresh,
+            UiButtonAction::FluxnodeOpenInfo,
+            UiButtonAction::FluxnodeDelete,
+        ] {
+            let rect = h.button_rect(action);
+            assert_eq!(h.state.button_at(rect.x + 1, rect.y), Some(action));
+            assert!(rect.bottom() < 24);
+        }
+        assert!(compact.contains("500 confirmations"));
+        let quote = h.state.fusion_pa_quote.take().unwrap();
+        let mut other = quote.clone();
+        other.address = "different-address".to_owned();
+        h.state.fusion_pa_quote = Some(other);
+        let changed = h.render(80, 24);
+        assert!(!changed.contains("24.5000 FLUX") && !changed.contains("Claim PA (C)"));
+        h.state.fusion_pa_quote = Some(quote);
 
         // L1: Global navigation hotkeys (`p`, `d`, `v`) must NOT be shadowed on Nodes & PA!
         h.key(KeyCode::Char('p'));

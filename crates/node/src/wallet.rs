@@ -1,3 +1,5 @@
+pub(crate) mod address_export;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
@@ -319,8 +321,8 @@ impl WalletKey {
     }
 
     fn wif(&self, network: Network) -> Result<String, WalletError> {
-        let secret = self.secret.ok_or(WalletError::WalletLocked)?;
-        Ok(secret_key_to_wif(&secret, network, self.compressed))
+        let secret = self.secret.as_ref().ok_or(WalletError::WalletLocked)?;
+        Ok(secret_key_to_wif(secret, network, self.compressed))
     }
 }
 
@@ -6896,26 +6898,41 @@ fn recover_pending_rekey_journal(data_dir: &Path) -> Result<(), WalletError> {
                 ));
             }
         }
-        if staged.exists() {
+        if staged.try_exists()? {
             fs::rename(&staged, &target)?;
-            sync_parent_dir(&target);
-        } else if !target.exists() {
+        } else if !target.try_exists()? {
             return Err(WalletError::InvalidData(
                 "incomplete wallet rekey journal: staged and target files both missing",
             ));
         }
+        // A previous attempt may have renamed this target but failed to sync it.
+        sync_parent_dir(&target)?;
     }
     fs::remove_file(&journal_path)?;
-    sync_parent_dir(&journal_path);
+    sync_parent_dir(&journal_path)?;
     Ok(())
 }
 
 fn commit_staged_files_with_journal(
     data_dir: &Path,
+    staged_files: Vec<StagedPrivateFile>,
+) -> Result<(), std::io::Error> {
+    commit_staged_files_with_sync(data_dir, staged_files, sync_parent_dir)
+}
+
+fn commit_staged_files_with_sync(
+    data_dir: &Path,
     mut staged_files: Vec<StagedPrivateFile>,
+    sync_target: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), std::io::Error> {
     if staged_files.is_empty() {
         return Ok(());
+    }
+    let journal_path = data_dir.join(WALLET_REKEY_JOURNAL_FILE_NAME);
+    if journal_path.try_exists()? {
+        return Err(std::io::Error::other(
+            "pending wallet rekey journal requires recovery before another rekey",
+        ));
     }
     if staged_files.len() == 1 {
         let single = staged_files.remove(0);
@@ -6953,57 +6970,56 @@ fn commit_staged_files_with_journal(
     let journal_bytes = serde_json::to_vec(&journal).map_err(|err| {
         std::io::Error::other(format!("failed to serialize wallet rekey journal: {err}"))
     })?;
-    let journal_path = data_dir.join(WALLET_REKEY_JOURNAL_FILE_NAME);
-    write_private_file_atomic(&journal_path, &journal_bytes)?;
-
-    let mut committed: Vec<CommittedPrivateFile> = Vec::with_capacity(staged_files.len());
-    let mut iter = staged_files.into_iter();
-    while let Some(staged) = iter.next() {
-        match staged.commit() {
-            Ok(done) => committed.push(done),
-            Err(commit_err) => {
-                let mut rollback_errors: Vec<String> = Vec::new();
-                while let Some(prev) = committed.pop() {
-                    let target_display = prev.target.display().to_string();
-                    if let Err(rb_err) = prev.rollback() {
-                        rollback_errors.push(format!("{target_display}: {rb_err}"));
-                    }
-                }
-                if rollback_errors.is_empty() {
-                    // Rollback succeeded completely: let remaining staged files clean up on drop
-                    // and remove the recovery journal.
-                    drop(iter);
-                    if let Err(rm_err) = fs::remove_file(&journal_path) {
-                        log_error!(
-                            "Wallet multi-file commit failed ({commit_err}) and journal cleanup failed ({rm_err})"
-                        );
-                        return Err(std::io::Error::other(format!(
-                            "multi-file commit failed ({commit_err}); failed to clean up rekey journal ({rm_err})"
-                        )));
-                    }
-                    sync_parent_dir(&journal_path);
-                    return Err(commit_err);
-                }
-
-                // Rollback failed: disarm remaining staged files and keep the recovery journal
-                // intact so forward recovery can complete cleanly on next load.
-                for remaining in iter {
-                    remaining.disarm();
-                }
-                let rb_summary = rollback_errors.join("; ");
-                log_error!(
-                    "Wallet multi-file commit failed ({commit_err}) and rollback failed ({rb_summary}); recovery journal preserved at {}",
-                    journal_path.display()
-                );
-                return Err(std::io::Error::other(format!(
-                    "multi-file commit failed ({commit_err}); rollback failed ({rb_summary}); recovery journal preserved"
-                )));
-            }
+    // Publication syncs the directory containing both the journal and all its staged files.
+    if let Err(err) = write_private_file_atomic(&journal_path, &journal_bytes) {
+        if journal_path.try_exists()? {
+            fs::remove_file(&journal_path)?;
+            sync_parent_dir(&journal_path)?;
         }
+        return Err(err);
     }
 
-    fs::remove_file(&journal_path)?;
-    sync_parent_dir(&journal_path);
+    let mut published = 0;
+    for staged in &staged_files {
+        let result = fs::rename(&staged.tmp, &staged.target).and_then(|()| {
+            // Even if sync fails, this replacement is now visible and needs rollback.
+            published += 1;
+            sync_target(&staged.target)
+        });
+        if let Err(err) = result {
+            // Keep the new bytes under their journal names while restoring the old
+            // ones. An interruption during rollback can still replay the entire set.
+            let rollback = (|| -> std::io::Result<()> {
+                for file in staged_files[..published].iter().rev() {
+                    fs::rename(&file.target, &file.tmp)?;
+                    sync_parent_dir(&file.tmp)?;
+                    if let Some(previous) = &file.previous_bytes {
+                        write_private_file_atomic(&file.target, previous)?;
+                    }
+                }
+                fs::remove_file(&journal_path)?;
+                sync_parent_dir(&journal_path)
+            })();
+            if let Err(rb_err) = rollback {
+                for file in staged_files {
+                    file.disarm();
+                }
+                log_error!("Wallet rekey failed ({err}) and rollback could not be confirmed ({rb_err}). Recovery files retained.");
+                return Err(std::io::Error::other(format!(
+                    "wallet rekey failed ({err}), rollback could not be confirmed ({rb_err}), restart for recovery"
+                )));
+            }
+            return Err(err);
+        }
+    }
+    for file in staged_files {
+        file.disarm();
+    }
+    // All new targets are durable. Reporting a failed rekey now would make
+    // the caller revert its in-memory key while the new key is already in use.
+    if let Err(err) = fs::remove_file(&journal_path).and_then(|()| sync_parent_dir(&journal_path)) {
+        log_error!("Wallet rekey committed, but journal cleanup failed ({err}). Restart for recovery before rekeying again.");
+    }
     Ok(())
 }
 
@@ -7049,13 +7065,43 @@ fn decrypt_wallet_secrets(
 
 static PRIVATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn sync_parent_dir(path: &Path) {
-    #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let dir = File::open(parent)?;
+    match dir.sync_all() {
+        // Some Unix filesystems explicitly reject fsync on directory descriptors.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| log_warn!("Filesystem does not support directory sync. Private file renames may not survive power loss."));
+            Ok(())
         }
+        result => result,
     }
+}
+
+// std::fs has no portable directory handle for fsync outside Unix.
+// The file itself is still synced before publication.
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn sync_published_file(path: &Path) -> std::io::Result<()> {
+    sync_parent_dir(path).map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!("private file is visible but directory sync failed: {err}"),
+        )
+    })
 }
 
 /// Atomically writes a secret file with owner-only permissions (`0o600`) from creation,
@@ -7110,8 +7156,7 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::i
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    sync_parent_dir(path);
-    Ok(())
+    sync_published_file(path)
 }
 
 /// An owner-only (`0o600`) staged temp file ready for atomic commit with rollback support.
@@ -7200,11 +7245,17 @@ impl StagedPrivateFile {
     pub fn commit(mut self) -> Result<CommittedPrivateFile, std::io::Error> {
         fs::rename(&self.tmp, &self.target)?;
         self.committed = true;
-        sync_parent_dir(&self.target);
-        Ok(CommittedPrivateFile {
+        let done = CommittedPrivateFile {
             target: self.target.clone(),
             previous_bytes: self.previous_bytes.take(),
-        })
+        };
+        if let Err(err) = sync_parent_dir(&done.target) {
+            done.rollback().map_err(|rollback| std::io::Error::other(
+                format!("directory sync failed ({err}) and rollback could not be confirmed ({rollback})")
+            ))?;
+            return Err(err);
+        }
+        Ok(done)
     }
 }
 
@@ -7234,7 +7285,7 @@ impl CommittedPrivateFile {
             write_private_file_atomic(&self.target, &prev)?;
         } else {
             match fs::remove_file(&self.target) {
-                Ok(()) => {}
+                Ok(()) => sync_parent_dir(&self.target)?,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
             }
@@ -7276,8 +7327,7 @@ pub fn write_private_file_new_in_existing_dir(
         let _ = fs::remove_file(path);
         return Err(err);
     }
-    sync_parent_dir(path);
-    Ok(())
+    sync_published_file(path)
 }
 
 pub fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
@@ -8240,6 +8290,82 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data_dir);
         let _ = fs::remove_dir_all(&legacy_dir);
+    }
+
+    #[test]
+    fn rekey_rolls_back_the_visible_replacement_on_directory_sync_error() {
+        let dir = temp_data_dir("fluxd-wallet-rekey-sync");
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("sidecar");
+        let second = dir.join("wallet.dat");
+        let journal = dir.join(WALLET_REKEY_JOURNAL_FILE_NAME);
+        for target in [&first, &second] {
+            fs::write(target, b"old").unwrap();
+        }
+        let staged = [&first, &second]
+            .into_iter()
+            .map(|target| StagedPrivateFile::stage(target, b"new").unwrap())
+            .collect();
+        let result = commit_staged_files_with_sync(&dir, staged, |target| {
+            if target == second {
+                assert_eq!(fs::read(target).unwrap(), b"new");
+                assert!(journal.exists());
+                return Err(std::io::Error::other("injected directory sync error"));
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("injected"));
+        for target in [&first, &second] {
+            assert_eq!(fs::read(target).unwrap(), b"old");
+        }
+        assert!(!journal.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_rekey_rollback_preserves_a_replayable_journal() {
+        let dir = temp_data_dir("fluxd-wallet-rekey-recovery");
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("sidecar");
+        let second = dir.join("wallet.dat");
+        let journal = dir.join(WALLET_REKEY_JOURNAL_FILE_NAME);
+        let staged: Vec<_> = [&first, &second]
+            .into_iter()
+            .map(|target| {
+                fs::write(target, b"old").unwrap();
+                StagedPrivateFile::stage(target, b"new").unwrap()
+            })
+            .collect();
+        let obstruction = staged[0].staged_path().to_owned();
+        let result = commit_staged_files_with_sync(&dir, staged, |target| {
+            if target == second {
+                // Interrupt rollback after it has restored the second file.
+                fs::create_dir(&obstruction)?;
+                return Err(std::io::Error::other("injected sync failure"));
+            }
+            sync_parent_dir(target)
+        });
+        assert!(result.unwrap_err().to_string().contains("rollback"));
+        assert!(journal.is_file());
+        assert_eq!(fs::read(&first).unwrap(), b"new");
+        assert_eq!(fs::read(&second).unwrap(), b"old");
+        let another = StagedPrivateFile::stage(&second, b"third").unwrap();
+        assert!(commit_staged_files_with_journal(&dir, vec![another]).is_err());
+        fs::remove_dir(obstruction).unwrap();
+        recover_pending_rekey_journal(&dir).unwrap();
+        assert!(!journal.exists());
+        for target in [&first, &second] {
+            assert_eq!(fs::read(target).unwrap(), b"new");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_sync_propagates_real_io_errors() {
+        let dir = temp_data_dir("fluxd-wallet-missing-parent");
+        let err = sync_parent_dir(&dir.join("wallet.dat")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
