@@ -758,6 +758,7 @@ fn push_json_u64_opt(json: &mut String, value: Option<u64>) {
 
 #[derive(Debug, Default)]
 pub struct SyncMetrics {
+    pub(crate) upgrade_notice: std::sync::Mutex<Option<&'static str>>,
     download_us: AtomicU64,
     download_blocks: AtomicU64,
     verify_us: AtomicU64,

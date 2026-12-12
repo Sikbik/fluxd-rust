@@ -111,6 +111,7 @@ mod tui_features;
 mod tx_relay;
 #[cfg(feature = "operator")]
 pub mod tx_sim;
+mod upgrade_notice;
 mod verify_chain;
 #[cfg(feature = "operator")]
 mod wallet;
@@ -3851,6 +3852,13 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         });
     }
 
+    upgrade_notice::spawn(
+        Arc::clone(&peer_registry),
+        Arc::clone(&chainstate),
+        Arc::clone(&params),
+        Arc::clone(&sync_metrics),
+        shutdown_rx.clone(),
+    );
     spawn_status_logger(
         Arc::clone(&chainstate),
         Arc::clone(&store),

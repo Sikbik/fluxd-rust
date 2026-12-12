@@ -449,3 +449,25 @@ fn pixel_widgets_follow_tabs_and_leave_the_active_overlay_in_control() {
         assert!(paint(&mut h.state, w, hgt) >= 4);
     }
 }
+
+#[test]
+fn upgrade_notice_is_visible_without_displacing_chain_mismatch() {
+    let mut h = Harness::new("upgrade-notice");
+    populate(&mut h.state, 0);
+    let mut snap = sample_snapshot(0);
+    h.state.update_snapshot(snap.clone());
+    h.state.upgrade_notice = Some("Newer block version at the active tip. Check Flux releases.");
+    for &(width, height) in SIZES {
+        let output = h.render(width, height);
+        assert!(output.lines().next().unwrap().contains("UPGRADE?"));
+        assert!(output.contains("Check Flux releases"), "{output}");
+    }
+    snap.assumeutxo_mismatch = true;
+    h.state.update_snapshot(snap);
+    assert!(h
+        .render(80, 24)
+        .lines()
+        .next()
+        .unwrap()
+        .contains("MISMATCH"));
+}
