@@ -16459,7 +16459,7 @@ fn usage() -> String {
         "  --status-interval  Status log interval in seconds (30/15/15, 0 disables, off by default in the TUI)",
         "  --tui  Launch terminal UI monitor (default for fluxd; use fluxd-cli for headless)",
         "  --tui-privacy  Start TUI with Privacy Mode enabled (masks balances, addresses, QRs, and home paths)",
-        "  --tui-attach  Launch TUI monitor in remote attach mode via http://HOST[:PORT]/stats (default port: 8080)",
+        "  --tui-attach  Launch TUI monitor in remote attach mode via http://HOST[:PORT]/stats (default port: 18080)",
         "  --db-cache-mb  Fjall block cache in MiB (48/128/384)",
         "  --db-write-buffer-mb  Fjall write buffer in MiB (186/320/640, at least the total memtable budget)",
         "  --db-journal-mb  Fjall journal limit in MiB (372/640/1280, at least twice the memtable budget and at least 64 MiB)",

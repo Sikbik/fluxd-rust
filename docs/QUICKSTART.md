@@ -23,7 +23,7 @@ cargo build -p fluxd --release --locked --bins
   --network mainnet \
   --backend fjall \
   --data-dir ./data \
-  --dashboard-addr 127.0.0.1:8080
+  --dashboard-addr 127.0.0.1:18080
 ```
 
 Optional performance presets:
@@ -34,7 +34,7 @@ What this does:
 - Creates `./data/db` (Fjall) and `./data/blocks` (flatfiles).
 - Uses embedded shielded verification keys. Wallet proving needs separate parameter files. `--fetch-params` can fetch them on a direct connection. With Tor or a proxy, preinstall verified files offline.
 - Starts RPC on `127.0.0.1:16124` by default.
-- Starts a local dashboard at `http://127.0.0.1:8080/`.
+- Starts a local dashboard at `http://127.0.0.1:18080/`.
 
 ## RPC authentication
 
@@ -78,7 +78,7 @@ Note: `/daemon` expects parameters as a JSON array via the `params` query key. S
 Example:
 
 ```bash
-curl http://127.0.0.1:8080/healthz
+curl http://127.0.0.1:18080/healthz
 ```
 
 ## Quick sanity checks

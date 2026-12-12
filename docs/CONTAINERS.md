@@ -22,7 +22,7 @@ docker compose exec fluxd fluxd-cli -datadir=/data getblockchaininfo
 docker compose exec fluxd curl --noproxy '*' -fsS http://127.0.0.1:18080/healthz
 ```
 
-Stop it with `docker compose stop`. For Docker without Compose, build and start the container, then run the same checks once the node starts.
+Stop it with `docker compose stop`. For Docker without Compose, build and start the container, then run the same checks once the node starts. The build uses two Cargo jobs by default. On hosts with more memory, pass `--build-arg CARGO_BUILD_JOBS=4` to `docker build` to increase parallelism.
 
 ```sh
 docker build -t fluxd-rust:local .
