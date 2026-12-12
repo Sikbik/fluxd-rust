@@ -969,14 +969,9 @@ impl HeaderDownloadState {
         chainstate: &ChainState<S>,
         params: &ChainParams,
     ) -> Result<(), String> {
-        let next = HeaderDownloadState::new(chainstate, params)?;
-        self.rewind_generation = next.rewind_generation;
-        self.tip_hash = next.tip_hash;
-        self.tip_height = next.tip_height;
-        self.pending.clear();
-        self.cache = HeaderValidationCache::default();
-        self.provisional_compact.clear();
-        self.provisional_unanchored_pow = 0;
+        // A reset can abandon a complete checkpoint interval. Drop its
+        // allocations too, including when no further headers arrive.
+        *self = Self::new(chainstate, params)?;
         Ok(())
     }
 
@@ -1035,17 +1030,19 @@ impl HeaderDownloadState {
                 {
                     return Err("no upcoming checkpoint for compact headers");
                 }
-                self.provisional_compact.push(hdr);
                 self.provisional_unanchored_pow = self.provisional_unanchored_pow.saturating_add(1);
-                if is_checkpoint {
-                    self.provisional_unanchored_pow = 0;
-                    ready.append(&mut self.provisional_compact);
-                }
-            } else if self.provisional_unanchored_pow > 0 {
+            }
+            if self.provisional_unanchored_pow > 0 {
                 self.provisional_compact.push(hdr);
                 if is_checkpoint {
                     self.provisional_unanchored_pow = 0;
-                    ready.append(&mut self.provisional_compact);
+                    if ready.is_empty() {
+                        // Move the whole interval into the commit queue.
+                        // Retaining its buffer here can pin over 100 MiB.
+                        ready = std::mem::take(&mut self.provisional_compact);
+                    } else {
+                        ready.append(&mut self.provisional_compact);
+                    }
                 }
             } else {
                 ready.push(hdr);
@@ -1057,19 +1054,30 @@ impl HeaderDownloadState {
         Ok((!ready.is_empty()).then_some(HeaderBatch::Compact(ready)))
     }
 
-    /// Prunes already-committed entries from `pending` so headers-first sync over
-    /// millions of headers uses <1 MiB RAM instead of growing unboundedly.
+    /// Keep the in-flight branch and a short committed history. Reclaim
+    /// oversized checkpoint allocations once the working set is small.
     fn prune_committed(&mut self, committed_height: i32) {
-        if self.has_provisional_compact() || self.pending.len() <= HEADER_DOWNLOAD_PENDING_CAP {
+        if self.has_provisional_compact() {
             return;
         }
         let cutoff = committed_height.saturating_sub(HEADER_DOWNLOAD_PENDING_KEEP_MARGIN);
-        if cutoff <= 0 {
-            return;
+        if cutoff > 0 && self.pending.len() > HEADER_DOWNLOAD_PENDING_CAP {
+            let tip_hash = self.tip_hash;
+            self.pending
+                .retain(|hash, entry| *hash == tip_hash || entry.height >= cutoff);
         }
-        let tip_hash = self.tip_hash;
-        self.pending
-            .retain(|hash, entry| *hash == tip_hash || entry.height >= cutoff);
+        // HashMap::retain does not free buckets. Avoid resizing during
+        // normal rolling downloads, or when the queue is still backlogged.
+        if self.pending.len() <= HEADER_DOWNLOAD_PENDING_CAP
+            && self.pending.capacity() > 4 * HEADER_DOWNLOAD_PENDING_CAP
+        {
+            self.pending.shrink_to(HEADER_DOWNLOAD_PENDING_CAP);
+        }
+        if self.provisional_compact.is_empty()
+            && self.provisional_compact.capacity() > HEADER_DOWNLOAD_PENDING_CAP
+        {
+            self.provisional_compact = Vec::new();
+        }
     }
 }
 
@@ -7903,6 +7911,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
         let mut timeout_failures = 0usize;
         let mut consecutive_empty_while_behind = 0usize;
         let mut probing = true;
+        let mut pruned_height = None;
         let mut at_tip_push_mode = false;
         let mut consecutive_unsolicited_pushes = 0usize;
         let mut await_existing_getheaders = false;
@@ -7941,6 +7950,14 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 .unwrap_or(-1);
             if download_state.reset_if_rewound(chainstate.as_ref(), &params)? {
                 break;
+            }
+            // A peer can be idle for a long time after the last queued
+            // interval lands. Prune before waiting for more headers.
+            if !download_state.has_provisional_compact()
+                && pruned_height != Some(committed_header_height)
+            {
+                download_state.prune_committed(committed_header_height);
+                pruned_height = Some(committed_header_height);
             }
             let fetch_gap = download_state.tip_height.saturating_sub(best_block_height);
             let behind = if remote_height > 0 {
@@ -8101,8 +8118,10 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             addr_book.record_failure(peer_addr);
                             break;
                         } else if peer_supports_cmpheaders {
-                            // Caught up at tip on a sendheaders-capable peer: switch immediately
-                            // to passive push reception instead of sleeping and polling.
+                            // An empty first reply is a completed probe at a
+                            // shared tip. Otherwise the probing guard bypasses
+                            // passive push reception and polls without delay.
+                            probing = false;
                             at_tip_push_mode = true;
                         } else {
                             tokio::time::sleep(idle_sleep).await;
@@ -8352,7 +8371,6 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             return Ok(());
                         }
                     }
-                    download_state.prune_committed(committed_header_height);
                     // If we are still far below the latest checkpoint and stuck on a legacy
                     // <170021 peer (160 full headers/RTT + Equihash PoW), switch as soon as a
                     // v9.1.0+ `cmpheaders` peer (2,000 compact headers/RTT, 0 PoW) is known.
@@ -18155,7 +18173,13 @@ mod tests {
             provisional_unanchored_pow: 0,
         };
 
+        state.pending.reserve(8 * HEADER_DOWNLOAD_PENDING_CAP);
+        state
+            .provisional_compact
+            .reserve(2 * HEADER_DOWNLOAD_PENDING_CAP);
         state.prune_committed(9_000);
+        assert!(state.pending.capacity() <= 2 * HEADER_DOWNLOAD_PENDING_CAP);
+        assert_eq!(state.provisional_compact.capacity(), 0);
         // Heights >= 9000 - 512 (8488) plus tip_hash remain; older committed entries pruned.
         assert!(state.pending.contains_key(&tip_hash));
         assert!(state.pending.len() < 2_000);
@@ -18242,6 +18266,11 @@ mod tests {
             .expect("stage height 1");
         assert!(ready1.is_none());
         assert!(download_state.has_provisional_compact());
+        let buffered = download_state.provisional_compact.len();
+        let pending = download_state.pending.len();
+        download_state.prune_committed(i32::MAX);
+        assert_eq!(download_state.provisional_compact.len(), buffered);
+        assert_eq!(download_state.pending.len(), pending);
         assert_eq!(
             chainstate.best_header().expect("best").map(|t| t.hash),
             Some(hash0)

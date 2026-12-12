@@ -121,7 +121,10 @@ class DaemonTests(RegtestCase):
     def test_shutdown_with_regtest_peer(self):
         addr = f"{HOST}:{self.free_port()}"
         listener = self.start("listener", "--lite", "--p2p-addr", addr)
-        client = self.start("peer", "--addnode", addr)
+        stats_port = self.free_port()
+        client = self.start("peer", "--addnode", addr, "--header-peer", addr,
+                            "--header-peers", "1", "--tx-peers", "0",
+                            "--dashboard-addr", f"{HOST}:{stats_port}")
         for _ in range(100):
             if (json.loads(self.cli("listener", "getpeerinfo"))
                     and json.loads(self.cli("peer", "getpeerinfo"))):
@@ -129,6 +132,26 @@ class DaemonTests(RegtestCase):
             time.sleep(0.05)
         else:
             self.fail("manual regtest peers did not pair")
+        # A first reply at the same tip is normally empty. A capable
+        # peer should then wait for pushed headers until a liveness probe.
+        def header_requests():
+            conn = http.client.HTTPConnection(HOST, stats_port, timeout=5)
+            try:
+                conn.request("GET", "/stats")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                return json.loads(response.read())["header_request_batches"]
+            finally:
+                conn.close()
+
+        for _ in range(100):
+            if header_requests() > 0:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("no header probe reached the regtest peer")
+        time.sleep(0.25)
+        self.assertLessEqual(header_requests(), 4, "idle header probes should be paced")
         self.stop(client, "peer")
         self.stop(listener, "listener")
 

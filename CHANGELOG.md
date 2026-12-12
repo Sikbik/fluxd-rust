@@ -18,7 +18,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 
 - Hash and timelock vaults check which transaction spent the funds before showing a confirmation. A reorganization can reverse a confirmation. It cannot hide a preimage already disclosed. Restored wallets retry missing spend evidence and warn when disclosure history is incomplete.
 - The Sapling and Sprout provers verify parameter files and retry initialization after a correction. Proxy startup checks local parameter integrity when parameter fetching is enabled.
-- PoN header requests resume as blocks arrive. Sparse undo files no longer cause a scan of millions of unrelated block heights at rollover.
+- PoN header requests resume as blocks arrive. Nodes at the same tip wait for new headers after an empty reply. The downloader releases large checkpoint buffers after use. Sparse undo files no longer cause a scan of millions of unrelated block heights at rollover.
 - Rebuild timestamp coverage independently with --reindex-timestampindex. The upgrade guide describes index dependencies, minting recovery and the new backup format.
 
 - The node retains rollback data and pauses minting during interrupted fork switches. After a chain reorganization, it rechecks transactions and restores eligible parents before their children. Block recovery and peer reads run outside the network event loop.
