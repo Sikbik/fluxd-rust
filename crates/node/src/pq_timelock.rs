@@ -1034,6 +1034,11 @@ mod tests {
         )
         .expect("build inheritance vault");
 
+        let kit = build_heir_recovery_kit(&vault, None, Network::Mainnet);
+        assert!(kit
+            .spend_instructions
+            .contains("Never put the WIF or preimage on the command line"));
+        assert!(kit.spend_instructions.contains("--preimage-file"));
         assert!(vault.address.starts_with("t3"));
         assert_eq!(vault.locktime_kind, LocktimeKind::BlockHeight);
         assert!(vault.redeem_script.len() <= MAX_SCRIPT_ELEMENT_SIZE);
@@ -1311,6 +1316,11 @@ mod tests {
         )
         .expect("build clawback vault");
 
+        let kit = build_emergency_recovery_kit(&vault, None, Network::Mainnet);
+        assert!(kit
+            .clawback_instructions
+            .contains("Never put the WIF or preimage on the command line"));
+        assert!(kit.clawback_instructions.contains("--preimage-file"));
         assert!(vault.address.starts_with("t3"));
         assert_eq!(vault.unlock_locktime, unlock_height);
         assert!(vault.redeem_script.len() <= MAX_SCRIPT_ELEMENT_SIZE);

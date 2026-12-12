@@ -754,7 +754,7 @@ pub fn build_heir_recovery_kit(
         heir_privkey_wif,
         heir_preimage_hex: spec.heir_preimage.as_ref().map(|p| hex_encode(p)),
         spend_instructions: format!(
-            "The heir branch is locked until {lock_desc}. The owner can spend at any time, including after the lock expires. Store the WIF and preimage offline in private files (0600). To sweep with the heir branch after unlock, run fluxd-rust pq timelock-spend {} heir <destination_address> --privkey-file <heir.wif> --preimage-file <heir.preimage> --redeem-script <redeem_script_hex> (or register first via importpqtimelockvault).",
+            "The heir branch is locked until {lock_desc}. The owner can spend at any time, including after the lock expires. Store the WIF and preimage offline in private files (0600). Never put the WIF or preimage on the command line. To sweep with the heir branch after unlock, run fluxd-rust pq timelock-spend {} heir <destination_address> --privkey-file <heir.wif> --preimage-file <heir.preimage> --redeem-script <redeem_script_hex> (or register first via importpqtimelockvault).",
             spec.address
         ),
     }
@@ -779,7 +779,7 @@ pub fn build_emergency_recovery_kit(
         emergency_privkey_wif,
         emergency_preimage_hex: spec.emergency_preimage.as_ref().map(|p| hex_encode(p)),
         clawback_instructions: format!(
-            "The emergency key and preimage can sweep unspent outputs at {} immediately. Keep both offline in private files (0600). The hot branch unlocks at block {}. The deadline does not reset with a new deposit or spend. Move funds before block {} to retain the delay. To use the emergency branch, run fluxd-rust pq timelock-spend {} emergency <destination_address> --privkey-file <emergency.wif> --preimage-file <emergency.preimage> --redeem-script <redeem_script_hex> (or register first via importpqtimelockvault).",
+            "The emergency key and preimage can sweep unspent outputs at {} immediately. Keep both offline in private files (0600). Never put the WIF or preimage on the command line. The hot branch unlocks at block {}. The deadline does not reset with a new deposit or spend. Move funds before block {} to retain the delay. To use the emergency branch, run fluxd-rust pq timelock-spend {} emergency <destination_address> --privkey-file <emergency.wif> --preimage-file <emergency.preimage> --redeem-script <redeem_script_hex> (or register first via importpqtimelockvault).",
             spec.address, spec.unlock_locktime, spec.unlock_locktime, spec.address
         ),
     }
