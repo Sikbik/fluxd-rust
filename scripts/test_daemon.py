@@ -16,6 +16,9 @@ HOST = "127.0.0.1"
 REGTEST_GENESIS = "01998760a88dc2b5715f69d2f18c1d90e0b604612242d9099eaff3048dd1e0ce"
 
 
+GENESIS_COINBASE = "94c7aed6b2c67f1718006684bfc3b92081a2f19d59075691b189160d6f3aa13a"
+
+
 class DaemonTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="flux-regtest-")
@@ -51,7 +54,9 @@ class DaemonTests(unittest.TestCase):
         self.addCleanup(cleanup)
         # Probe the first available listener. Retrying a missing tip would hide
         # a startup race from clients that issue a request as soon as RPC binds.
-        deadline = time.monotonic() + 10
+        # Initial durable keyspace creation can take longer than 10 seconds
+        # on a busy disk. Keep probing the first RPC listener throughout.
+        deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             self.assertIsNone(proc.poll(), f"{name} exited during startup")
             if (self.root / name / "rpc.cookie").exists():
@@ -61,7 +66,7 @@ class DaemonTests(unittest.TestCase):
                 except OSError:
                     pass
             time.sleep(0.001)
-        self.fail(f"{name} did not start")
+        self.fail(f"{name} did not open the RPC listener in 45 seconds")
 
     def cli(self, name, *args):
         return subprocess.run([BIN / "fluxd-cli", "-regtest", f"-datadir={self.root / name}",
@@ -81,6 +86,14 @@ class DaemonTests(unittest.TestCase):
                 info = json.loads(self.cli(name, "getblockchaininfo"))
                 self.assertEqual(info["pruned"], name == "lite")
                 self.assertEqual(info["bestblockhash"], REGTEST_GENESIS)
+                self.assertFalse(info["initialblockdownload"])
+                # A successful null RPC result produces no CLI output.
+                self.assertEqual(self.cli(name, "gettxout", GENESIS_COINBASE, "0"), b"")
+                utxo = json.loads(self.cli(name, "gettxoutsetinfo"))
+                self.assertEqual(utxo["bestblock"], REGTEST_GENESIS)
+                self.assertEqual(utxo["txouts"], 0)
+                self.assertEqual(utxo["total_amount_zat"], 0)
+                self.assertRegex(utxo["utxo_commitment_v1"], r"^[0-9a-f]{64}$")
                 header = json.loads(self.cli(name, "getblockheader", info["bestblockhash"]))
                 self.assertEqual(header["hash"], info["bestblockhash"])
                 raw = self.cli(name, "getblockheader", info["bestblockhash"], "false")
@@ -143,6 +156,7 @@ class DaemonTests(unittest.TestCase):
             self.assertIn(b"checkpoint", error.exception.stderr.lower())
         result = json.loads(self.cli("rpc", "loadtxoutset", str(snapshot), digest))
         self.assertEqual(result["tip_hash"].encode(), tip)
+        self.assertEqual(result["coins_loaded"], 0)
         self.assertEqual(server.wait(timeout=10), 0)
         self.check_import("rpc", [], tip)
         retry = subprocess.run(self.command("rpc", "snapshot", "serve"), env=self.env,
