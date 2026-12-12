@@ -218,8 +218,10 @@ New UTXO, header index and height index keyspaces keep their filter and index
 blocks resident. This avoids repeated reads of large lookup tables on machines
 with many CPU cores, especially with a small read cache. This metadata consumes
 memory outside `--db-cache-mb` and grows with the database. Existing keyspaces
-keep their original settings when reopened. An upgrade requires no rebuild for
-this change.
+keep their original settings when reopened. Upgrading requires no rebuild.
+To adopt the new policy on an older database, start a fresh sync or run a full
+`--reindex` with all block files available. A selective index rebuild leaves
+the coin and header keyspaces in place.
 
 Allow room for these tables even with `--lite` or `--profile low-ram`. On two
 copies of mainnet state at height 2,070,000, the resident filter and index
