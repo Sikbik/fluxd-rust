@@ -2733,8 +2733,6 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             Ok(())
         }
         CliAction::Run(config) => {
-            #[cfg(not(feature = "operator"))]
-            validator::check(&config)?;
             #[cfg(feature = "operator")]
             if config.tui_auto_attach {
                 if let Some(probe_addr) =
@@ -12668,6 +12666,7 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
         };
         match key_lower.as_str() {
             "datadir" | "data-dir" => push_kv("--data-dir"),
+            "mineraddress" | "miner-address" => push_kv("--miner-address"),
             "conf" => push_kv("--conf"),
             "daemon" | "background" => {
                 if parse_cli_bool(arg, opt_val)? {
@@ -12907,8 +12906,15 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             "watchconfirmwarnblocks" | "watch-confirm-warn-blocks" => {
                 push_kv("--watch-confirm-warn-blocks")
             }
+            // An operator build already starts RPC. A validator must report
+            // that it cannot honor an explicit request to start the server.
+            "server" => {
+                if parse_cli_bool(arg, opt_val)? && !cfg!(feature = "operator") {
+                    out.push("--server".to_string());
+                }
+            }
             // C++ `fluxd` compatibility no-op flags accepted in systemd / FluxOS scripts.
-            "server" | "printtoconsole" | "shrinkdebugfile" => {
+            "printtoconsole" | "shrinkdebugfile" => {
                 let _ = parse_cli_bool(arg, opt_val)?;
             }
             _ => {
@@ -13232,6 +13238,9 @@ where
                 };
                 tui = false;
                 match sub.as_str() {
+                    #[cfg(not(feature = "operator"))]
+                    "serve" => return Err(validator::REQUIRES_OPERATOR.into()),
+                    #[cfg(feature = "operator")]
                     "serve" => snapshot_action = Some(SnapshotAction::Serve),
                     "export" => snapshot_action = Some(SnapshotAction::Export(file()?)),
                     "import" => snapshot_action = Some(SnapshotAction::Import(file()?)),
@@ -13390,10 +13399,12 @@ where
                 daemon_disabled = false;
                 tui = false;
             }
-            #[cfg(feature = "operator")]
             "--no-daemon" => {
-                background = false;
-                daemon_disabled = true;
+                #[cfg(feature = "operator")]
+                {
+                    background = false;
+                    daemon_disabled = true;
+                }
             }
             "--headless" | "--no-tui" => {
                 tui = false;
@@ -15846,7 +15857,7 @@ where
         format: watchtower_webhook_format,
     });
 
-    Ok(CliAction::Run(Config {
+    let config = Config {
         backend,
         data_dir,
         #[cfg(feature = "operator")]
@@ -15974,7 +15985,10 @@ where
         ssp_relay_server,
         #[cfg(feature = "operator")]
         fusion_api_url,
-    }))
+    };
+    #[cfg(not(feature = "operator"))]
+    validator::check(&config)?;
+    Ok(CliAction::Run(config))
 }
 
 pub(crate) fn load_flux_conf(path: &Path) -> Result<Option<HashMap<String, Vec<String>>>, String> {

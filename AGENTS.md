@@ -65,9 +65,15 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -A clippy::too_many_arguments -A clippy::type_complexity -A clippy::large_enum_variant
 cargo test --workspace --locked
 cargo test -p fluxd-storage --features fjall --locked
+cargo clippy -p fluxd --no-default-features --all-targets --locked -- -D warnings -A clippy::too_many_arguments -A clippy::type_complexity -A clippy::large_enum_variant
+python3 -B scripts/test_isolated.py cargo test -p fluxd --no-default-features --locked
+cargo build --locked -p fluxd --bin fluxd-rust --no-default-features --target-dir target/validator
+FLUXD_VALIDATOR_BIN="$PWD/target/validator/debug/fluxd-rust" python3 -B scripts/test_validator.py
 python3 -B -m unittest discover -s tools/changelog -p "test_*.py"
 python3 -B tools/changelog/changelog.py check --base-ref origin/development --notify-main-ref origin/main --require-entry
 ```
+
+On Linux run the validator smoke test in a private loopback-only network namespace to include its unavailable-proxy checks. For example, use `unshare -Urn bash -ec 'ip link set lo up; FLUXD_VALIDATOR_BIN="$PWD/target/validator/debug/fluxd-rust" exec python3 -B scripts/test_validator.py'` where user namespaces are enabled.
 
 If `Cargo.lock` or any dependency changes, also run:
 

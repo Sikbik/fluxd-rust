@@ -4,9 +4,11 @@ mod verify;
 
 use std::fmt;
 
+#[cfg(feature = "fetch-params")]
+pub use params::fetch_params;
 pub use params::{
-    default_params_dir, fetch_params, load_embedded_params, load_params, load_proving_params,
-    sapling_prover, sprout_param_path, ParamPaths, SaplingProver,
+    default_params_dir, load_embedded_params, load_params, load_proving_params, sapling_prover,
+    sprout_param_path, ParamPaths, SaplingProver,
 };
 pub use sprout::{
     dummy_auth_path, dummy_joinsplit_input, joinsplit_hsig, prove_joinsplit, sprout_proving_key,

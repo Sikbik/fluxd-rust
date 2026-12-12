@@ -45,6 +45,11 @@ pub(super) fn check_option(arg: &str) -> Result<(), String> {
                 | "install-service"
                 | "completions"
                 | "--attach"
+                | "--server"
+                | "--export-dir"
+                | "--exportdir"
+                | "--miner-address"
+                | "--mineraddress"
                 | "-d"
                 | "--daemon"
                 | "--background"
@@ -72,6 +77,8 @@ pub(super) fn check_file(conf: &HashMap<String, Vec<String>>) -> Result<(), Stri
         "rpcinfofile",
         "dashboardaddr",
         "exportdir",
+        "mineraddress",
+        "esplora",
         "ssprelay",
         "ssprelayserver",
         "fusionapi",
@@ -86,7 +93,9 @@ pub(super) fn check_file(conf: &HashMap<String, Vec<String>>) -> Result<(), Stri
         "daemon",
     ] {
         if let Some(value) = conf.get(key).and_then(|values| values.last()) {
-            if matches!(key, "server" | "daemon") && parse_conf_bool(value) == Some(false) {
+            if matches!(key, "server" | "daemon" | "esplora")
+                && parse_conf_bool(value) == Some(false)
+            {
                 continue;
             }
             return Err(format!("{key} requires a build with the operator feature"));
@@ -117,4 +126,70 @@ pub(super) fn check(config: &Config) -> Result<(), String> {
         return Err(REQUIRES_OPERATOR.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parse_args_from, CliAction};
+
+    fn parse(flags: &[&str], conf: &str) -> Result<CliAction, String> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("flux.conf"), conf).unwrap();
+        let mut args = vec!["--data-dir".into(), dir.path().display().to_string()];
+        args.extend(flags.iter().map(|s| s.to_string()));
+        parse_args_from(args, false)
+    }
+
+    #[test]
+    fn unsupported_services_fail_before_parsing_operator_values() {
+        for arg in [
+            "--server",
+            "-server",
+            "-server=1",
+            "--export-dir=",
+            "-exportdir=x",
+            "--miner-address=invalid",
+            "-mineraddress=invalid",
+            "--esplora",
+        ] {
+            assert!(
+                matches!(parse(&[arg], ""), Err(err) if err == REQUIRES_OPERATOR),
+                "{arg}"
+            );
+        }
+        for setting in [
+            "server=1",
+            "daemon=1",
+            "mineraddress=invalid",
+            "esplora=1",
+            "esplora=invalid",
+            "exportdir=anything",
+        ] {
+            assert!(
+                matches!(parse(&[], setting), Err(err) if err.contains("operator feature")),
+                "{setting}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicitly_disabled_services_are_compatible() {
+        for arg in [
+            "--no-daemon",
+            "-daemon=0",
+            "--background=false",
+            "-server=0",
+            "--server=false",
+            "--no-esplora",
+        ] {
+            assert!(
+                matches!(
+                    parse(&[arg], "daemon=0\nserver=false\nesplora=0\n"),
+                    Ok(CliAction::Run(_))
+                ),
+                "{arg}"
+            );
+        }
+    }
 }

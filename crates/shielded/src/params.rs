@@ -1,5 +1,7 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+#[cfg(feature = "fetch-params")]
+use std::io::Write;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use bellman::groth16::{prepare_verifying_key, PreparedVerifyingKey, VerifyingKey};
@@ -14,6 +16,7 @@ mod sapling;
 pub(crate) use prover::sprout_prover;
 pub use sapling::{sapling_prover, SaplingProver};
 
+#[cfg(feature = "fetch-params")]
 const PARAMS_BASE_URL: &str = "https://images.runonflux.io/fluxd/chain-params";
 
 #[derive(Clone, Copy)]
@@ -266,6 +269,7 @@ fn read_verifying_key_from_reader<R: Read>(
     Ok(prepare_verifying_key(&vk))
 }
 
+#[cfg(feature = "fetch-params")]
 pub fn fetch_params(params_dir: &Path, network: Network) -> Result<(), ShieldedError> {
     fs::create_dir_all(params_dir)?;
     for param in [SAPLING_SPEND, SAPLING_OUTPUT, SPROUT_GROTH16] {
@@ -286,6 +290,7 @@ pub fn fetch_params(params_dir: &Path, network: Network) -> Result<(), ShieldedE
     Ok(())
 }
 
+#[cfg(feature = "fetch-params")]
 fn download_parts(name: &str, dest: &Path) -> Result<(), ShieldedError> {
     let part1_url = format!("{PARAMS_BASE_URL}/{name}.part.1");
     let part2_url = format!("{PARAMS_BASE_URL}/{name}.part.2");
@@ -297,6 +302,7 @@ fn download_parts(name: &str, dest: &Path) -> Result<(), ShieldedError> {
     Ok(())
 }
 
+#[cfg(feature = "fetch-params")]
 fn download_into(url: &str, writer: &mut impl Write) -> Result<(), ShieldedError> {
     let mut response = minreq::get(url)
         .send_lazy()

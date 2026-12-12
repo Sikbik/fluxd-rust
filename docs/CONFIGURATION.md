@@ -16,7 +16,9 @@ The validator keeps the mempool, ZMQ notifications, FluxNode operation and PoN
 minting code. It has no wallet, local signing commands, TUI, remote dashboard,
 RPC, light-wallet servers, watchtower or snapshot server. Use a separate
 configuration without service credentials or bind settings for those features.
-The validator rejects requests to start them. Use an external process manager
+The validator rejects requests to start them, including `-server=1`. Explicit
+`-server=0`, `-daemon=0` and `--no-daemon` remain compatible. The HTTP client
+for proving parameter downloads is omitted. Use an external process manager
 and SIGTERM for normal shutdown. To inspect a stopped database, run the same
 binary with the same network and data directory and `--db-integrity`. The JSON
 includes `chain.best_block_hash`, `chain.best_block_height`, `supply.txouts` when

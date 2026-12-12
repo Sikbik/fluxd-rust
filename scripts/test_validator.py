@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import time
 import unittest
@@ -21,12 +22,36 @@ def assert_no_services(case, data):
         case.assertFalse(list(data.rglob(name)), name)
 
 
+def assert_no_listener(case, process):
+    # Restrict the check to descriptors held by the child we just started.
+    proc = Path(f"/proc/{process.pid}")
+    if not (proc / "net/tcp").is_file():
+        return
+    sockets = set()
+    for fd in (proc / "fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            continue
+        if target.startswith("socket:["):
+            sockets.add(target[8:-1])
+    for name in ("tcp", "tcp6"):
+        table = proc / "net" / name
+        if table.is_file():
+            for line in table.read_text().splitlines()[1:]:
+                fields = line.split()
+                if fields[3] == "0A":
+                    case.assertNotIn(fields[9], sockets, "validator opened a TCP listener")
+
+
 def sync_validator(case, height, tip, txouts, peer=None, total_zat=0):
     data = case.root / "validator"
     log = case.root / "validator.log"
     common = ["--regtest", "--headless", "--no-p2p-listen", "--no-v2transport",
               "--tx-peers", "0", "--data-dir", data]
-    sync = ["--status-interval", "1"]
+    conf = case.root / "validator.conf"
+    conf.write_text("daemon=0\nserver=0\nesplora=0\n")
+    sync = ["--status-interval", "1", "--no-daemon", "-daemon=0", "-server=0", "--conf", conf]
     if peer:
         common.extend(["--regtest-pon", "--verify-all-scripts"])
         sync.extend(["--addnode", peer, "--header-peer", peer])
@@ -41,6 +66,7 @@ def sync_validator(case, height, tip, txouts, peer=None, total_zat=0):
                     case.fail(f"validator did not reach {height}: {log.read_bytes()[-1800:]!r}")
                 time.sleep(0.1)
             assert_no_services(case, data)
+            assert_no_listener(case, process)
             process.terminate()
             case.assertEqual(process.wait(timeout=30), 0)
         finally:
@@ -109,11 +135,31 @@ class ValidatorTests(RegtestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(data.exists())
 
+    @unittest.skipUnless(hasattr(socket, "if_nameindex") and
+                         [name for _, name in socket.if_nameindex()] == ["lo"],
+                         "requires a private loopback-only network namespace")
+    def test_unavailable_proxy_stops_startup(self):
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            for args in (["--tor"], ["--proxy", f"127.0.0.1:{closed.getsockname()[1]}"]):
+                with self.subTest(flag=args[0]):
+                    result = subprocess.run([validator_bin(), *args, "--regtest", "--no-p2p-listen",
+                                             "--data-dir", self.root / args[0]], env=self.env,
+                                            stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"Refusing to fall back to clearnet", result.stdout + result.stderr)
+
     def test_disabled_services_are_rejected_before_startup(self):
         data = self.root / "unused"
         conf = self.root / "operator.conf"
         conf.write_text("rpcuser=test\nrpcpassword=dummy-value\n")
-        for args in (["--tui"], ["--rpc-addr", "127.0.0.1:0"], ["--fetch-params"],
+        miner = self.root / "miner.conf"
+        miner.write_text("mineraddress=invalid\n")
+        explorer = self.root / "explorer.conf"
+        explorer.write_text("esplora=1\n")
+        for args in (["-server"], ["--server"], ["-server=1"], ["--conf", miner],
+                     ["--conf", explorer], ["--miner-address=invalid"], ["--export-dir", data],
+                     ["--tui"], ["--rpc-addr", "127.0.0.1:0"], ["--fetch-params"],
                      ["--dashboard-addr=127.0.0.1:0"], ["--electrum-addr=127.0.0.1:0"],
                      ["--esplora"], ["--watch-webhook", "http://127.0.0.1/"],
                      ["snapshot", "serve"], ["--conf", conf], ["--rpc-pass=dummy-value"],

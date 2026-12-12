@@ -16,6 +16,7 @@ operator = [
   "dep:fluxd-cold",
   "dep:fluxd-lightserver",
   "dep:fluxd-rpc",
+  "fluxd-shielded/fetch-params",
   "dep:fluxd-tui",
   "dep:fluxd-vaults",
   "dep:fluxd-wallet",
@@ -65,7 +66,7 @@ fluxd-pow = { path = "../pow" }
 fluxd-primitives = { path = "../primitives" }
 fluxd-rpc = { optional = true, path = "../rpc" }
 fluxd-script = { path = "../script" }
-fluxd-shielded = { path = "../shielded" }
+fluxd-shielded = { path = "../shielded", default-features = false }
 fluxd-storage = { path = "../storage", features = ["fjall"] }
 fluxd-tui = { optional = true, path = "../tui" }
 fluxd-vaults = { optional = true, path = "../vaults" }
