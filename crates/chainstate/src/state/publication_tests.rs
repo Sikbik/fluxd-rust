@@ -1,4 +1,6 @@
+use super::tests::make_tx;
 use super::*;
+use fluxd_primitives::transaction::{TxIn, TxOut};
 use fluxd_storage::memory::MemoryStore;
 use fluxd_storage::overlay::WriteOverlayStore;
 use fluxd_storage::{PrefixVisitor, ReadSnapshot, ScanResult};
@@ -23,6 +25,8 @@ enum Fault {
 struct TestStore {
     inner: MemoryStore,
     height_reads: std::sync::atomic::AtomicUsize,
+    utxo_reads: AtomicU64,
+    record_reads: AtomicU64,
     pause: Mutex<Option<(Pause, Sender<()>, Receiver<()>)>>,
     fault: Mutex<Option<Fault>>,
 }
@@ -66,6 +70,12 @@ impl KeyValueStore for TestStore {
         if column == Column::HeightIndex {
             self.height_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if column == Column::Utxo {
+            self.utxo_reads.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        if column == Column::Fluxnode {
+            self.record_reads.fetch_add(1, AtomicOrdering::Relaxed);
         }
         let value = self.inner.get(column, key)?;
         self.checkpoint(Pause::Read(column));
@@ -822,4 +832,230 @@ fn utxo_commitment_matches_cpp_coins_vector() {
         info.utxo_commitment_v1.as_slice(),
         hex_to_bytes("aef2605559ee5ad7da001b5cc206a744d299919fe291215d6abbeef42eaf99d7").unwrap()
     );
+}
+
+fn probe_txs(outputs: usize, inputs: u32) -> [Transaction; 2] {
+    let mut vout = vec![
+        TxOut {
+            value: 1,
+            script_pubkey: vec![0x51]
+        };
+        outputs
+    ];
+    vout.push(TxOut {
+        value: 0,
+        script_pubkey: vec![0x6a],
+    });
+    let vin = (1..=inputs)
+        .map(|index| TxIn {
+            prevout: OutPoint {
+                index,
+                ..outpoint()
+            },
+            script_sig: Vec::new(),
+            sequence: u32::MAX,
+        })
+        .collect();
+    [make_tx(vec![], vout), make_tx(vin, vec![])]
+}
+
+#[test]
+fn bip30_precedes_spend_decode_errors_and_observes_overlay_deletions() {
+    let (_dir, cs) = test_state(WriteOverlayStore::new(MemoryStore::new()));
+    let ids = [[1; 32], [2; 32]];
+    let candidate = |index| {
+        outpoint_key_bytes(&OutPoint {
+            hash: ids[0],
+            index,
+        })
+    };
+    let input = outpoint_key_bytes(&outpoint());
+    let store = cs.store();
+    store
+        .put(Column::Utxo, candidate(15).as_bytes(), &coin(1).encode())
+        .unwrap();
+    store.enable_buffering().unwrap();
+    // The OP_RETURN at index 16 is exempt. Neither output is in the LRU.
+    store
+        .put(Column::Utxo, candidate(16).as_bytes(), &coin(2).encode())
+        .unwrap();
+    store.put(Column::Utxo, input.as_bytes(), &[0xff]).unwrap();
+    let txs = probe_txs(16, 8);
+    let probe = || cs.prefetch_utxos(&txs, &ids, 8, &mut UtxoCacheStats::default());
+    assert!(matches!(
+        probe(),
+        Err(ChainStateError::Validation(ValidationError::InvalidBlock(
+            "bad-txns-BIP30"
+        )))
+    ));
+    store
+        .delete(Column::Utxo, candidate(15).as_bytes())
+        .unwrap();
+    assert!(matches!(probe(), Err(ChainStateError::Store(_))));
+    store
+        .put(Column::Utxo, input.as_bytes(), &coin(7).encode())
+        .unwrap();
+    assert_eq!(probe().unwrap().spends[&input], Some(coin(7)));
+    store
+        .put(Column::Utxo, candidate(15).as_bytes(), &coin(3).encode())
+        .unwrap();
+    assert!(matches!(
+        probe(),
+        Err(ChainStateError::Validation(ValidationError::InvalidBlock(
+            "bad-txns-BIP30"
+        )))
+    ));
+}
+
+#[test]
+fn prefetch_reprobes_spends_after_publication_during_bip30() {
+    // One bad hit plus eight cold spends also exercises the parallel join.
+    for (outputs, inputs) in [(1, 1), (16, 9)] {
+        let (_dir, cs) = test_state(TestStore::default());
+        let txs = probe_txs(outputs, inputs);
+        let ids = [[1; 32], [2; 32]];
+        let mut seed = WriteBatch::new();
+        // A stale decode error must not survive the publication either.
+        seed.put(
+            Column::Utxo,
+            outpoint_key_bytes(&outpoint()).as_bytes(),
+            [0xff],
+        );
+        cs.commit_batch(seed).unwrap();
+        let mut update = WriteBatch::new();
+        cs.utxos.put(&mut update, &outpoint(), &coin(4));
+        let reads = cs
+            .store()
+            .during(
+                Pause::Read(Column::Utxo),
+                || cs.prefetch_utxos(&txs, &ids, inputs as usize, &mut UtxoCacheStats::default()),
+                || cs.commit_batch(update).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            reads.spends[&outpoint_key_bytes(&outpoint())],
+            Some(coin(4))
+        );
+    }
+}
+
+#[test]
+fn collateral_reuses_a_spend_only_after_local_checks_and_in_the_same_generation() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let store = cs.store();
+    let key = outpoint_key_bytes(&outpoint());
+    store
+        .put(Column::Utxo, key.as_bytes(), &coin(7).encode())
+        .unwrap();
+    let mut txs = probe_txs(0, 1);
+    txs[1].vin.push(txs[1].vin[0].clone());
+    let ids = [[1; 32], [2; 32]];
+    let mut stats = UtxoCacheStats::default();
+    let reads = cs.prefetch_utxos(&txs, &ids, 2, &mut stats).unwrap();
+    assert_eq!((stats.hits, stats.misses), (0, 1));
+    let mut created = HashMap::new();
+    let mut spent = HashSet::new();
+    let lookup = |created: &HashMap<_, _>, spent: &HashSet<_>| {
+        cs.lookup_fluxnode_collateral(&outpoint(), created, spent, Some(&reads))
+    };
+    assert_eq!(lookup(&created, &spent).unwrap(), coin(7));
+    assert_eq!(reads.spends[&key], Some(coin(7)));
+    assert_eq!(store.utxo_reads.load(AtomicOrdering::Relaxed), 1);
+    assert!(cs.utxo_cache.lock().unwrap().get(&key).is_none());
+    created.insert(
+        key,
+        CreatedUtxo {
+            outpoint: outpoint(),
+            entry: coin(9),
+            address_key: None,
+        },
+    );
+    assert_eq!(lookup(&created, &spent).unwrap(), coin(9));
+    spent.insert(key);
+    assert!(matches!(
+        lookup(&created, &spent),
+        Err(ChainStateError::Validation(ValidationError::Fluxnode(
+            "fluxnode collateral spent in block"
+        )))
+    ));
+    let mut deletion = WriteBatch::new();
+    cs.utxos.delete(&mut deletion, &outpoint());
+    cs.commit_batch(deletion).unwrap();
+    assert!(matches!(
+        lookup(&HashMap::new(), &HashSet::new()),
+        Err(ChainStateError::Validation(ValidationError::Fluxnode(
+            "fluxnode collateral not found"
+        )))
+    ));
+    let missing = cs.prefetch_utxos(&txs, &ids, 2, &mut stats).unwrap();
+    assert!(missing.spends[&key].is_none());
+    let mut replacement = WriteBatch::new();
+    cs.utxos.put(&mut replacement, &outpoint(), &coin(11));
+    cs.commit_batch(replacement).unwrap();
+    assert_eq!(
+        cs.collateral_utxo(key, Some(&missing)).unwrap(),
+        Some(coin(11))
+    );
+}
+
+#[test]
+fn connect_record_uses_only_published_positive_payments_and_preserves_raw_ip() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let store = cs.store();
+    let key = outpoint_key_bytes(&outpoint());
+    let read = || cs.connect_fluxnode_record(&outpoint()).unwrap();
+    let mut old = record(1);
+    old.set_ip_bytes(b"1.2.\xff");
+    store
+        .put(Column::Fluxnode, key.as_bytes(), &old.encode())
+        .unwrap();
+    assert_eq!(read(), Some(old.clone()));
+    assert!(!cs.fluxnode_payments.lock().unwrap().initialized);
+    drop(cs.payments_cache().unwrap());
+    assert_eq!(read(), Some(old));
+    assert_eq!(store.record_reads.load(AtomicOrdering::Relaxed), 1);
+    let mut update = WriteBatch::new();
+    update.put(Column::Fluxnode, key.as_bytes(), record(2).encode());
+    store
+        .during(
+            Pause::Written,
+            || cs.commit_batch(update),
+            || assert_eq!(read(), Some(record(2))),
+        )
+        .unwrap();
+    assert_eq!(read(), Some(record(2)));
+    assert_eq!(store.record_reads.load(AtomicOrdering::Relaxed), 2);
+    let mut deletion = WriteBatch::new();
+    deletion.delete(Column::Fluxnode, key.as_bytes());
+    cs.commit_batch(deletion).unwrap();
+    assert!(read().is_none());
+    assert_eq!(store.record_reads.load(AtomicOrdering::Relaxed), 3);
+}
+
+#[test]
+fn durability_failure_fences_warm_connect_reads() {
+    let (_dir, cs) = test_state(WriteOverlayStore::new(MemoryStore::new()));
+    let key = outpoint_key_bytes(&outpoint());
+    let mut seed = WriteBatch::new();
+    seed.put(Column::Fluxnode, key.as_bytes(), record(1).encode());
+    cs.utxos.put(&mut seed, &outpoint(), &coin(7));
+    cs.commit_batch(seed).unwrap();
+    drop(cs.payments_cache().unwrap());
+    let reads = cs
+        .prefetch_utxos(
+            &probe_txs(1, 1),
+            &[[1; 32], [2; 32]],
+            1,
+            &mut UtxoCacheStats::default(),
+        )
+        .unwrap();
+    cs.store().durability().fail("test failure");
+    assert!(matches!(
+        cs.collateral_utxo(key, Some(&reads)),
+        Err(ChainStateError::Store(_))
+    ));
+    assert!(matches!(
+        cs.connect_fluxnode_record(&outpoint()),
+        Err(ChainStateError::Store(_))
+    ));
 }
