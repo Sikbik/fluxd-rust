@@ -6,6 +6,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 
 ### Updated
 
+- Updated the shielded payment and signature libraries. Wallets keep the same address derivation, note formats and backup files.
 - New databases keep UTXO, header and height lookup tables in memory to reduce repeated disk reads during sync. Existing databases keep their original settings.
 - A synced node can release memory held by its database after catch-up. The stats endpoint now shows read cache usage and capacity, resident filters and indexes, and the write buffer separately.
 - The container keeps RPC and the dashboard on its own loopback interface. Use the container CLI for local access. The dashboard uses port 18080 in the container and the sample systemd service.

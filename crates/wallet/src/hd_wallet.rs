@@ -452,7 +452,8 @@ impl HdMasterSeed {
 
     /// Derives the standard Flux ZIP-32 Sapling extended spending key at `m/32'/19167'/{account}'`.
     pub fn derive_sapling_extsk(&self, account: u32) -> Result<Zeroizing<[u8; 169]>, String> {
-        let master = ExtendedSpendingKey::master(&self.seed);
+        let master = ExtendedSpendingKey::master(&self.seed)
+            .ok_or_else(|| "invalid Sapling ZIP-32 master key".to_string())?;
         let derived = ExtendedSpendingKey::from_path(
             &master,
             &[
@@ -460,7 +461,8 @@ impl HdMasterSeed {
                 ChildIndex::hardened(FLUX_SLIP44_COIN_TYPE),
                 ChildIndex::hardened(account),
             ],
-        );
+        )
+        .ok_or_else(|| "invalid Sapling ZIP-32 child key".to_string())?;
         Ok(Zeroizing::new(derived.to_bytes()))
     }
 

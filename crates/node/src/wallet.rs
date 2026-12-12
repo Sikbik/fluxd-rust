@@ -2,6 +2,8 @@ pub(crate) mod address_export;
 pub(crate) mod recovery;
 #[cfg(all(test, unix))]
 mod rekey_crash;
+#[cfg(test)]
+mod sapling_compat;
 
 pub use crate::private_file::write_private_file_atomic;
 use crate::private_file::{sync_parent_dir, sync_published_file, PRIVATE_TMP_SEQ};
@@ -23,14 +25,15 @@ use fluxd_chainstate::state::ChainState;
 use sapling_crypto::keys::{NullifierDerivingKey, PreparedIncomingViewingKey};
 use sapling_crypto::note::{ExtractedNoteCommitment, Rseed};
 use sapling_crypto::note_encryption::{
-    try_sapling_note_decryption, SaplingDomain, Zip212Enforcement,
+    try_sapling_note_decryption, CompactNoteCiphertextBytes, NoteCiphertextBytes, SaplingDomain,
+    Zip212Enforcement,
 };
 use sapling_crypto::{
     zip32::ExtendedSpendingKey, CommitmentTree as SaplingCommitmentTree,
     IncrementalWitness as SaplingIncrementalWitness, Node as SaplingNode, PaymentAddress,
 };
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
-use zcash_note_encryption::{EphemeralKeyBytes, ShieldedOutput, ENC_CIPHERTEXT_SIZE};
+use zcash_note_encryption::{note_bytes::NoteBytesData, EphemeralKeyBytes, ShieldedOutput};
 use zcash_primitives::merkle_tree::{
     read_commitment_tree, read_incremental_witness, write_commitment_tree,
     write_incremental_witness,
@@ -3706,9 +3709,9 @@ impl Wallet {
                     .map_err(|_| WalletError::InvalidData("invalid transaction encoding"))?;
                 for (out_index, output) in tx.shielded_outputs.iter().enumerate() {
                     let position = self.sapling_next_position;
-                    let cmu = Option::from(ExtractedNoteCommitment::from_bytes(&output.cm))
+                    let output = SaplingOutput::parse(output)
                         .ok_or(WalletError::InvalidData("invalid sapling note commitment"))?;
-                    let node = SaplingNode::from_cmu(&cmu);
+                    let node = SaplingNode::from_cmu(&output.cmu);
                     self.sapling_tree
                         .append(node)
                         .map_err(|_| WalletError::InvalidData("sapling tree append failed"))?;
@@ -3719,7 +3722,7 @@ impl Wallet {
                     }
                     self.sapling_next_position = self.sapling_next_position.saturating_add(1);
                     if let Some(note_record) =
-                        scan_sapling_output(&scan_keys, output, position, height)
+                        scan_sapling_output(&scan_keys, &output, position, height)
                     {
                         let note_key = (txid, out_index as u32);
                         let witness =
@@ -3801,7 +3804,9 @@ impl Wallet {
             self.require_unlocked()?;
             let seed = crate::crypto_rng::random_array::<32>()
                 .map_err(|_| WalletError::InvalidData("OS CSPRNG entropy failure"))?;
-            let extsk = ExtendedSpendingKey::master(&*seed);
+            let extsk = ExtendedSpendingKey::master(&*seed).ok_or(WalletError::InvalidData(
+                "invalid Sapling ZIP-32 master key",
+            ))?;
             let extsk_bytes = Zeroizing::new(extsk.to_bytes());
             let extfvk = sapling_extfvk_from_extsk(&extsk_bytes)?;
             self.sapling_keys.insert(
@@ -6090,10 +6095,10 @@ impl Wallet {
                     .map_err(|_| {
                         WalletError::InvalidData("invalid sapling viewing key encoding")
                     })?;
-            let ivk = extfvk.fvk.vk.ivk();
+            let ivk = extfvk.fvk().vk.ivk();
             keys.push(SaplingScanKey {
                 ivk: PreparedIncomingViewingKey::new(&ivk),
-                nk: extfvk.fvk.vk.nk,
+                nk: *extfvk.fvk().vk.nk(),
             });
         }
 
@@ -6103,10 +6108,10 @@ impl Wallet {
                     .map_err(|_| {
                         WalletError::InvalidData("invalid sapling viewing key encoding")
                     })?;
-            let ivk = extfvk.fvk.vk.ivk();
+            let ivk = extfvk.fvk().vk.ivk();
             keys.push(SaplingScanKey {
                 ivk: PreparedIncomingViewingKey::new(&ivk),
-                nk: extfvk.fvk.vk.nk,
+                nk: *extfvk.fvk().vk.nk(),
             });
         }
 
@@ -6114,36 +6119,67 @@ impl Wallet {
     }
 }
 
-struct SaplingOutputRef<'a> {
-    output: &'a fluxd_primitives::transaction::OutputDescription,
+// Adapt the fixed Flux wire fields once per output, before trying the wallet's keys.
+struct SaplingOutput {
+    cmu: ExtractedNoteCommitment,
+    ephemeral_key: [u8; 32],
+    enc_ciphertext: NoteCiphertextBytes,
 }
 
-impl ShieldedOutput<SaplingDomain, ENC_CIPHERTEXT_SIZE> for SaplingOutputRef<'_> {
+impl SaplingOutput {
+    fn parse(output: &fluxd_primitives::transaction::OutputDescription) -> Option<Self> {
+        Some(Self {
+            cmu: Option::from(ExtractedNoteCommitment::from_bytes(&output.cm))?,
+            ephemeral_key: output.ephemeral_key,
+            enc_ciphertext: NoteBytesData(output.enc_ciphertext),
+        })
+    }
+}
+
+impl ShieldedOutput<SaplingDomain> for SaplingOutput {
     fn ephemeral_key(&self) -> EphemeralKeyBytes {
-        EphemeralKeyBytes(self.output.ephemeral_key)
+        EphemeralKeyBytes(self.ephemeral_key)
     }
 
-    fn cmstar_bytes(
-        &self,
-    ) -> <SaplingDomain as zcash_note_encryption::Domain>::ExtractedCommitmentBytes {
-        self.output.cm
+    fn cmstar(&self) -> &ExtractedNoteCommitment {
+        &self.cmu
     }
 
-    fn enc_ciphertext(&self) -> &[u8; ENC_CIPHERTEXT_SIZE] {
-        &self.output.enc_ciphertext
+    fn enc_ciphertext(&self) -> Option<&NoteCiphertextBytes> {
+        Some(&self.enc_ciphertext)
     }
+
+    fn enc_ciphertext_compact(&self) -> CompactNoteCiphertextBytes {
+        NoteBytesData(
+            *self
+                .enc_ciphertext
+                .0
+                .first_chunk()
+                .expect("Sapling ciphertext includes the compact prefix"),
+        )
+    }
+}
+
+pub(crate) fn decrypt_sapling_note(
+    ivk: &PreparedIncomingViewingKey,
+    output: &fluxd_primitives::transaction::OutputDescription,
+) -> Option<(sapling_crypto::Note, PaymentAddress, [u8; 512])> {
+    try_sapling_note_decryption(
+        ivk,
+        &SaplingOutput::parse(output)?,
+        Zip212Enforcement::GracePeriod,
+    )
 }
 
 fn scan_sapling_output(
     keys: &[SaplingScanKey],
-    output: &fluxd_primitives::transaction::OutputDescription,
+    output: &SaplingOutput,
     position: u64,
     height: i32,
 ) -> Option<SaplingNoteRecord> {
-    let output_ref = SaplingOutputRef { output };
     for key in keys {
         let Some((note, recipient, _memo)) =
-            try_sapling_note_decryption(&key.ivk, &output_ref, Zip212Enforcement::GracePeriod)
+            try_sapling_note_decryption(&key.ivk, output, Zip212Enforcement::GracePeriod)
         else {
             continue;
         };
@@ -8640,7 +8676,9 @@ mod tests {
         // 1. Downgrade v17 -> v16 (strip MAC + tamper sapling viewing key):
         //    BOTH fast passphrase change AND full DEK rotation MUST refuse.
         let mut t = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
-        let attacker_extsk = ExtendedSpendingKey::master(&[0x66u8; 32]).to_bytes();
+        let attacker_extsk = ExtendedSpendingKey::master(&[0x66u8; 32])
+            .expect("valid Sapling test seed")
+            .to_bytes();
         t.sapling_keys[0].extfvk = sapling_extfvk_from_extsk(&attacker_extsk).unwrap();
         let ct = t.encrypted_secrets.as_ref().unwrap().ciphertext.clone();
         t.header_mac = None;
@@ -8736,7 +8774,9 @@ mod tests {
         let mut w = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
         // Import an external Sapling key BEFORE generating a z-address: HD Sapling account 0
         // must still be derived and used as the primary z-address key.
-        let external_extsk = ExtendedSpendingKey::master(&[0x55u8; 32]).to_bytes();
+        let external_extsk = ExtendedSpendingKey::master(&[0x55u8; 32])
+            .expect("valid Sapling test seed")
+            .to_bytes();
         w.import_sapling_extsk(external_extsk).unwrap();
         let hd_z = w.generate_new_sapling_address_bytes().unwrap();
         let expected_hd_extsk = w.hd_seed.as_ref().unwrap().derive_sapling_extsk(0).unwrap();
@@ -8777,7 +8817,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut w = Wallet::load_or_create(&dir, Network::Regtest).unwrap();
         let expected_hd_extsk = w.hd_seed.as_ref().unwrap().derive_sapling_extsk(0).unwrap();
-        let external_extsk = ExtendedSpendingKey::master(&[0x77u8; 32]).to_bytes();
+        let external_extsk = ExtendedSpendingKey::master(&[0x77u8; 32])
+            .expect("valid Sapling test seed")
+            .to_bytes();
         w.import_sapling_extsk(external_extsk).unwrap();
         w.confirm_hd_seed_backup().unwrap();
         w.encryptwallet("strong-n3-passphrase-1").unwrap();
@@ -8953,7 +8995,9 @@ mod tests {
         w.encryptwallet("strong-r2-passphrase-1").unwrap();
         w.walletpassphrase("strong-r2-passphrase-1", 600).unwrap();
         let hd_extsk = w.hd_seed.as_ref().unwrap().derive_sapling_extsk(0).unwrap();
-        let imported_extsk = ExtendedSpendingKey::master(&[0x55u8; 32]).to_bytes();
+        let imported_extsk = ExtendedSpendingKey::master(&[0x55u8; 32])
+            .expect("valid Sapling test seed")
+            .to_bytes();
         assert!(w.import_sapling_extsk(imported_extsk).unwrap());
         w.walletlock().unwrap();
         let locked_z = w.generate_new_sapling_address_bytes().unwrap();

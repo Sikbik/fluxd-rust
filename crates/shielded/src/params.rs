@@ -4,9 +4,9 @@ use std::io::Write;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use bellman::groth16::{prepare_verifying_key, PreparedVerifyingKey, VerifyingKey};
 use bls12_381::Bls12;
 use fluxd_consensus::params::Network;
+use groth16::{prepare_verifying_key, PreparedVerifyingKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::{ShieldedError, ShieldedParams};

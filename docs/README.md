@@ -13,7 +13,7 @@
 - [`OPERATIONS.md`](OPERATIONS.md) covers the systemd service, snapshots and maintenance.
 - [Container setup](CONTAINERS.md) describes storage, local RPC, health checks and image pins.
 - [Release parity](RELEASE_PARITY.md) explains the offline C++ comparison, validator, wallet restore and proving checks.
-- [Dependency maintenance](DEPENDENCY_MAINTENANCE.md) lists tracked exceptions and their removal conditions.
+- [Dependency maintenance](DEPENDENCY_MAINTENANCE.md) records the lockfile update and compatibility checks for future upgrades.
 - [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) covers common sync, networking, and operational issues.
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) covers branching workflow (`development` → `main`), verification, and consensus guidelines.
 - [`CHANGELOG.md`](CHANGELOG.md) covers `VERSION` and `CHANGELOG.md` release versioning rules and commands.
