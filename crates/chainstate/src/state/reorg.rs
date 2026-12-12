@@ -17,8 +17,26 @@ impl<S: KeyValueStore> ChainState<S> {
         assert!(self.header_rewind_notify.set(Box::new(notify)).is_ok());
     }
 
-    pub fn invalidate_header_downloads(&self) {
-        self.header_rewind_gen.fetch_add(1, AtomicOrdering::Release);
+    /// A queued batch can lose its parent between two unlocked reads.
+    /// Never reset a new download generation for a stale batch's error.
+    pub fn reject_header_download(&self, generation: u64) -> bool {
+        if self
+            .header_rewind_gen
+            .compare_exchange(
+                generation,
+                generation.wrapping_add(1),
+                AtomicOrdering::Release,
+                AtomicOrdering::Relaxed,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        self.wake_header_downloads();
+        true
+    }
+
+    fn wake_header_downloads(&self) {
         if let Some(notify) = self.header_rewind_notify.get() {
             notify();
         }
@@ -27,7 +45,8 @@ impl<S: KeyValueStore> ChainState<S> {
     pub(super) fn commit_header_rewind(&self, batch: WriteBatch) -> Result<(), ChainStateError> {
         let result = self.commit_batch(batch);
         // A write can be visible even if a later persistence step failed.
-        self.invalidate_header_downloads();
+        self.header_rewind_gen.fetch_add(1, AtomicOrdering::Release);
+        self.wake_header_downloads();
         result
     }
 

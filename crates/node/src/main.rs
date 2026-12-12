@@ -9075,12 +9075,12 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
                 None => break,
             },
         };
+        if generation != chainstate.header_rewind_generation() || headers.is_empty() {
+            continue;
+        }
         if generation != pending_generation {
             pending.clear();
             pending_generation = generation;
-        }
-        if generation != chainstate.header_rewind_generation() || headers.is_empty() {
-            continue;
         }
         // Coalesce contiguous queued header batches (up to 8x = 16,000 compact headers or
         // 1,280 full headers) into a single WriteBatch and parallel PoW sweep.
@@ -9119,21 +9119,7 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
                 header_verify_workers,
                 &header_metrics,
                 headers,
-            )
-        });
-        if let Err(err) = commit_res {
-            if err.contains("write lock poisoned") {
-                return Err(err);
-            }
-            log_warn!("header commit rejected peer batch (continuing): {err}");
-            pending.clear();
-            lookahead = None;
-            refresh_header_cursor(chainstate.as_ref(), &header_cursor)?;
-            chainstate.invalidate_header_downloads();
-            header_notify.notify_waiters();
-            continue;
-        }
-        let drain_res = run_blocking_inline(|| {
+            )?;
             drain_ready_header_batches(
                 chainstate.as_ref(),
                 params.as_ref(),
@@ -9145,16 +9131,19 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
                 &header_metrics,
             )
         });
-        if let Err(err) = drain_res {
+        if let Err(err) = commit_res {
             if err.contains("write lock poisoned") {
                 return Err(err);
             }
-            log_warn!("header drain rejected peer batch (continuing): {err}");
-            pending.clear();
-            lookahead = None;
+            // Keep lookahead. A reply from this generation will fail the
+            // check at the top of the loop, a newer one remains usable.
+            if chainstate.reject_header_download(generation) {
+                log_warn!("header commit rejected peer batch (continuing): {err}");
+                pending.clear();
+            }
             refresh_header_cursor(chainstate.as_ref(), &header_cursor)?;
-            chainstate.invalidate_header_downloads();
             header_notify.notify_waiters();
+            continue;
         }
         if let Err(err) = refresh_header_cursor(chainstate.as_ref(), &header_cursor) {
             log_warn!("header cursor refresh failed (continuing): {err}");

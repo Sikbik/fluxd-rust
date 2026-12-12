@@ -164,6 +164,30 @@ fn paused_trial_header_limits_use_the_original_height_in_both_directions() {
     ));
 }
 
+#[test]
+fn stale_header_rejection_cannot_cancel_a_new_download() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = Fixture::new();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    f.cs.on_header_rewind({
+        let wakes = wakes.clone();
+        move || {
+            wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let generation = f.cs.header_rewind_generation();
+    let first = f.side(f.fork, Vec::new(), false);
+    f.cs.reject_indexed_block(&first.header.hash()).unwrap();
+    let current = f.cs.header_rewind_generation();
+    assert_eq!(current, generation + 1);
+    assert!(!f.cs.reject_header_download(generation));
+    assert_eq!(f.cs.header_rewind_generation(), current);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(f.cs.reject_header_download(current));
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+}
+
 #[tokio::test]
 async fn full_header_window_wakes_on_rejection_and_discards_queued_downloads() {
     use crate::{
