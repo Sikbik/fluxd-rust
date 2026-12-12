@@ -125,6 +125,14 @@ fn prepared_and_mutable_connections_publish_identical_shielded_state() {
             block.header.final_sapling_root
         );
         let stored = ShieldedTreesCache::load(prepared.store()).unwrap();
+        assert_eq!(
+            sprout_tree_to_bytes(&prepared.shielded_cache_sprout_tree().unwrap()).unwrap(),
+            stored.sprout_bytes
+        );
+        assert_eq!(
+            sapling_tree_to_bytes(&prepared.shielded_cache_sapling_tree().unwrap()).unwrap(),
+            stored.sapling_bytes
+        );
         assert_eq!(stored.sprout_root, prepared.current_sprout_root().unwrap());
         assert_eq!(stored.sapling_root, prepared.sapling_root().unwrap());
         assert_eq!(
@@ -136,6 +144,28 @@ fn prepared_and_mutable_connections_publish_identical_shielded_state() {
             Some(Vec::new())
         );
     }
+}
+
+#[test]
+fn shielded_proposal_does_not_publish_either_tree() {
+    let (_, params, blocks, flags, _dir) = build_shielded_regtest_chain();
+    let (_data, state) = at_genesis(&params, &blocks, &flags);
+    let before = state.shielded_cache_snapshot().unwrap();
+    let stored = state.store().scan_prefix(Column::Meta, &[]).unwrap();
+    let candidate = Candidate::new(&blocks[1], 1, &flags, &params);
+    state
+        .validate_block_proposal(candidate.block, 1, &params, &flags, Some(&candidate.bytes))
+        .unwrap();
+    assert_eq!(state.shielded_cache_snapshot().unwrap(), before);
+    assert_eq!(state.store().scan_prefix(Column::Meta, &[]).unwrap(), stored);
+    assert_eq!(
+        sprout_tree_to_bytes(&state.shielded_cache_sprout_tree().unwrap()).unwrap(),
+        before.1
+    );
+    assert_eq!(
+        sapling_tree_to_bytes(&state.shielded_cache_sapling_tree().unwrap()).unwrap(),
+        before.3
+    );
 }
 
 #[test]
