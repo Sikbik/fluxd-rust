@@ -1,4 +1,6 @@
-use super::tests::legacy_vaults::{legacy_hash_vault, recover_different_seed};
+use super::tests::legacy_vaults::{
+    fund_incoming_seed_without_index, legacy_hash_vault, recover_different_seed,
+};
 use super::*;
 use crate::pq_vault::PqVaultStore;
 use crate::tests::{build_coinbase_tx, connect_regtest_block};
@@ -96,6 +98,9 @@ fn enabling_explorer_on_standard_history_refuses_incomplete_indexes_and_guards_f
         )
     };
     assert_eq!(owned().unwrap(), funded);
+    // Exercise the replacement guard with a real match in the unindexed
+    // UTXO set. An empty scan now returns before it could change the seed.
+    fund_incoming_seed_without_index(&chain, params.network);
     let replace = || recover_different_seed(&chain, &mempool, &wallet, params.network);
     assert!(replace().unwrap_err().contains("vaults still hold"));
     assert!(fs::read(&vault_path).unwrap() == before);
