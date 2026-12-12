@@ -7,6 +7,7 @@ mod managed_nodes;
 mod navigation;
 mod overview;
 mod telemetry;
+mod timelocks;
 mod vault_refresh;
 mod vaults;
 mod wallet_home;
@@ -2074,6 +2075,9 @@ enum UiButtonAction {
     HdRestorePickSuggestion(u8),
     WalletOpenBackupFile,
     ToggleLegacyVaults,
+    TimelockOpen(timelocks::Action),
+    TimelockConfirm,
+    TimelockBack,
     PqSelectTimelockVault(usize),
     /// Index into `TuiState::wallet_utxos`.
     WalletSelectUtxo(usize),
@@ -2516,6 +2520,7 @@ enum InputKind {
     SeedWord,
     Passphrase,
     PrivateKey,
+    FilePath,
     Hex,
     Confirm,
 }
@@ -2533,6 +2538,7 @@ impl InputKind {
             InputKind::SeedWord => 12,
             InputKind::Passphrase => 256,
             InputKind::PrivateKey => 320,
+            InputKind::FilePath => 4096,
             InputKind::Hex => 200_000,
             InputKind::Confirm => 255,
         }
@@ -2545,6 +2551,10 @@ impl InputKind {
             InputKind::Seed => ch.is_ascii_alphanumeric() || ch == ' ',
             InputKind::SeedWord => ch.is_ascii_alphabetic(),
             InputKind::Passphrase => !ch.is_control(),
+            InputKind::FilePath => {
+                !crate::p2p::is_unsafe_terminal_char(ch)
+                    && (!current.is_empty() || ch == '/' || cfg!(windows))
+            }
             InputKind::PrivateKey => ch.is_ascii_alphanumeric() || ch == '-',
             InputKind::Hex => ch.is_ascii_hexdigit(),
             InputKind::Command
@@ -2563,6 +2573,7 @@ impl InputKind {
                 | InputKind::Search
                 | InputKind::Label
                 | InputKind::Memo
+                | InputKind::FilePath
                 | InputKind::Seed
                 | InputKind::Passphrase
         )
@@ -2838,6 +2849,9 @@ fn execute_ui_click(
             state.wallet_status = None;
         }
         UiButtonAction::ToggleLegacyVaults => state.toggle_legacy_vaults(),
+        UiButtonAction::TimelockOpen(action) => timelocks::open(state, wallet_ops, action),
+        UiButtonAction::TimelockConfirm => timelocks::confirm(state, wallet_ops),
+        UiButtonAction::TimelockBack => timelocks::back(state),
         UiButtonAction::PqSelectTimelockVault(index) => {
             if let Some(row) = state.pq_timelock_snapshot.rows.get(index) {
                 state.pq_timelock_selected = index;
@@ -3412,7 +3426,12 @@ fn run_command(
             match state.wallet_mode {
                 WalletMode::Standard => open_send_modal(state),
                 WalletMode::SspMultisig => tui_ssp_open_send_modal(state),
-                WalletMode::Timelock => tui_pq_open_sweep_modal(state),
+                WalletMode::Timelock if state.showing_legacy_vaults() => {
+                    tui_pq_open_sweep_modal(state)
+                }
+                WalletMode::Timelock => {
+                    timelocks::open(state, wallet_ops, timelocks::Action::Spend)
+                }
                 WalletMode::FluxNodes => {
                     state.set_wallet_mode(WalletMode::Standard);
                     open_send_modal(state);
@@ -3480,6 +3499,7 @@ fn modal_submit(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOps<'_>
                 "Review the sweep, then press y to broadcast or Esc to go back",
             ),
         },
+        Some(WalletModal::Timelock) => timelocks::review(state, wallet_ops),
         Some(WalletModal::PqRecover) => submit_pq_recover(state, wallet_ops),
         Some(WalletModal::ImportWatch) => submit_import_watch(state, wallet_ops),
         Some(WalletModal::ImportKey) => submit_import_key(state, wallet_ops),
@@ -3549,6 +3569,7 @@ fn modal_toggle_option(state: &mut TuiState) {
                 );
             }
         }
+        Some(WalletModal::Timelock) => timelocks::toggle(state),
         Some(WalletModal::PqSweep) if state.pq_sweep_form.stage == PqSweepStage::Edit => {
             let max = state.pq_sweep_form.max_sweep_zat();
             state.pq_sweep_form.amount = crate::format_amount(max as i128);
@@ -3645,6 +3666,7 @@ fn modal_focus_field(state: &mut TuiState, index: u8) {
         Some(WalletModal::SspSend) => {
             state.wallet_send_form.focus = send_field;
         }
+        Some(WalletModal::Timelock) => timelocks::focus(state, index),
         Some(WalletModal::PqSweep) => {
             if state.pq_sweep_form.stage == PqSweepStage::Edit {
                 state.pq_sweep_form.focus = send_field;
@@ -7269,6 +7291,7 @@ enum WalletModal {
     SspSend,
     SspSeed,
     PqSweep,
+    Timelock,
     PqSeed,
     PqRecover,
     ImportWatch,
@@ -9073,6 +9096,7 @@ struct TuiState {
     ssp_pairing_qr_revealed: bool,
     /// Recovery-only view for wallets with old Hash Vault records.
     legacy_vaults_open: bool,
+    timelock_form: Option<timelocks::Form>,
     pq_timelock_snapshot: crate::tui_features::TimelockSnapshot,
     pq_timelock_selected: usize,
     /// Consensus VM transaction dry-run simulator modal input and latest report.
@@ -9253,6 +9277,7 @@ impl TuiState {
             privacy_mode: false,
             ssp_pairing_qr_revealed: false,
             legacy_vaults_open: false,
+            timelock_form: None,
             pq_timelock_snapshot: crate::tui_features::TimelockSnapshot::default(),
             pq_timelock_selected: 0,
             tx_sim_hex_input: String::new(),
@@ -9313,6 +9338,7 @@ impl TuiState {
                     (InputKind::Amount, &mut self.wallet_send_form.amount)
                 }
             }),
+            Layer::Wallet(WalletModal::Timelock) => self.timelock_form.as_mut()?.focused_input(),
             Layer::Wallet(WalletModal::PqSweep) => {
                 if self.pq_sweep_form.stage != PqSweepStage::Edit {
                     return None;
@@ -9441,6 +9467,11 @@ impl TuiState {
                 self.ssp_align_confirm = false;
                 self.wallet_modal = None;
             }
+            Layer::Wallet(WalletModal::Timelock) => {
+                self.timelock_form = None;
+                self.wallet_modal = None;
+                self.wallet_status = None;
+            }
             Layer::Wallet(WalletModal::PqRecover) => {
                 self.clear_pq_recover_seed_input();
                 self.wallet_modal = None;
@@ -9555,6 +9586,7 @@ impl TuiState {
         self.privacy_mode = enabled;
         self.fusion_review = None;
         if enabled {
+            timelocks::close(self);
             address_details::close(self);
             self.toasts.clear();
             self.onion_revealed = false;
@@ -10012,6 +10044,7 @@ impl TuiState {
         self.screen = screen;
         self.logs_search_active = false;
         if leaving_wallet {
+            timelocks::close(self);
             address_details::close(self);
             self.managed_nodes_origin = None;
             self.drop_unsealed_pq_vault();
@@ -10037,6 +10070,7 @@ impl TuiState {
     }
 
     fn set_wallet_mode(&mut self, mode: WalletMode) {
+        timelocks::close(self);
         address_details::close(self);
         let leaving_pq = self.wallet_mode == WalletMode::Timelock && mode != WalletMode::Timelock;
         self.legacy_vaults_open = false;
@@ -10483,6 +10517,7 @@ impl TuiState {
         let now = unix_seconds();
         let locked = wallet_encrypted == Some(true) && wallet_unlocked_until.unwrap_or(0) <= now;
         if locked {
+            timelocks::close(self);
             if self.hd_seed_revealed || !self.hd_seed_words.is_empty() {
                 self.clear_hd_seed_reveal();
             }
@@ -11056,6 +11091,10 @@ fn dispatch_event(
             outcome.quit = handle_key(key, state, shutdown_tx, wallet_ops)?;
             state.sync_status_toasts();
         }
+        Event::FocusLost if state.wallet_modal == Some(WalletModal::Timelock) => {
+            timelocks::back(state);
+            outcome.redraw = true;
+        }
         Event::FocusLost if state.address_details.is_some() => {
             address_details::focus_lost(state);
             outcome.redraw = true;
@@ -11091,6 +11130,7 @@ fn dispatch_event(
         }
         Event::Resize(_, _) => {
             outcome.redraw = true;
+            timelocks::invalidate_review(state);
             if let Some(dialog) = state.address_details.as_mut() {
                 dialog.resized();
             }
@@ -11236,6 +11276,7 @@ pub fn run_tui(
     // Restore terminal input and the main screen before joining any final reads.
     let mut wallet_refresh = wallet_refresh::WalletRefresh::default();
     let mut vault_refresh = vault_refresh::VaultRefresh::default();
+    let mut sweep_reader = timelocks::SweepReader::default();
     let _guard = TerminalGuard::enter()?;
     let term_backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(term_backend).map_err(|err| err.to_string())?;
@@ -11491,6 +11532,7 @@ pub fn run_tui(
         if let Some(runtime) = runtime.as_ref() {
             needs_redraw |= wallet_refresh.poll(&mut state, &runtime.chainstate, &runtime.wallet);
             needs_redraw |= vault_refresh.poll(&mut state);
+            needs_redraw |= sweep_reader.poll(&mut state, runtime, &chain_params);
         }
         if matches!(state.screen, Screen::Wallet)
             && (state.wallet_force_refresh || now >= next_wallet_refresh)
@@ -12116,6 +12158,9 @@ fn edit_focused_input(key: KeyEvent, state: &mut TuiState) -> bool {
 /// field. With no field focused it is dropped; pasted text is never replayed as hotkeys.
 fn handle_paste(text: &str, state: &mut TuiState) -> bool {
     let layer = state.layer();
+    if layer == Layer::Wallet(WalletModal::Timelock) {
+        return timelocks::paste(state, text);
+    }
     if layer == Layer::Wallet(WalletModal::HdRestore) && state.hd_restore_form.is_word_focus() {
         let inserted = state.hd_restore_form.paste_words(text);
         if inserted > 0 {
@@ -12228,6 +12273,10 @@ fn handle_wallet_modal_key(
     state: &mut TuiState,
     wallet_ops: Option<&InProcessWalletOps<'_>>,
 ) {
+    if modal == WalletModal::Timelock {
+        timelocks::handle_key(key, state, wallet_ops);
+        return;
+    }
     if modal == WalletModal::AddressDetails {
         address_details::handle_key(key, state, wallet_ops);
         return;
@@ -12991,6 +13040,16 @@ fn handle_base_key(
                 fluxnode_start::open(state, true);
             }
         }
+        KeyCode::Char(k @ ('I' | 'C' | 'r'))
+            if on_wallet && state.wallet_mode == WalletMode::Timelock =>
+        {
+            let action = match k {
+                'I' => timelocks::Action::Inheritance,
+                'C' => timelocks::Action::Clawback,
+                _ => timelocks::Action::Import,
+            };
+            timelocks::open(state, wallet_ops, action);
+        }
         KeyCode::Char('C') => {
             if on_wallet
                 && state.wallet_mode == WalletMode::Standard
@@ -13151,7 +13210,12 @@ fn handle_base_key(
                     }
                     WalletMode::Standard => open_send_modal(state),
                     WalletMode::SspMultisig => tui_ssp_open_send_modal(state),
-                    WalletMode::Timelock => tui_pq_open_sweep_modal(state),
+                    WalletMode::Timelock if state.showing_legacy_vaults() => {
+                        tui_pq_open_sweep_modal(state)
+                    }
+                    WalletMode::Timelock => {
+                        timelocks::open(state, wallet_ops, timelocks::Action::Spend)
+                    }
                     WalletMode::FluxNodes => {}
                 }
             }
@@ -13736,6 +13800,7 @@ fn draw_frame(
     state.frame_size = (area.width, area.height);
     state.pq_sweep_review_visible = false;
     state.fusion_review = None;
+    timelocks::invalidate_review(state);
     state.clear_buttons();
     frame.render_widget(Clear, area);
     frame.render_widget(Block::default().style(style_base()), area);
@@ -13811,6 +13876,7 @@ fn draw_frame(
         Layer::Wallet(WalletModal::Send) => draw_wallet_send_modal(frame, state),
         Layer::Wallet(WalletModal::SspSend) => draw_wallet_ssp_send_modal(frame, state),
         Layer::Wallet(WalletModal::SspSeed) => draw_wallet_ssp_seed_modal(frame, state),
+        Layer::Wallet(WalletModal::Timelock) => timelocks::draw(frame, state),
         Layer::Wallet(WalletModal::PqSweep) => draw_wallet_pq_sweep_modal(frame, state),
         Layer::Wallet(WalletModal::PqSeed) => draw_wallet_pq_seed_modal(frame, state),
         Layer::Wallet(WalletModal::PqRecover) => draw_wallet_pq_recover_modal(frame, state),
@@ -14217,6 +14283,8 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("K", "Import key"),
             ("B  W  R", "Seed, backup, restore"),
             ("E  L", "Encrypt, unlock, lock"),
+            ("I  C", "Inheritance / clawback"),
+            ("r  x", "Import kit / spend"),
             ("r  k", "SSP relay / QR step"),
             ("v", "Show/hide pairing QR"),
             ("/timelock", "Timelocked vaults"),
@@ -20680,15 +20748,13 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
                 Line::raw(""),
                 Line::from(Span::styled("Inheritance", style_violet())),
                 muted_line("The owner can spend now. The heir can spend after the lock expires."),
-                muted_line("fluxd-rust pq inheritance-new --locktime <height-or-unix>"),
+                muted_line("Press I to choose a future block height or Unix time."),
                 Line::raw(""),
                 Line::from(Span::styled("Clawback", style_violet())),
                 muted_line("The emergency key can spend now. The hot key must wait."),
-                muted_line(
-                    "fluxd-rust pq clawback-new --delay-blocks <n> --emergency-pubkey <hex>",
-                ),
+                muted_line("Press C to set a delay and enter an offline emergency public key."),
                 Line::raw(""),
-                muted_line("Use importpqtimelockvault to restore a recovery kit."),
+                muted_line("Press r to watch an existing vault from a recovery kit."),
             ],
             style_panel(),
         );
@@ -20863,12 +20929,19 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
                     ),
                 ],
             ));
-            let spend_cmd = crate::tui_features::safe_timelock_spend_hint(sel);
+            let spend_cmd = match sel.kind {
+                crate::pq_timelock::PqTimelockVaultKind::Inheritance => {
+                    "x Spend · Choose owner or heir"
+                }
+                crate::pq_timelock::PqTimelockVaultKind::Clawback => {
+                    "x Spend · Choose hot or emergency"
+                }
+            };
             dlines.push(kv_line(
                 "Spend",
                 8,
                 vec![Span::styled(
-                    shorten(&spend_cmd, w.saturating_sub(8)),
+                    shorten(spend_cmd, w.saturating_sub(8)),
                     style_faint(),
                 )],
             ));
@@ -25145,6 +25218,7 @@ mod tests {
     mod fusion_addresses;
     mod layout;
     mod managed_delegates;
+    mod timelocks;
     mod vault_access;
     mod wallet_loading;
     use super::*;
@@ -29583,7 +29657,7 @@ mod tests {
         assert!(frame_first.contains("INHERIT"));
         assert!(frame_first.contains("CLAWBACK"));
         assert!(frame_first.contains("ALARM!"));
-        assert!(frame_first.contains("--privkey-file"));
+        assert!(frame_first.contains("x Spend") && frame_first.contains("owner or heir"));
         assert!(!frame_first.contains("--privkey-wif"));
         assert_eq!(
             h.state.active_wallet_qr_payload().map(|(_, a)| a),
