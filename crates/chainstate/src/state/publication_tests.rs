@@ -22,6 +22,7 @@ enum Fault {
 #[derive(Default)]
 struct TestStore {
     inner: MemoryStore,
+    height_reads: std::sync::atomic::AtomicUsize,
     pause: Mutex<Option<(Pause, Sender<()>, Receiver<()>)>>,
     fault: Mutex<Option<Fault>>,
 }
@@ -62,6 +63,10 @@ impl TestStore {
 
 impl KeyValueStore for TestStore {
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if column == Column::HeightIndex {
+            self.height_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let value = self.inner.get(column, key)?;
         self.checkpoint(Pause::Read(column));
         Ok(value)
@@ -700,5 +705,74 @@ fn concurrent_publications_cannot_starve_cold_loads_or_aggregate_rebuilds() {
     assert_eq!(
         cs.store().get(Column::Meta, b"rebuild_test").unwrap(),
         Some(3u32.to_le_bytes().to_vec())
+    );
+}
+
+#[test]
+fn sparse_undo_rollover_visits_live_pointers_instead_of_two_million_heights() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let first = cs.undo.append(&[1u8; 100]).unwrap();
+    let second = cs.undo.append(&vec![2u8; 999_950]).unwrap();
+    assert_eq!(first.file_id, 0);
+    assert_eq!(second.file_id, 1);
+    let mut batch = WriteBatch::new();
+    let info = FlatFileInfo {
+        blocks: 2,
+        height_first: 0,
+        height_last: 2_061_294,
+        ..Default::default()
+    };
+    batch.put(Column::Meta, undo_file_info_key(0).to_vec(), info.encode());
+    batch.put(
+        Column::Meta,
+        META_UNDO_FILES_LAST_FILE_KEY,
+        1u32.to_le_bytes().to_vec(),
+    );
+    for (hash, loc) in [([1; 32], first), ([2; 32], second)] {
+        batch.put(Column::BlockUndo, hash, loc.encode());
+        let entry = BlockIndexEntry {
+            block: first,
+            undo: Some(loc),
+            tx_count: 1,
+            status: STATUS_HAVE_UNDO | STATUS_HAVE_DATA,
+        };
+        batch.put(Column::BlockIndex, hash, entry.encode());
+    }
+    batch.put(Column::BlockUndo, [3; 32], vec![3; 64]);
+    cs.commit_batch(batch).unwrap();
+    cs.prune_flatfiles_kind(FlatFileKind::Undo, 2_061_293)
+        .unwrap();
+    assert!(cs.has_block_undo(&[1; 32]).unwrap());
+    *cs.store().fault.lock().unwrap() = Some(Fault::Scan);
+    assert!(cs
+        .prune_flatfiles_kind(FlatFileKind::Undo, 2_061_294)
+        .is_err());
+    assert!(cs.has_block_undo(&[1; 32]).unwrap());
+    assert!(cs
+        .meta_u32_le(META_UNDO_FILES_PRUNED_FILE_KEY)
+        .unwrap()
+        .is_none());
+    cs.prune_flatfiles_kind(FlatFileKind::Undo, 2_061_294)
+        .unwrap();
+    assert_eq!(
+        cs.store()
+            .height_reads
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        cs.meta_u32_le(META_UNDO_FILES_PRUNED_FILE_KEY).unwrap(),
+        Some(1)
+    );
+    assert_eq!(cs.undo.file_len(0).unwrap(), None);
+    assert!(!cs.has_block_undo(&[1; 32]).unwrap());
+    let retired = cs.block_index_entry(&[1; 32]).unwrap().unwrap();
+    assert!(retired.undo.is_none());
+    assert_eq!(retired.status, STATUS_HAVE_DATA);
+    assert!(cs.has_block_undo(&[2; 32]).unwrap());
+    assert!(cs.has_block_undo(&[3; 32]).unwrap());
+    assert_eq!(
+        cs.block_index_entry(&[2; 32]).unwrap().unwrap().undo,
+        Some(second)
     );
 }

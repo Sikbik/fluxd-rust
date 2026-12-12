@@ -6048,6 +6048,49 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(())
     }
 
+    /// One undo file can span millions of heights. Old IBD releases skipped
+    /// writes, and the current overlay can keep undo inline. Expiry already
+    /// removes both pointers per block, so walk just the remaining undo rows,
+    /// including any left behind by a legacy change in the reorg window.
+    fn stage_expired_undo_files(
+        &self,
+        first: u32,
+        end: u32,
+        batch: &mut WriteBatch,
+    ) -> Result<(), ChainStateError> {
+        let mut expired = Vec::new();
+        self.store
+            .for_each_prefix(Column::BlockUndo, &[], &mut |key, value| {
+                if value.len() == 16 {
+                    let location = FileLocation::decode(value)
+                        .ok_or_else(|| StoreError::Backend("invalid undo location".to_string()))?;
+                    if (first..end).contains(&location.file_id) {
+                        let hash: Hash256 = key
+                            .try_into()
+                            .map_err(|_| StoreError::Backend("invalid undo key".to_string()))?;
+                        expired.push((hash, location));
+                    }
+                }
+                Ok(())
+            })?;
+        // Do not nest storage reads inside an overlay iterator. Both pointers
+        // are cleared in the same durable batch as the prune cursor.
+        for (hash, location) in expired {
+            if let Some(mut entry) = self.block_index_entry(&hash)? {
+                if entry.undo.is_some_and(|indexed| indexed != location) {
+                    return Err(ChainStateError::CorruptIndex(
+                        "undo location mismatch while pruning",
+                    ));
+                }
+                entry.undo = None;
+                entry.status &= !STATUS_HAVE_UNDO;
+                batch.put(Column::BlockIndex, hash, entry.encode());
+            }
+            batch.delete(Column::BlockUndo, hash);
+        }
+        Ok(())
+    }
+
     fn prune_flatfiles_kind(
         &self,
         kind: FlatFileKind,
@@ -6088,8 +6131,10 @@ impl<S: KeyValueStore> ChainState<S> {
                 break;
             }
 
-            // Clear BlockIndex availability bits before unlinking files on disk.
-            if info.height_first >= 0 && info.height_last >= info.height_first {
+            if matches!(kind, FlatFileKind::Blocks)
+                && info.height_first >= 0
+                && info.height_last >= info.height_first
+            {
                 for h in info.height_first..=info.height_last {
                     let Some(hash) = self.index.height_hash(h)? else {
                         continue;
@@ -6097,31 +6142,18 @@ impl<S: KeyValueStore> ChainState<S> {
                     let Some(mut entry) = self.block_index_entry(&hash)? else {
                         continue;
                     };
-                    match kind {
-                        FlatFileKind::Blocks => {
-                            if entry.block.file_id == next_file_id
-                                && (entry.status & STATUS_HAVE_DATA) != 0
-                            {
-                                // Legacy lite stores did not retain headers separately. Save
-                                // the verified header before removing its last local copy.
-                                if self.store.get(Column::BlockHeader, &hash)?.is_none() {
-                                    let bytes = self
-                                        .block_header_bytes(&hash)?
-                                        .ok_or(ChainStateError::MissingHeader)?;
-                                    batch.put(Column::BlockHeader, hash, bytes);
-                                }
-                                entry.status &= !STATUS_HAVE_DATA;
-                                batch.put(Column::BlockIndex, hash, entry.encode());
-                            }
+                    if entry.block.file_id == next_file_id && (entry.status & STATUS_HAVE_DATA) != 0
+                    {
+                        // Legacy lite stores did not retain headers separately. Save
+                        // the verified header before removing its last local copy.
+                        if self.store.get(Column::BlockHeader, &hash)?.is_none() {
+                            let bytes = self
+                                .block_header_bytes(&hash)?
+                                .ok_or(ChainStateError::MissingHeader)?;
+                            batch.put(Column::BlockHeader, hash, bytes);
                         }
-                        FlatFileKind::Undo => {
-                            if entry.undo.is_some_and(|loc| loc.file_id == next_file_id) {
-                                entry.undo = None;
-                                entry.status &= !STATUS_HAVE_UNDO;
-                                batch.put(Column::BlockIndex, hash, entry.encode());
-                                batch.delete(Column::BlockUndo, hash);
-                            }
-                        }
+                        entry.status &= !STATUS_HAVE_DATA;
+                        batch.put(Column::BlockIndex, hash, entry.encode());
                     }
                 }
             }
@@ -6137,6 +6169,10 @@ impl<S: KeyValueStore> ChainState<S> {
 
         if files_to_unlink.is_empty() {
             return Ok(());
+        }
+
+        if matches!(kind, FlatFileKind::Undo) {
+            self.stage_expired_undo_files(files_to_unlink[0], next_file_id, &mut batch)?;
         }
 
         // Flush and fsync active block/undo flatfiles BEFORE writing and syncing DB metadata so
