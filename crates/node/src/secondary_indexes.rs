@@ -48,7 +48,7 @@ pub(super) fn open_for_rebuild(
         // Fjall drops keyspaces during open. Flush the invalidation on a normal
         // open first, so a crash between any two drops cannot resurrect coverage.
         let store = Arc::new(open_store(config.backend, db_path, config, Vec::new())?);
-        ensure_db_schema_version(&store, config.node_mode)?;
+        let schema = ensure_db_schema_version(&store, config.node_mode)?;
         fluxd_chainstate::snapshot::check_snapshot_import_complete(store.as_ref())
             .map_err(|e| e.to_string())?;
         if store
@@ -62,7 +62,8 @@ pub(super) fn open_for_rebuild(
             return Err("Selective reindex requires complete block history from genesis. This database was imported from a snapshot.".into());
         }
         let chain = ChainIndex::new(Arc::clone(&store));
-        if let Some(tip) = chain.best_block().map_err(|e| e.to_string())? {
+        let tip = chain.best_block().map_err(|e| e.to_string())?;
+        if let Some(tip) = &tip {
             let tx = SecondaryIndex::Tx;
             if !selected.contains(&tx)
                 && selected
@@ -80,13 +81,21 @@ pub(super) fn open_for_rebuild(
                 &db_path.with_file_name("blocks"),
                 db_path,
             )?;
-            IndexCoverage::invalidate(store.as_ref(), &tip, selected).map_err(|e| e.to_string())?;
         } else if store
             .get(Column::Meta, b"best_block")
             .map_err(|e| e.to_string())?
             .is_some()
         {
             return Err("Cannot rebuild indexes without a valid active tip".into());
+        }
+        // Only fence downgrade after preflight, but before invalidating
+        // coverage or dropping any keyspace. An old binary cannot interpret
+        // the coverage marker if replay is interrupted.
+        if schema == crate::LEGACY_DB_SCHEMA_VERSION {
+            crate::upgrade_db_schema(&store)?;
+        }
+        if let Some(tip) = tip {
+            IndexCoverage::invalidate(store.as_ref(), &tip, selected).map_err(|e| e.to_string())?;
         }
     }
 

@@ -258,6 +258,7 @@ pub enum ChainStateError {
     MissingHeader,
     ValueOutOfRange,
     CorruptIndex(&'static str),
+    IndexUnavailable(SecondaryIndex),
     InvalidHeader(&'static str),
     /// A compact transport claim failed, independently of the full block.
     CompactSegmentMismatch,
@@ -273,6 +274,9 @@ impl std::fmt::Display for ChainStateError {
             ChainStateError::MissingHeader => write!(f, "missing header"),
             ChainStateError::ValueOutOfRange => write!(f, "value out of range"),
             ChainStateError::CorruptIndex(message) => write!(f, "{message}"),
+            ChainStateError::IndexUnavailable(index) => {
+                write!(f, "{} unavailable at active tip", index.name())
+            }
             ChainStateError::InvalidHeader(message) => write!(f, "{message}"),
             ChainStateError::CompactSegmentMismatch => {
                 write!(f, "compact header interval commitment mismatch")
@@ -331,6 +335,7 @@ impl ChainStateError {
             ChainStateError::CompactSegmentMismatch => BlockFailureClass::NonCommitted,
             ChainStateError::Store(_)
             | ChainStateError::FlatFile(_)
+            | ChainStateError::IndexUnavailable(_)
             | ChainStateError::CorruptIndex(_)
             | ChainStateError::MissingHeader => BlockFailureClass::LocalError,
             ChainStateError::Validation(ValidationError::Shielded(
@@ -5337,7 +5342,7 @@ impl<S: KeyValueStore> ChainState<S> {
             let previous = if height == 0 {
                 None
             } else {
-                self.block_logical_time(&block.header.prev_block)?
+                self.read_block_logical_time(&block.header.prev_block)?
             };
             if height > 0 && previous.is_none() {
                 indexes.remove(SecondaryIndex::Timestamp);
@@ -5373,7 +5378,7 @@ impl<S: KeyValueStore> ChainState<S> {
             let prev_filter_header = if height == 0 || block.header.prev_block == [0u8; 32] {
                 Some([0u8; 32])
             } else {
-                self.block_filter_header(&block.header.prev_block)?
+                self.read_block_filter_header(&block.header.prev_block)?
                     .map(|(_, header)| header)
             };
             if let Some(prev_header) = prev_filter_header {
@@ -5706,7 +5711,7 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         if indexes.contains(SecondaryIndex::Timestamp) {
-            if let Some(ts) = self.block_logical_time(hash)? {
+            if let Some(ts) = self.read_block_logical_time(hash)? {
                 let mut ts_key = Vec::with_capacity(36);
                 ts_key.extend_from_slice(&ts.to_be_bytes());
                 ts_key.extend_from_slice(hash);
@@ -5715,15 +5720,15 @@ impl<S: KeyValueStore> ChainState<S> {
             } else {
                 indexes.remove(SecondaryIndex::Timestamp);
             }
-            if self.block_logical_time(&entry.prev_hash)?.is_none() {
+            if self.read_block_logical_time(&entry.prev_hash)?.is_none() {
                 indexes.remove(SecondaryIndex::Timestamp);
             }
         }
         if indexes.contains(SecondaryIndex::BlockFilter) {
             batch.delete(Column::BlockFilter, hash);
             batch.delete(Column::BlockFilterHeader, hash);
-            if self.block_filter_header(hash)?.is_none()
-                || self.block_filter_header(&entry.prev_hash)?.is_none()
+            if self.read_block_filter_header(hash)?.is_none()
+                || self.read_block_filter_header(&entry.prev_hash)?.is_none()
             {
                 indexes.remove(SecondaryIndex::BlockFilter);
             }
@@ -6565,6 +6570,16 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn block_logical_time(&self, hash: &Hash256) -> Result<Option<u32>, ChainStateError> {
+        if !self.try_index_ready(SecondaryIndex::Timestamp)? {
+            return Ok(None);
+        }
+        self.read_block_logical_time(hash)
+    }
+
+    pub(crate) fn read_block_logical_time(
+        &self,
+        hash: &Hash256,
+    ) -> Result<Option<u32>, ChainStateError> {
         let bytes = match self.store.get(Column::BlockTimestamp, hash)? {
             Some(bytes) => bytes,
             None => return Ok(None),
@@ -6641,6 +6656,7 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn scan_timestamp_index(&self) -> Result<Vec<(u32, Hash256)>, ChainStateError> {
+        self.require_index(SecondaryIndex::Timestamp)?;
         let entries = self.store.scan_prefix(Column::TimestampIndex, &[])?;
         let mut out = Vec::with_capacity(entries.len());
         for (key, _) in entries {
@@ -6667,6 +6683,16 @@ impl<S: KeyValueStore> ChainState<S> {
     /// Reads the stored BIP 157/158 basic filter header record `(filter_hash, filter_header)`
     /// for `block_hash` without loading the filter body.
     pub fn block_filter_header(
+        &self,
+        block_hash: &Hash256,
+    ) -> Result<Option<(Hash256, Hash256)>, ChainStateError> {
+        if !self.try_index_ready(SecondaryIndex::BlockFilter)? {
+            return Ok(None);
+        }
+        self.read_block_filter_header(block_hash)
+    }
+
+    pub(crate) fn read_block_filter_header(
         &self,
         block_hash: &Hash256,
     ) -> Result<Option<(Hash256, Hash256)>, ChainStateError> {
@@ -6969,6 +6995,7 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         script_pubkey: &[u8],
     ) -> Result<Vec<OutPoint>, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         Ok(self.address_index.scan(script_pubkey)?)
     }
 
@@ -6976,6 +7003,7 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         script_hash: &Hash256,
     ) -> Result<Vec<OutPoint>, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         Ok(self.address_index.scan_by_script_hash(script_hash)?)
     }
 
@@ -6984,6 +7012,7 @@ impl<S: KeyValueStore> ChainState<S> {
         script_hash: &Hash256,
         visitor: &mut dyn FnMut(OutPoint) -> Result<(), StoreError>,
     ) -> Result<(), ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         self.address_index
             .for_each_by_script_hash(script_hash, visitor)?;
         Ok(())
@@ -7023,6 +7052,7 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         script_pubkey: &[u8],
     ) -> Result<Vec<crate::address_deltas::AddressDeltaEntry>, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         Ok(self.address_deltas.scan(script_pubkey)?)
     }
 
@@ -7030,6 +7060,7 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         script_hash: &Hash256,
     ) -> Result<Vec<crate::address_deltas::AddressDeltaEntry>, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         Ok(self.address_deltas.scan_by_script_hash(script_hash)?)
     }
 
@@ -7042,6 +7073,7 @@ impl<S: KeyValueStore> ChainState<S> {
         index: u32,
         spending: bool,
     ) -> Result<Option<i64>, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         let key = crate::address_deltas::address_delta_key(
             script_hash,
             height,
@@ -7067,6 +7099,7 @@ impl<S: KeyValueStore> ChainState<S> {
         script_hash: &Hash256,
         outpoint: &OutPoint,
     ) -> Result<bool, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         let key =
             crate::address_index::address_outpoint_key_with_script_hash(script_hash, outpoint);
         Ok(self.store.get(Column::AddressOutpoint, &key)?.is_some())
@@ -7077,6 +7110,7 @@ impl<S: KeyValueStore> ChainState<S> {
         script_pubkey: &[u8],
         visitor: &mut dyn FnMut(crate::address_deltas::AddressDeltaEntry) -> Result<(), StoreError>,
     ) -> Result<(), ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         self.address_deltas.for_each(script_pubkey, visitor)?;
         Ok(())
     }
@@ -7086,6 +7120,7 @@ impl<S: KeyValueStore> ChainState<S> {
         script_hash: &Hash256,
         visitor: &mut dyn FnMut(crate::address_deltas::AddressDeltaEntry) -> Result<(), StoreError>,
     ) -> Result<(), ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         self.address_deltas
             .for_each_by_script_hash(script_hash, visitor)?;
         Ok(())

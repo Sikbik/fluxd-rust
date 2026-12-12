@@ -199,6 +199,12 @@ fn fjall_reset_is_durable_before_replay_and_preserves_unselected_coverage() {
         full.store()
             .put(Column::AddressOutpoint, b"old", b"")
             .unwrap();
+        crate::set_meta_u32(
+            full.store(),
+            crate::DB_SCHEMA_VERSION_KEY,
+            crate::LEGACY_DB_SCHEMA_VERSION,
+        )
+        .unwrap();
         full.sync().unwrap();
     }
     // A pruned directory cannot be replayed. Preserve the complete indexes.
@@ -211,6 +217,10 @@ fn fjall_reset_is_durable_before_replay_and_preserves_unselected_coverage() {
     std::fs::remove_file(pruned).unwrap();
     {
         let store = open_for_rebuild(&config, &db, &[]).unwrap();
+        assert_eq!(
+            ensure_db_schema_version(&store, config.node_mode).unwrap(),
+            crate::LEGACY_DB_SCHEMA_VERSION
+        );
         let full = chain(Arc::new(store), &blocks, explorer());
         assert_all(&full, true);
         assert!(full
@@ -223,6 +233,10 @@ fn fjall_reset_is_durable_before_replay_and_preserves_unselected_coverage() {
     drop(open_for_rebuild(&config, &db, &selected).unwrap());
     {
         let store = open_for_rebuild(&config, &db, &[]).unwrap();
+        assert_eq!(
+            ensure_db_schema_version(&store, config.node_mode).unwrap(),
+            crate::DB_SCHEMA_VERSION
+        );
         let full = chain(Arc::new(store), &blocks, explorer());
         for index in SecondaryIndex::ALL {
             assert_eq!(
@@ -235,7 +249,16 @@ fn fjall_reset_is_durable_before_replay_and_preserves_unselected_coverage() {
             .store()
             .has_prefix(Column::AddressOutpoint, &[])
             .unwrap());
-        assert!(full.scan_timestamp_index().unwrap().is_empty());
+        assert!(!full
+            .store()
+            .has_prefix(Column::TimestampIndex, &[])
+            .unwrap());
+        assert!(matches!(
+            full.scan_timestamp_index(),
+            Err(fluxd_chainstate::state::ChainStateError::IndexUnavailable(
+                SecondaryIndex::Timestamp
+            ))
+        ));
         let lock = Mutex::new(());
         rebuild_addressindex(&full, &lock).unwrap();
         rebuild_timestamps(&full, &lock).unwrap();
@@ -290,7 +313,13 @@ fn advertised_filter_service_follows_coverage_and_snapshot_restrictions() {
         .store()
         .put(Column::HeightIndex, &key, &tip.hash)
         .unwrap();
-    assert!(chain.block_filter_header(&tip.hash).unwrap().is_some());
+    assert!(chain
+        .store()
+        .get(Column::BlockFilterHeader, &tip.hash)
+        .unwrap()
+        .is_some());
+    assert!(chain.block_filter_header(&tip.hash).unwrap().is_none());
+    assert!(chain.block_filter(&tip.hash).unwrap().is_none());
     assert_eq!(registry.local_services(), base);
     chain
         .rebuild_block_filter_index(|_, _| {
@@ -370,4 +399,39 @@ fn incompatible_index_schema_is_rejected_when_enabled() {
     let error = ensure_secondary_index_versions(&store, explorer()).unwrap_err();
     assert!(error.contains("--reindex-timestampindex"), "{error}");
     assert_eq!(meta_u32(&store, index.version_key()).unwrap(), Some(99));
+}
+
+#[test]
+fn incomplete_coverage_hides_stale_address_and_timestamp_rows() {
+    use fluxd_chainstate::state::ChainStateError::IndexUnavailable;
+    let dir = tempfile::tempdir().unwrap();
+    let chain = chain(Arc::new(Store::memory()), dir.path(), explorer());
+    genesis(&chain);
+    let tip = chain.best_block().unwrap().unwrap();
+    assert!(chain.block_logical_time(&tip.hash).unwrap().is_some());
+    assert!(!chain.scan_timestamp_index().unwrap().is_empty());
+    IndexCoverage::invalidate(
+        chain.store(),
+        &tip,
+        &[SecondaryIndex::Timestamp, SecondaryIndex::Address],
+    )
+    .unwrap();
+    assert!(chain.block_logical_time(&tip.hash).unwrap().is_none());
+    assert!(matches!(
+        chain.scan_timestamp_index(),
+        Err(IndexUnavailable(SecondaryIndex::Timestamp))
+    ));
+    assert!(matches!(
+        chain.address_outpoints(&[]),
+        Err(IndexUnavailable(SecondaryIndex::Address))
+    ));
+    assert!(matches!(
+        chain.address_deltas_by_script_hash(&[0; 32]),
+        Err(IndexUnavailable(SecondaryIndex::Address))
+    ));
+    assert!(matches!(
+        chain
+            .for_each_address_delta_by_script_hash(&[0; 32], &mut |_| panic!("incomplete history")),
+        Err(IndexUnavailable(SecondaryIndex::Address))
+    ));
 }

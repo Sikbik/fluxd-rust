@@ -227,7 +227,7 @@ impl<S: KeyValueStore> ChainState<S> {
             || headers.height <= applied.height
             || self
                 .header_entry(&headers.hash)?
-                .is_some_and(|e| e.authenticated_path())
+                .is_some_and(|e| !e.is_failed() && e.authenticated_path())
         {
             return Ok(0);
         }
@@ -239,10 +239,8 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut purged = 0;
         while height > applied.height {
             let mut batch = WriteBatch::new();
-            for _ in 0..8192 {
-                if height <= applied.height {
-                    break;
-                }
+            let start_height = height;
+            while height > applied.height {
                 let entry = self
                     .index
                     .get_header(&cursor)?
@@ -252,16 +250,24 @@ impl<S: KeyValueStore> ChainState<S> {
                         "legacy header height mismatch",
                     ));
                 }
-                if entry.authenticated_path() || entry.has_block() || entry.is_failed() {
-                    break;
+                // Remember failed headers so they stay rejected. Walk past
+                // them even on a chunk boundary, so best_header is never
+                // advanced to a failed row during interrupted migration.
+                if !entry.is_failed() {
+                    if entry.authenticated_path()
+                        || entry.has_block()
+                        || start_height - height >= 8192
+                    {
+                        break;
+                    }
+                    self.index.delete_header(&mut batch, &cursor);
+                    batch.delete(Column::BlockHeader, cursor.to_vec());
+                    purged += 1;
                 }
-                self.index.delete_header(&mut batch, &cursor);
-                batch.delete(Column::BlockHeader, cursor.to_vec());
                 cursor = entry.prev_hash;
                 height -= 1;
-                purged += 1;
             }
-            if batch.is_empty() {
+            if height == start_height {
                 break;
             }
             if height == applied.height {
@@ -504,6 +510,10 @@ mod tests {
         for h in 0..=8200u32 {
             let status = if h <= 2 {
                 status_with_block(status_with_header(0))
+            } else if h == 8 || h == 5 {
+                // Failed rows exactly at the 8192-row boundary and in
+                // the middle of the remaining unauthenticated prefix.
+                status_with_failed(status_with_header(0))
             } else if h % 2 == 0 {
                 status_with_compact_header(status_with_header(0))
             } else {
@@ -530,7 +540,10 @@ mod tests {
         batch.put(Column::BlockUndo, hash, b"applied undo".to_vec());
         cs.commit_batch(batch).unwrap();
         assert!(cs.header_entry(&key(3)).unwrap().is_some());
-        assert_eq!(cs.prepare_header_sync(&params).unwrap(), 8198);
+        assert_eq!(cs.prepare_header_sync(&params).unwrap(), 8196);
+        for h in [5, 8] {
+            assert!(cs.header_entry(&key(h)).unwrap().unwrap().is_failed());
+        }
         assert_eq!(cs.best_block().unwrap().unwrap().hash, hash);
         assert_eq!(cs.best_header().unwrap().unwrap().hash, hash);
         assert!(cs.header_entry(&hash).unwrap().unwrap().has_block());

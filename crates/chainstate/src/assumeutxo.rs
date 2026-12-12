@@ -1107,7 +1107,7 @@ pub fn activate_assumeutxo_snapshot<S: KeyValueStore, R: Read>(
 /// Sequential genesis-to-snapshot background validator running in an isolated shadow `ChainState`.
 pub struct BackgroundChainValidator<P: KeyValueStore, V: KeyValueStore> {
     primary: Arc<ChainState<P>>,
-    shadow: ChainState<V>,
+    shadow: Arc<ChainState<V>>,
     params: ChainParams,
     flags: ValidationFlags,
     state: AssumeUtxoState,
@@ -1123,7 +1123,7 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
     /// are verified trustlessly from genesis.
     pub fn new(
         primary: Arc<ChainState<P>>,
-        shadow: ChainState<V>,
+        shadow: impl Into<Arc<ChainState<V>>>,
         params: ChainParams,
         flags: ValidationFlags,
         state: AssumeUtxoState,
@@ -1131,6 +1131,7 @@ impl<P: KeyValueStore, V: KeyValueStore> BackgroundChainValidator<P, V> {
         if !state.status.is_validating() {
             return Err(AssumeUtxoError::AlreadyFinished(state.status));
         }
+        let shadow = shadow.into();
         shadow.migrate_genesis_utxo()?;
         Ok(Self {
             primary,

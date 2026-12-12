@@ -178,12 +178,12 @@ impl<S: KeyValueStore> ChainState<S> {
         };
         let mut coverage = self.indexes_at(tip.height, &tip.hash)?;
         if coverage.contains(SecondaryIndex::BlockFilter)
-            && self.block_filter_header(&tip.hash)?.is_none()
+            && self.read_block_filter_header(&tip.hash)?.is_none()
         {
             coverage.remove(SecondaryIndex::BlockFilter);
         }
         if coverage.contains(SecondaryIndex::Timestamp)
-            && self.block_logical_time(&tip.hash)?.is_none()
+            && self.read_block_logical_time(&tip.hash)?.is_none()
         {
             coverage.remove(SecondaryIndex::Timestamp);
         }
@@ -198,6 +198,13 @@ impl<S: KeyValueStore> ChainState<S> {
         self.try_index_ready(index).unwrap_or(false)
     }
 
+    pub(crate) fn require_index(&self, index: SecondaryIndex) -> Result<(), ChainStateError> {
+        if !self.try_index_ready(index)? {
+            return Err(ChainStateError::IndexUnavailable(index));
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_index_ready(&self, index: SecondaryIndex) -> Result<bool, ChainStateError> {
         if !index.enabled(self.options()) {
             return Ok(false);
@@ -210,8 +217,8 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(false);
         }
         match index {
-            SecondaryIndex::BlockFilter => Ok(self.block_filter_header(&tip.hash)?.is_some()),
-            SecondaryIndex::Timestamp => Ok(self.block_logical_time(&tip.hash)?.is_some()),
+            SecondaryIndex::BlockFilter => Ok(self.read_block_filter_header(&tip.hash)?.is_some()),
+            SecondaryIndex::Timestamp => Ok(self.read_block_logical_time(&tip.hash)?.is_some()),
             _ => Ok(true),
         }
     }
