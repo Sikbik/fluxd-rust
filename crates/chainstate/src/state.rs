@@ -1163,7 +1163,8 @@ impl ChainStateOptions {
 
     pub const fn lite() -> Self {
         Self {
-            store_block_headers: false,
+            // Headers remain available to RPC and synchronizing peers after body pruning.
+            store_block_headers: true,
             index_tx: false,
             index_spent: false,
             index_address: false,
@@ -6158,6 +6159,7 @@ impl<S: KeyValueStore> ChainState<S> {
     /// within the actual files on disk.
     pub fn recover_flatfiles_on_startup(&self) -> Result<FlatFileRecoveryStats, ChainStateError> {
         let mut stats = FlatFileRecoveryStats::default();
+        let snapshot_base = self.validate_snapshot_base()?;
 
         if let (Some(last_file), Some(last_len)) = (
             self.meta_u32_le(META_BLOCK_FILES_LAST_FILE_KEY)?,
@@ -6204,13 +6206,18 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        if let Some(tip) = self.best_block()? {
+        // A committed snapshot publishes a tip with no local flatfile. The very next
+        // block must have a normal, intact local index and data location.
+        if let Some(tip) = self
+            .best_block()?
+            .filter(|tip| Some(tip.hash) != snapshot_base)
+        {
             let entry = self
                 .block_index_entry(&tip.hash)?
                 .ok_or(ChainStateError::CorruptIndex(
                     "missing block index entry for best tip",
                 ))?;
-            if (entry.status & STATUS_HAVE_DATA) != 0 && !self.blocks.location_fits(entry.block)? {
+            if (entry.status & STATUS_HAVE_DATA) == 0 || !self.blocks.location_fits(entry.block)? {
                 return Err(ChainStateError::CorruptIndex(
                     "best tip block flatfile location out of bounds",
                 ));
@@ -6232,9 +6239,12 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(stats)
     }
 
-    fn prune_flatfiles(&self) -> Result<(), ChainStateError> {
+    fn block_retention(tip_height: i64) -> i64 {
         const BIP159_MIN_BLOCKS_TO_KEEP: i64 = 288;
+        max_reorg_depth(tip_height).max(BIP159_MIN_BLOCKS_TO_KEEP)
+    }
 
+    fn prune_flatfiles(&self) -> Result<(), ChainStateError> {
         let Some(tip) = self.best_block()? else {
             return Ok(());
         };
@@ -6242,7 +6252,7 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(());
         }
         let tip_height = i64::from(tip.height);
-        let keep_blocks = max_reorg_depth(tip_height).max(BIP159_MIN_BLOCKS_TO_KEEP);
+        let keep_blocks = Self::block_retention(tip_height);
         let prune_height = tip_height - (keep_blocks + 1);
         if prune_height < 0 {
             return Ok(());
@@ -6314,6 +6324,14 @@ impl<S: KeyValueStore> ChainState<S> {
                             if entry.block.file_id == next_file_id
                                 && (entry.status & STATUS_HAVE_DATA) != 0
                             {
+                                // Legacy lite stores did not retain headers separately. Save
+                                // the verified header before removing its last local copy.
+                                if self.store.get(Column::BlockHeader, &hash)?.is_none() {
+                                    let bytes = self
+                                        .block_header_bytes(&hash)?
+                                        .ok_or(ChainStateError::MissingHeader)?;
+                                    batch.put(Column::BlockHeader, hash, bytes);
+                                }
                                 entry.status &= !STATUS_HAVE_DATA;
                                 batch.put(Column::BlockIndex, hash, entry.encode());
                             }
@@ -6393,8 +6411,31 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(self.blocks.read(location)?)
     }
 
+    /// Only tolerate a missing body outside the retained window and below the
+    /// durably recorded file boundary. A cleared availability flag alone is insufficient.
+    pub fn is_pruned_block(
+        &self,
+        index: &BlockIndexEntry,
+        height: i32,
+    ) -> Result<bool, ChainStateError> {
+        if !self.options.prune_blocks || index.status & STATUS_HAVE_DATA != 0 {
+            return Ok(false);
+        }
+        let Some(tip) = self.best_block()? else {
+            return Ok(false);
+        };
+        let tip = i64::from(tip.height);
+        Ok(tip - i64::from(height) > Self::block_retention(tip)
+            && self
+                .meta_u32_le(META_BLOCK_FILES_PRUNED_FILE_KEY)?
+                .is_some_and(|first_kept| index.block.file_id < first_kept))
+    }
+
     pub fn block_location(&self, hash: &[u8; 32]) -> Result<Option<FileLocation>, ChainStateError> {
-        Ok(self.block_index_entry(hash)?.map(|entry| entry.block))
+        Ok(self
+            .block_index_entry(hash)?
+            .filter(|entry| entry.status & STATUS_HAVE_DATA != 0)
+            .map(|entry| entry.block))
     }
 
     pub fn has_unconnected_blocks(&self) -> bool {
@@ -6695,7 +6736,25 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn block_header_bytes(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, ChainStateError> {
-        Ok(self.store.get(Column::BlockHeader, hash)?)
+        if let Some(bytes) = self.store.get(Column::BlockHeader, hash)? {
+            return Ok(Some(bytes));
+        }
+        // Legacy lite databases kept only the index and recent full blocks.
+        if !self.options.prune_blocks {
+            return Ok(None);
+        }
+        let Some(location) = self.block_location(hash)? else {
+            return Ok(None);
+        };
+        let bytes = self.read_block(location)?;
+        let header = fluxd_primitives::block::BlockHeader::consensus_decode_prefix(&bytes)
+            .map_err(|_| ChainStateError::CorruptIndex("invalid retained block header"))?;
+        if header.hash() != *hash {
+            return Err(ChainStateError::CorruptIndex(
+                "retained block header hash mismatch",
+            ));
+        }
+        Ok(Some(header.consensus_encode()))
     }
 
     pub fn block_logical_time(&self, hash: &Hash256) -> Result<Option<u32>, ChainStateError> {
@@ -13079,6 +13138,16 @@ mod tests {
         assert!(dir.path().join("data00000.dat").exists());
         assert!(dir.path().join("data00001.dat").exists());
 
+        // Simulate upgrading an old lite database just before its next prune.
+        let mut legacy = WriteBatch::new();
+        legacy.delete(Column::BlockHeader, hash0);
+        chainstate.commit_batch(legacy).unwrap();
+        let retained = chainstate.block_header_bytes(&hash0).unwrap().unwrap();
+        assert_eq!(
+            BlockHeader::consensus_decode(&retained).unwrap().hash(),
+            hash0
+        );
+
         // Prune file 0 directly at prune_height = 0.
         chainstate
             .prune_flatfiles_kind(FlatFileKind::Blocks, 0)
@@ -13091,6 +13160,11 @@ mod tests {
             .expect("entry0")
             .expect("present");
         assert_eq!(entry0.status & STATUS_HAVE_DATA, 0);
+        assert!(chainstate.block_location(&hash0).unwrap().is_none());
+        assert_eq!(
+            chainstate.block_header_bytes(&hash0).unwrap(),
+            Some(retained)
+        );
 
         // Simulate a crash after DB metadata committed prune_file=1 but before data00000.dat
         // was unlinked: startup recovery must clean up the stray pruned file.

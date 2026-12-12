@@ -561,7 +561,8 @@ fn is_string_only_rpc_param(method: &str, index: usize) -> bool {
         | "z_importkey"
         | "z_exportkey"
         | "recoverpqvaults" => index == 0,
-        "walletpassphrasechange"
+        "loadtxoutset"
+        | "walletpassphrasechange"
         | "restorewalletseed"
         | "importprivkey"
         | "signmessage"
@@ -929,7 +930,12 @@ fn resolve_target(opts: &CliOptions) -> Result<ResolvedTarget, String> {
             candidates.push(data_dir.join(sub).join(".cookie"));
             candidates.push(data_dir.join(sub).join("rpc.cookie"));
         }
-        if !opts.testnet && !opts.regtest {
+        match network {
+            Network::Regtest => candidates.push(data_dir.join("rpc.regtest.cookie")),
+            Network::Testnet => candidates.push(data_dir.join("rpc.testnet.cookie")),
+            Network::Mainnet => {}
+        }
+        if network == Network::Mainnet {
             candidates.push(data_dir.join(".cookie"));
             candidates.push(data_dir.join("rpc.cookie"));
         }
@@ -3517,6 +3523,28 @@ mod tests {
         })
         .expect("resolve explicit regtest without subdir cookie");
         assert_eq!(t_regtest.auth, None);
+
+        fs::write(
+            dir2.path.join("rpc.regtest.cookie"),
+            "__cookie__:regtest_only\n",
+        )
+        .unwrap();
+        let resolve = |regtest| {
+            resolve_target(&CliOptions {
+                datadir: Some(dir2.path.clone()),
+                regtest,
+                testnet: !regtest,
+                ..CliOptions::default()
+            })
+            .unwrap()
+            .auth
+            .clone()
+        };
+        assert_eq!(
+            resolve(true),
+            Some(("__cookie__".into(), "regtest_only".into()))
+        );
+        assert_eq!(resolve(false), None);
 
         // Mainnet still discovers the base .cookie.
         let t_mainnet = resolve_target(&CliOptions {
