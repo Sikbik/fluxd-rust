@@ -85,12 +85,12 @@
     <polygon points="17,11.5 22.5,14.7 22.5,20.5 17,23.6 11.5,20.5 11.5,14.7" fill="#2eeaa6" fill-opacity="0.22" stroke="#52f6c6" stroke-width="1.3"/>
     <circle cx="17" cy="17.5" r="2.2" fill="#52f6c6"/>
   </g>
-  <text x="74" y="38" class="title">Mainnet Full Sync Benchmark — fluxd-rust vs C++ fluxd v9.1.0</text>
+  <text x="74" y="38" class="title">Historical mainnet sync · pre-0.5.0 vs C++ v9.1.0</text>
   <text x="74" y="56" class="sub">Same-machine head-to-head · i7-13700K (16C/24T) · 32 GiB RAM · NVMe · 0 → 3.20M blocks · zero bootstrap</text>
 
   <rect x="912" y="22" width="260" height="30" rx="15" fill="#0c2a22" stroke="#2eeaa6" stroke-opacity="0.55"/>
   <circle cx="930" cy="37" r="4.5" fill="#2eeaa6" filter="url(#neonGlow)"/>
-  <text x="942" y="41" class="tag" fill="#52f6c6">1-ZATOSHI PARITY VERIFIED</text>
+  <text x="942" y="41" class="tag" fill="#52f6c6">HISTORICAL DEFAULTS</text>
 
   <!-- 4 Hero KPI Cards -->
   <g transform="translate(28, 76)">
@@ -168,7 +168,7 @@
     <text x="12" y="36" class="ax" fill="#cbd5e1">1.0M → 2.0M takes 14h 36m (19 b/s)</text>
   </g>
 
-  <text x="46" y="605" class="ax">Active sync time · full PoW, PoN, FluxNode (259.6M sigs) &amp; Shielded verify</text>
+  <text x="46" y="605" class="ax">Active sync time · checkpoint shortcuts enabled</text>
 
   <!-- Right Panel: Throughput by Chain Era -->
   <rect x="608" y="178" width="564" height="446" rx="12" fill="#0b1216" stroke="#1e383a"/>
@@ -249,6 +249,6 @@
   <text x="640" y="598" class="ax" fill="#52f6c6">Why 65× faster at 1.5M–2.0M?</text>
   <text x="844" y="598" class="ax" fill="#cbd5e1">0.00s serial FN ECDSA · parallel pre-verify</text>
 
-  <text x="28" y="662" class="foot">Consensus parity verified live at block 3,201,550: identical block hash c1f2e140…5f649952 &amp; exact transparent supply 433,239,414.08141937 FLUX</text>
+  <text x="28" y="662" class="foot">Same recorded tip and supply at 3,201,550 · Rust counted one extra genesis output · historical checks differed</text>
   <text x="1172" y="662" text-anchor="end" class="tag" fill="#2eeaa6">fluxd-rust</text>
 </svg>

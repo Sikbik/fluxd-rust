@@ -3,6 +3,29 @@
 This document describes CLI flags for the fluxd-rust daemon (binary `fluxd`)
 and how they affect behavior.
 
+## Validator-only build
+
+Build the `fluxd` package with `--no-default-features --bin fluxd-rust` to omit
+the default `operator` feature. This daemon runs in the foreground with the same
+consensus rules, indexes, peer transport, Tor support and storage formats as
+the full build. The historical script policy is unchanged. Use
+`--verify-all-scripts` to verify every transparent script. Shielded verification
+uses embedded keys in either build.
+
+The validator keeps the mempool, ZMQ notifications, FluxNode operation and PoN
+minting code. It has no wallet, local signing commands, TUI, remote dashboard,
+RPC, light-wallet servers, watchtower or snapshot server. Use a separate
+configuration without service credentials or bind settings for those features.
+The validator rejects requests to start them, including `-server=1`. Explicit
+`-server=0`, `-daemon=0` and `--no-daemon` remain compatible. The HTTP client
+for proving parameter downloads is omitted. Use an external process manager
+and SIGTERM for normal shutdown. To inspect a stopped database, run the same
+binary with the same network and data directory and `--db-integrity`. The JSON
+includes `chain.best_block_hash`, `chain.best_block_height`, `supply.txouts` when
+supply data is available, and the verification result under `verifychain`.
+Offline snapshot export, inspection and import remain available for supported
+networks.
+
 ## Storage and data
 
 - `--backend fjall|memory`
@@ -35,7 +58,12 @@ and how they affect behavior.
 - `--conf PATH`
   - Config file path (default: `<data-dir>/flux.conf`).
 - `--db-info`, `--db-info-keys`, `--db-integrity`
-  - Print JSON diagnostics and exit.
+  - Print JSON diagnostics and exit. Stop the node first and use an existing Fjall data directory.
+    These commands and the offline scans leave peer files, pending reindex requests, schema markers
+    and unpublished flatfile tails in place. A tail mismatch makes `--db-integrity` exit nonzero.
+    Normal startup can repair a tail. The directory lock and Fjall journal recovery still apply,
+    so use a copy when preserving the files byte for byte.
+  - Run reindex, resync and snapshot operations separately from inspection.
   - `--db-integrity` checks up to 288 recent local blocks and enabled transaction, spent and address indexes.
     Read `verifychain.checked_blocks`, `skipped_indexes` and `history_boundary` in the JSON output to see what was covered.
     Use the same index flags as the running node.
@@ -83,9 +111,9 @@ Currently supported keys:
 - `torpassword` (optional `HASHEDPASSWORD` credential for Tor ControlPort authentication; prefer `torpasswordfile` or `SAFECOOKIE`)
 - `torcookie` (optional explicit path to Tor's `SAFECOOKIE` auth cookie file)
 - `allownonloopbackintor` (`1|0`; explicitly permits non-loopback `--dashboard-addr`, `--electrum-addr`, and `--esplora-addr` binds while `tor=1` or `proxy=` is active, default `0`)
-- `v2transport` (`1|0`; enables opportunistic v2 encrypted P2P transport using ephemeral compressed secp256k1 ECDH, HKDF-SHA256, and ChaCha20-Poly1305 AEAD framing, default `1`)
-- `v2only` (`1|0`; requires v2 encrypted P2P transport for all peers with no v1 cleartext fallback, default `0`)
-- `proxy` (`host:port`; explicit SOCKS5 proxy for all outbound P2P with RFC 1929 stream isolation; disables clearnet DNS seeds, external-IP gossip, remote SSP relay calls, and clearnet shielded param downloads)
+- `v2transport` (`1|0`; enables opportunistic Flux v2 encrypted P2P transport using ephemeral compressed secp256k1 ECDH, HKDF-SHA256, and ChaCha20-Poly1305 AEAD framing, default `1`)
+- `v2only` (`1|0`; requires Flux v2 encrypted P2P transport for all peers with no v1 cleartext fallback, default `0`)
+- `proxy` (`host:port`) routes outbound P2P through SOCKS5. A proxy accepting only unauthenticated connections gets a warning and no per-connection stream isolation. DNS seeds, external-IP gossip, remote SSP relay calls and direct proving parameter downloads stay disabled.
 - `explorer` / `insightexplorer` (`1|0`; enables `txindex`, `spentindex`, `addressindex`, `timestampindex`, and `blockfilterindex`)
 - `txindex`, `spentindex`, `addressindex`, `timestampindex` (`1|0`; optional secondary indexes, off by default)
 - `blockfilterindex` (`1|0|basic`; enables BIP 157/158 basic compact block filter index, advertises `NODE_COMPACT_FILTERS`, serves `getcfilters`/`getcfheaders`/`getcfcheckpt` over P2P, and enables `getblockfilter` RPC; off by default)
@@ -171,7 +199,7 @@ Defaults (mainnet sync-focused; some values are auto-tuned to safe minima):
 - `--db-memtable-mb N` - per-partition memtable size.
 - `--db-flush-workers N` - flush worker threads.
 - `--db-compaction-workers N` - compaction worker threads.
-- `--db-fsync-ms N` - async fsync interval (0 disables).
+- By default Fjall synchronizes its journal on every published batch. During initial sync, the node combines multiple blocks into a batch. Setting `--db-fsync-ms N` to a positive interval (milliseconds) allows buffered writes between syncs. Passing `0` disables automatic journal sync. Either override can lose recent batches if the machine loses power.
 
 If you see long pauses where blocks stop connecting while the process remains alive, this is often
 Fjall write throttling due to L0 segment buildup. Practical mitigations:
@@ -186,6 +214,11 @@ upward at startup (and prints a warning) to avoid long write halts.
 `fluxd` also monitors Fjall write-buffer and journal pressure at runtime and may rotate memtables to
 proactively trigger flush + journal GC. When this happens it prints a periodic warning and `/stats`
 will show the relevant `db_*` counters.
+
+At a quiet tip the node can rotate up to four active memtables per poll when Fjall estimates
+more than 16 MiB of retained memtables. It defers work while a snapshot, write batch or flush
+is active. This preserves the configured read cache and sync budgets. The threshold controls
+when to try a flush and does not cap the memory used by the process.
 
 ## Chainstate caching
 
@@ -220,9 +253,9 @@ RPC defaults:
 - `--tor-password PASS` - Tor ControlPort `HASHEDPASSWORD` credential (optional; prefer `--tor-password-file` or `SAFECOOKIE` to avoid exposing credentials in process listings).
 - `--tor-cookie PATH` - explicit path to Tor's `SAFECOOKIE` authentication cookie file (optional).
 - `--allow-non-loopback-in-tor` - explicitly allow non-loopback `--dashboard-addr`, `--electrum-addr`, and `--esplora-addr` binds while `--tor` or `--proxy` is active (refused by default).
-- `--v2transport` / `--no-v2transport` - enable or disable opportunistic v2 encrypted P2P transport (default: enabled). Inspired by BIP 324, this transport uses ephemeral 33-byte compressed secp256k1 ECDH + RFC 5869 HKDF-SHA256 + forward-secret ChaCha20-Poly1305 AEAD packet framing (rekeying every 224 packets), with automatic v1 cleartext fallback for legacy Flux peers. Because ephemeral keys use standard compressed secp256k1 encoding rather than ElligatorSwift (planned as a future enhancement), it protects confidentiality and integrity against passive eavesdroppers but does not disguise traffic shape against active DPI; use `--tor` when traffic obfuscation is required.
-- `--v2-only` - require v2 encrypted P2P transport for all peers and refuse v1 cleartext fallback.
-- `--proxy IP:PORT` - explicit SOCKS5 proxy for all outbound P2P (fail-closed).
+- `--v2transport` / `--no-v2transport` toggle the experimental Flux v2 encrypted transport. It is enabled by default. The node tries encryption with peers advertising `FLUX_V2` (service bit 40) and permits plaintext v1 with legacy peers. Outbound onion connections try Flux v2 even without a prior capability hint. The handshake uses 33-byte compressed secp256k1 keys, HKDF-SHA256 and Flux-specific ChaCha20-Poly1305 framing. It is incompatible with Bitcoin BIP 324. It neither hides traffic patterns nor authenticates a peer's identity.
+- `--v2-only` requires Flux v2 for all connections. This prevents cleartext fallback and excludes v1-only peers. Earlier releases advertised bit 11. It no longer signals support, so opportunistic connections to older versions can use v1. Peer RPCs report `transport_protocol_type` as `flux-v2` or `v1`. The `v2_session_id` field keeps its name.
+- `--proxy IP:PORT` routes outbound P2P through a SOCKS5 proxy. Generic proxies may select no authentication. The node warns in this case and the proxy can reuse a stream identity. Use `--tor` to require RFC 1929 stream isolation. Both modes refuse direct fallback.
 - `--addnode HOST[:PORT]` - add a manual peer (repeatable; can also be set via `flux.conf` `addnode=...`).
   On regtest without a proxy, an explicit loopback socket such as `127.0.0.1:29100` is a local connection only. It stays out of the public address book and address gossip.
 - `--maxconnections N` - maximum total peer connections (inbound + outbound) (default: 125).
@@ -236,6 +269,12 @@ RPC defaults:
 - `--status-interval SECS` - status log interval (default: 15, 0 disables).
 
 ## Mempool
+
+Transaction announcements use independent randomized rounds of 0.5 to 2.5 seconds per peer. Each connection holds at most 512 pending transaction IDs, waits at least 0.5 seconds for each queued hint and sends up to 64 IDs per message in shuffled order. An outbound peer can receive up to 16 IDs after its first delay. Every 5 to 15 minutes, either peer direction can sample up to 16 transactions that are at least a minute old and appear unknown to the peer.
+
+Requests for the mempool share the paced batches and cover up to 50,000 entries in a changing pool. Delivery is best effort. Queue limits, peer fee filters, reorganization checks and recent peer inventory can suppress a hint. Block announcements follow their own schedule.
+
+Local submission through RPC, Electrum or Esplora supports opt-in replacement under the mempool rules. C++ Flux peers do not relay these replacements. See [sendrawtransaction](RPC.md#sendrawtransaction) before relying on a fee increase.
 
 - `--mempool-max-mb N` (alias: `--maxmempool N`)
   - Maximum mempool size in MiB (default: `300`).
@@ -328,6 +367,12 @@ Endpoints:
 - Privacy note:
   - When `--tor` or `--proxy` privacy mode is enabled, `--electrum-addr`, `--esplora-addr`, and `--dashboard-addr` must bind to loopback (`127.0.0.1` or `[::1]`). Binding to a non-loopback address is refused at startup unless `--allow-non-loopback-in-tor` (`allownonloopbackintor=1`) is explicitly set.
 
+## Verification and index coverage
+
+The default checkpoint policy can skip transparent scripts in authenticated history. Shielded verification remains enabled. Use `--verify-all-scripts` from genesis for a full script replay. Enabling the flag on a previously synced node acts prospectively.
+
+No AssumeUTXO checkpoints are built in. The operator supplies an independently trusted checksum or checkpoint. A snapshot cannot establish coverage of optional indexes. Review [migration, trust and rebuild instructions](UPGRADING.md) before changing settings.
+
 ## Secondary indexes & BIP 157/158 compact block filters
 
 - `--explorer` (alias: `--insightexplorer`) - enable all Insight block-explorer indexes (`txindex`, `spentindex`, `addressindex`, `timestampindex`) and `blockfilterindex`.
@@ -335,8 +380,8 @@ Endpoints:
 - `--blockfilterindex` (also accepts `-blockfilterindex=1` / `-blockfilterindex=basic` or `blockfilterindex=1` in `flux.conf`)
   - Builds and maintains BIP 158 basic compact block filters (`Column::BlockFilter`) and chained BIP 157 filter headers (`Column::BlockFilterHeader`) atomically during block connect/disconnect.
   - Advertises the `NODE_COMPACT_FILTERS` (`1 << 6`) service bit in P2P `version` handshakes, serves `getcfilters`, `getcfheaders`, and `getcfcheckpt` to light clients, and enables the `getblockfilter <blockhash> [filtertype]` RPC.
-  - Off by default with zero DB schema changes for existing nodes.
-- `--reindex-txindex`, `--reindex-spentindex`, `--reindex-addressindex`, `--reindex-blockfilterindex`
+  - Disabled by default. Advertisement and serving require coverage at the active tip.
+- `--reindex-txindex`, `--reindex-spentindex`, `--reindex-addressindex`, `--reindex-timestampindex`, `--reindex-blockfilterindex`
   - Selectively rebuild an individual secondary index from local block flatfiles under `--data-dir/blocks` (requires full mode, not `--lite`).
 
 ## FluxNode Watchtower
@@ -367,12 +412,12 @@ RPC methods:
 
 ## Snapshots and AssumeUTXO
 
-- `snapshot export <file>` - export a consistent `FLUXSNAP` v1 state snapshot and print `file_sha256`.
+- `snapshot export <file>` - export a consistent `FLUXSNAP` v2 state snapshot and print `file_sha256`.
 - `snapshot import <file> --expected-checksum <sha256> [--background-verify] [--assumeutxo-checkpoint <spec>] [--allow-unverified-snapshot]`
   - Imports a snapshot into an empty database while verifying the full-file SHA-256 checksum in a single pass.
   - Requires `--expected-checksum <sha256>` or a matching `--assumeutxo-checkpoint` by default so unauthenticated snapshot files are refused before touching the database.
   - `--allow-unverified-snapshot` explicitly opts out of checksum authentication for trusted local or regtest tooling only (refused when combined with `--background-verify`).
-  - `--background-verify` activates AssumeUTXO mode: records the deterministic V3 UTXO, shielded, and FluxNode state commitment atomically alongside tip publication so the daemon serves tip sync, RPCs, and mempool immediately while validating blocks `0..=snapshot_height` from genesis in an isolated background store.
+  - `--background-verify` activates AssumeUTXO mode: records the deterministic V4 UTXO, shielded, and FluxNode state commitment atomically alongside tip publication so the daemon serves tip sync, RPCs, and mempool immediately while validating blocks `0..=snapshot_height` from genesis in an isolated background store.
 - `--assumeutxo-checkpoint <height>:<blockhash>:<file_sha256>[:<state_commitment>]`
   - Repeatable operator-pinned AssumeUTXO checkpoint (also configurable via `assumeutxocheckpoint=` in `flux.conf`).
 - RPCs:

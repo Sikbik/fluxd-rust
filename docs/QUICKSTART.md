@@ -4,7 +4,7 @@ This guide covers a clean local run of the Rust daemon and basic sanity checks.
 
 ## Prereqs
 
-- Rust toolchain (stable).
+- Rustup with the toolchain in `rust-toolchain.toml`, C/C++ build tools, make, Perl and CMake for native dependencies.
 - Disk space for chain data.
 - Network access to Flux peers.
 
@@ -23,7 +23,6 @@ cargo build -p fluxd --release --locked --bins
   --network mainnet \
   --backend fjall \
   --data-dir ./data \
-  --fetch-params \
   --dashboard-addr 127.0.0.1:8080
 ```
 
@@ -33,7 +32,7 @@ Optional performance presets:
 
 What this does:
 - Creates `./data/db` (Fjall) and `./data/blocks` (flatfiles).
-- Downloads shielded parameters to `~/.zcash-params` unless overridden.
+- Uses embedded shielded verification keys. Wallet proving needs separate parameter files. `--fetch-params` can fetch them on a direct connection. With Tor or a proxy, preinstall verified files offline.
 - Starts RPC on `127.0.0.1:16124` by default.
 - Starts a local dashboard at `http://127.0.0.1:8080/`.
 
@@ -112,31 +111,4 @@ RPC defaults to port `26124` for testnet/regtest.
 
 ## Docker
 
-Build the image from the repo root:
-
-```bash
-docker build -t fluxd-rust .
-```
-
-Run (P2P public, RPC/dashboard localhost-only):
-
-```bash
-docker run --rm -it \
-  -v "$(pwd)/data:/data" \
-  -p 16125:16125 \
-  -p 127.0.0.1:16124:16124 \
-  -p 127.0.0.1:8080:8080 \
-  fluxd-rust
-```
-
-Read the RPC cookie from the volume:
-
-```bash
-cat ./data/rpc.cookie
-```
-
-Or with `docker compose`:
-
-```bash
-docker compose up --build
-```
+See [Running fluxd-rust in Docker](CONTAINERS.md) for storage setup and commands for Compose and Docker. The image publishes no ports. Use `docker compose exec fluxd fluxd-cli -datadir=/data getblockchaininfo` for local RPC and check `http://127.0.0.1:18080/healthz` inside the container.

@@ -11,10 +11,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::utxo::UtxoEntry;
 use fluxd_consensus::params::ChainParams;
-use fluxd_consensus::upgrades::{network_upgrade_active, UpgradeIndex};
+use fluxd_consensus::upgrades::UpgradeIndex;
 use fluxd_consensus::Hash256;
 use fluxd_fluxnode::storage::{FluxnodeRecord, FluxnodeStatus};
 use fluxd_pon::slot::get_slot_number;
@@ -38,7 +39,7 @@ use crate::stats::hash256_to_hex;
 /// Strict Content-Security-Policy for the built-in local explorer UI.
 /// Blocks all external scripts, stylesheets, fonts, frames, form submissions, and outbound fetches,
 /// allowing only the single hashed inline script block verified by unit tests.
-pub const EXPLORER_CSP_HEADER: &str = "default-src 'self'; script-src 'sha256-JwwSiPf2YjgQW9Ju7evBh1GT7MXNUFWBNH5pn+7y2kw='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+pub const EXPLORER_CSP_HEADER: &str = "default-src 'self'; script-src 'sha256-uTwoOwrTkDe3tAabrvWLkawggQO7ERpbHppLNFOm//Q='; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 pub const DEFAULT_RECENT_BLOCKS_LIMIT: usize = 20;
 pub const MAX_RECENT_BLOCKS_LIMIT: usize = 50;
@@ -478,7 +479,7 @@ pub fn build_recent_blocks<S: KeyValueStore>(
                     )
                 }
                 None => (
-                    network_upgrade_active(height, &params.consensus.upgrades, UpgradeIndex::Pon),
+                    params.consensus.pon_blocks_active(height),
                     0,
                     String::new(),
                     None,
@@ -532,8 +533,7 @@ pub fn build_pon_status<S: KeyValueStore>(
 
     let pon_activation_height =
         params.consensus.upgrades[UpgradeIndex::Pon.as_usize()].activation_height;
-    let pon_active = tip_height >= 0
-        && network_upgrade_active(tip_height, &params.consensus.upgrades, UpgradeIndex::Pon);
+    let pon_active = tip_height >= 0 && params.consensus.pon_blocks_active(tip_height);
     let slot_duration_secs = if pon_active {
         params.consensus.pon_target_spacing
     } else {
@@ -870,7 +870,7 @@ fn build_block_search_json<S: KeyValueStore>(
             )
         }
         None => (
-            network_upgrade_active(entry.height, &params.consensus.upgrades, UpgradeIndex::Pon),
+            params.consensus.pon_blocks_active(entry.height),
             0,
             String::new(),
             None,
@@ -917,9 +917,6 @@ fn resolve_prevout_for_search<S: KeyValueStore>(
         if let Some(prev) = guard.prevout(outpoint) {
             return Some((prev.script_pubkey, prev.value));
         }
-    }
-    if !chainstate.options().index_tx {
-        return None;
     }
     let loc = chainstate.tx_location(&outpoint.hash).ok()??;
     let key = loc.block.encode();
@@ -1066,12 +1063,12 @@ fn build_address_search_json<S: KeyValueStore>(
     address: &str,
     script_pubkey: &[u8],
 ) -> Result<Value, String> {
-    if !chainstate.options().index_address {
+    if !chainstate.index_ready(SecondaryIndex::Address) {
         return Ok(json!({
             "type": "address",
             "address": address,
             "index_required": true,
-            "hint": "Start fluxd with --addressindex or --explorer to query transparent address balances, UTXOs, and history locally.",
+            "hint": "Enable --addressindex and rebuild missing history with --reindex-txindex --reindex-addressindex.",
         }));
     }
 
@@ -1422,11 +1419,11 @@ pub fn handle_search_query<S: KeyValueStore>(
                 );
             }
             Ok(None) => {
-                if !chainstate.options().index_tx {
+                if !chainstate.index_ready(SecondaryIndex::Tx) {
                     let body = serde_json::to_string(&json!({
                         "error": "hash not found in local blocks or mempool",
                         "index_required": true,
-                        "hint": "Start fluxd with --txindex or --explorer to look up confirmed transactions by txid.",
+                        "hint": "Enable --txindex and rebuild missing history with --reindex-txindex.",
                     }))
                     .unwrap_or_else(|_| "{\"error\":\"not found\"}".to_string());
                     return ("404 Not Found", body);
@@ -2437,7 +2434,7 @@ const EXPLORER_HTML: &str = r##"<!doctype html>
           <span class="pill cyan" id="netPill">--</span>
           <span class="pill amber" id="syncPill"><span class="dot"></span><span id="syncPillText">CONNECTING</span></span>
           <span class="pill" id="torPill">CLEARNET</span>
-          <span class="pill violet" id="bip324Pill">BIP324 0/0</span>
+          <span class="pill violet" id="fluxV2Pill">Flux v2 0/0</span>
         </div>
       </div>
 
@@ -2750,7 +2747,7 @@ const EXPLORER_HTML: &str = r##"<!doctype html>
 
         <div style="margin-top: 12px;">
           <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--muted);">
-            <span>P2P Transport Encryption (BIP 324 v2 vs v1)</span>
+            <span>P2P Transport Encryption (Flux v2 vs v1)</span>
             <span class="mono" id="transportSummary">0 v2 · 0 v1</span>
           </div>
           <div class="transport-bar"><div class="transport-v2" id="transportV2Bar"></div></div>
@@ -3236,7 +3233,7 @@ const EXPLORER_HTML: &str = r##"<!doctype html>
     let sumTx = 0;
 
     for (const p of list) {
-      if (p.transport_protocol_type === "v2") v2Count++;
+      if (p.transport_protocol_type === "flux-v2") v2Count++;
       else v1Count++;
       sumRx += Number(p.bytes_recv || 0);
       sumTx += Number(p.bytes_sent || 0);
@@ -3247,8 +3244,8 @@ const EXPLORER_HTML: &str = r##"<!doctype html>
     $("peerTotalPill").textContent = formatInt(total) + " TOTAL";
     $("peerV2Pill").textContent = formatInt(v2Count) + " V2";
     $("peerV1Pill").textContent = formatInt(v1Count) + " V1";
-    $("bip324Pill").textContent = "BIP324 " + v2Count + "/" + total;
-    $("bip324Pill").className = v2Count > 0 ? "pill violet" : "pill";
+    $("fluxV2Pill").textContent = "Flux v2 " + v2Count + "/" + total;
+    $("fluxV2Pill").className = v2Count > 0 ? "pill violet" : "pill";
 
     const v2Pct = total > 0 ? (v2Count / total) * 100 : 0;
     $("transportSummary").textContent = v2Count + " v2 (" + v2Pct.toFixed(0) + "%) · " + v1Count + " v1";
@@ -3282,8 +3279,8 @@ const EXPLORER_HTML: &str = r##"<!doctype html>
       tr.appendChild(el("td", "mono", String(p.kind || "-")));
 
       const tdProto = el("td");
-      const isV2 = p.transport_protocol_type === "v2";
-      tdProto.appendChild(el("span", isV2 ? "badge-mini badge-stratus" : "badge-mini", isV2 ? "v2" : "v1"));
+      const isV2 = p.transport_protocol_type === "flux-v2";
+      tdProto.appendChild(el("span", isV2 ? "badge-mini badge-stratus" : "badge-mini", isV2 ? "flux-v2" : "v1"));
       tr.appendChild(tdProto);
 
       tr.appendChild(el("td", "td-right num", formatInt(p.start_height)));

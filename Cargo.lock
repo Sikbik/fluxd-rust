@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "base64",
@@ -894,15 +894,23 @@ dependencies = [
  "crossbeam-channel",
  "crossterm",
  "fluxd-chainstate",
+ "fluxd-cold",
  "fluxd-consensus",
+ "fluxd-crypto",
  "fluxd-fluxnode",
+ "fluxd-lightserver",
  "fluxd-log",
+ "fluxd-p2p",
  "fluxd-pon",
  "fluxd-pow",
  "fluxd-primitives",
+ "fluxd-rpc",
  "fluxd-script",
  "fluxd-shielded",
  "fluxd-storage",
+ "fluxd-tui",
+ "fluxd-vaults",
+ "fluxd-wallet",
  "jubjub",
  "minreq",
  "primitive-types",
@@ -916,6 +924,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "webpki-roots",
  "zcash_note_encryption",
@@ -929,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-chainstate"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fluxd-consensus",
  "fluxd-fluxnode",
@@ -952,12 +961,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxd-cold"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "fluxd-consensus",
+ "fluxd-crypto",
+ "fluxd-log",
+ "fluxd-primitives",
+ "fluxd-script",
+ "fluxd-vaults",
+ "qrcode",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "fluxd-consensus"
-version = "0.4.0"
+version = "0.5.0"
+
+[[package]]
+name = "fluxd-crypto"
+version = "0.5.0"
+dependencies = [
+ "aws-lc-rs",
+ "fluxd-log",
+ "rand",
+ "secp256k1",
+ "zeroize",
+]
 
 [[package]]
 name = "fluxd-fluxnode"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fluxd-consensus",
  "fluxd-primitives",
@@ -965,12 +1003,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxd-lightserver"
+version = "0.5.0"
+dependencies = [
+ "fluxd-consensus",
+ "fluxd-primitives",
+ "serde_json",
+]
+
+[[package]]
 name = "fluxd-log"
-version = "0.4.0"
+version = "0.5.0"
+
+[[package]]
+name = "fluxd-p2p"
+version = "0.5.0"
+dependencies = [
+ "aws-lc-rs",
+ "chacha20poly1305",
+ "fluxd-consensus",
+ "fluxd-crypto",
+ "fluxd-log",
+ "fluxd-primitives",
+ "rand",
+ "secp256k1",
+ "tokio",
+ "zeroize",
+]
 
 [[package]]
 name = "fluxd-pon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fluxd-consensus",
  "fluxd-pow",
@@ -981,7 +1044,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-pow"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake2b_simd",
  "fluxd-consensus",
@@ -991,8 +1054,9 @@ dependencies = [
 
 [[package]]
 name = "fluxd-primitives"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
+ "bs58",
  "fluxd-consensus",
  "ripemd 0.1.3",
  "sha2 0.10.9",
@@ -1000,8 +1064,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxd-rpc"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "fluxd-script"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake2b_simd",
  "fluxd-consensus",
@@ -1014,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-shielded"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bellman",
  "blake2b_simd",
@@ -1045,11 +1118,48 @@ dependencies = [
 
 [[package]]
 name = "fluxd-storage"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fjall",
  "fluxd-log",
  "smallvec",
+]
+
+[[package]]
+name = "fluxd-tui"
+version = "0.5.0"
+dependencies = [
+ "crossterm",
+ "fluxd-consensus",
+ "ratatui",
+]
+
+[[package]]
+name = "fluxd-vaults"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "bech32",
+ "fluxd-consensus",
+ "fluxd-crypto",
+ "fluxd-primitives",
+ "fluxd-script",
+ "secp256k1",
+ "serde",
+ "zeroize",
+]
+
+[[package]]
+name = "fluxd-wallet"
+version = "0.5.0"
+dependencies = [
+ "fluxd-consensus",
+ "fluxd-crypto",
+ "fluxd-primitives",
+ "sapling-crypto",
+ "secp256k1",
+ "zeroize",
+ "zip32",
 ]
 
 [[package]]

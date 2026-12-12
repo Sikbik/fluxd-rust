@@ -98,6 +98,7 @@ fn fusion_follows_node_owners_and_preserves_manual_choice_on_reorder() {
                 value: crate::coin_control::CUMULUS_COLLATERAL_ZAT,
                 script_pubkey,
                 height: 1,
+                tx_version: None,
                 is_coinbase: false,
             }
             .encode(),

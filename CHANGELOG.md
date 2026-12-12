@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.5.0] - 2026-12-12 - Chain Validation and Wallet Recovery
+
+Version 0.5.0 updates historical validation and recovery. Keep an independent backup before upgrading.
+
+### Updated
+
+- A synced node can release memory held by its database after catch-up. The stats endpoint now shows read cache usage and capacity separately from the write buffer.
+- The container keeps RPC and the dashboard on its own loopback interface. Use the container CLI for local access. The dashboard uses port 18080 in the container and the sample systemd service.
+- Release builds use the pinned compiler and check the native binaries on Linux x86_64, Linux ARM64 and macOS ARM64 before packaging. The Linux release also has to pass a local chain comparison with C++ v9.1.0, wallet restore and a Sapling spend before publication.
+- Build a foreground validator without the wallet, RPC, dashboard or light servers using --no-default-features. Standard builds keep the operator tools.
+- Use --regtest-pon with --regtest and a fresh test directory to replay C++ v9.1.0 PoN blocks. Regular regtest keeps its existing schedule.
+- Peers receive smaller transaction announcements at randomized intervals instead of a full list every minute. Fee replacement remains a local submission policy. A replacement might never reach a miner.
+- Encrypted peer connections use the Flux-specific service flag FLUX_V2 and report flux-v2 in peer details. Older peers can still use plaintext when strict mode is off.
+- backupwallet and the terminal now create a recovery directory with a manifest, a completion marker and wallet sidecars. Update backup scripts to copy the entire directory. Use wallet restore-bundle to restore into a new data directory.
+- The database upgrades from schema 2 to 3 in place. Back up the data directory first. Older binaries cannot read schema 3.
+- New snapshots use format 2 and state commitment V4. Existing format 1 snapshots and in-progress V3 background checks remain supported.
+
+### Fixed
+
+- Hash and timelock vaults check which transaction spent the funds before showing a confirmation. A reorganization can reverse a confirmation. It cannot hide a preimage already disclosed. Restored wallets retry missing spend evidence and warn when disclosure history is incomplete.
+- The Sapling and Sprout provers verify parameter files and retry initialization after a correction. Proxy startup checks local parameter integrity when parameter fetching is enabled.
+- PoN header requests resume as blocks arrive. Nodes at the same tip wait for new headers after an empty reply. The downloader releases large checkpoint buffers after use. Sparse undo files no longer cause a scan of millions of unrelated block heights at rollover.
+- Rebuild timestamp coverage independently with --reindex-timestampindex. The upgrade guide describes index dependencies, minting recovery and the new backup format.
+- The node retains rollback data and pauses minting during interrupted fork switches. After a chain reorganization, it rechecks transactions and restores eligible parents before their children. Block recovery and peer reads run outside the network event loop.
+- The node serves optional indexes only when they cover the active tip. A selective rebuild updates the database version before clearing old rows. Rebuild older indexes once to establish their coverage.
+- gettxout works without a transaction index. An older coin whose origin was already pruned reports a null transaction version.
+- The node checks the full sequence of compact mainnet headers before saving them and keeps recent rollback data even when headers are far ahead of blocks.
+- Historical shielded transactions keep their proof and signature checks during initial sync. The default checkpoint shortcut applies only to transparent scripts.
+- Minting stops if the node cannot read or save its slot record. The terminal, getmininginfo and node metrics show the halt. Check the slot record and storage before restarting.
+- The node saves block and undo data before publishing database changes. Storage failures now reach the shutdown status.
+- UTXO totals and the new UTXO commitment come from one consistent view. The node removes the legacy zero-value genesis output on upgrade.
+- Command parsing tests use temporary data directories so local node settings cannot affect the results.
+
 ## [0.4.0] - 2026-12-11 - Terminal Navigation and Wallet Dashboard
 
 Version 0.4.0 makes the terminal easier to navigate on laptops and wide displays. Wallet actions now sit beside the balances, addresses and recovery information they affect.

@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable, Snapshot};
+use fjall::{
+    AbstractTree, Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable, Snapshot,
+};
 
 use crate::{Column, KeyValueStore, PrefixVisitor, ReadSnapshot, StoreError, WriteBatch, WriteOp};
 
@@ -12,6 +14,9 @@ const SLOW_COMMIT_LOG_INTERVAL_SECS: u64 = 30;
 const MIN_JOURNAL_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 const MIN_WRITE_BUFFER_BYTES: u64 = 1024 * 1024;
 const WRITE_BUFFER_ROTATE_INTERVAL_MS: u64 = 50;
+const QUIET_TIP_MEMTABLE_BYTES: u64 = 16 * 1024 * 1024;
+const QUIET_TIP_MAX_ROTATIONS: usize = 4;
+const QUIET_TIP_BULK_MIN_BYTES: u64 = 1024 * 1024;
 const DEFAULT_HOT_MEMTABLE_BYTES: u64 = 64 * 1024 * 1024;
 const MEDIUM_MEMTABLE_CAP_BYTES: u64 = 8 * 1024 * 1024;
 const COLD_MEMTABLE_CAP_BYTES: u64 = 2 * 1024 * 1024;
@@ -101,6 +106,8 @@ impl ReadSnapshot for FjallSnapshot {
 
 #[derive(Clone, Debug, Default)]
 pub struct FjallTelemetrySnapshot {
+    pub block_cache_bytes: u64,
+    pub block_cache_capacity_bytes: u64,
     pub write_buffer_bytes: u64,
     pub max_write_buffer_bytes: Option<u64>,
     pub journal_count: u64,
@@ -124,7 +131,7 @@ pub struct FjallTelemetrySnapshot {
     pub header_index_sealed_memtables: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FjallOptions {
     pub cache_bytes: Option<u64>,
     pub write_buffer_bytes: Option<u64>,
@@ -132,8 +139,25 @@ pub struct FjallOptions {
     pub memtable_bytes: Option<u32>,
     pub flush_workers: Option<usize>,
     pub compaction_workers: Option<usize>,
+    /// Sync every published batch by default. Positive intervals coalesce
+    /// journal syncs across commits, and None opts out of automatic syncs.
     pub fsync_ms: Option<u16>,
     pub reset_columns: Vec<Column>,
+}
+
+impl Default for FjallOptions {
+    fn default() -> Self {
+        Self {
+            cache_bytes: None,
+            write_buffer_bytes: None,
+            journal_bytes: None,
+            memtable_bytes: None,
+            flush_workers: None,
+            compaction_workers: None,
+            fsync_ms: Some(0),
+            reset_columns: Vec::new(),
+        }
+    }
 }
 
 impl FjallOptions {
@@ -264,7 +288,7 @@ impl FjallStore {
             max_write_buffer_bytes: clamped_write_buffer,
             max_journal_bytes: clamped_journal,
             fsync_interval_ms: options.fsync_ms.map(u64::from),
-            last_fsync_ms: AtomicU64::new(now_millis()),
+            last_fsync_ms: AtomicU64::new(0),
             started_at: Instant::now(),
             last_wb_rotate_elapsed_ms: AtomicU64::new(0),
             flushes_completed: AtomicU64::new(0),
@@ -301,21 +325,21 @@ impl FjallStore {
         }
     }
 
-    fn note_column_written(&self, column: Column, bytes: u64) {
-        self.note_column_written_index(column.index(), bytes);
-    }
-
-    fn enforce_write_buffer_budget(&self) {
+    fn enforce_write_buffer_budget(&self) -> Result<(), StoreError> {
         let Some(limit) = self.max_write_buffer_bytes else {
-            return;
+            return Ok(());
         };
         if self.db.write_buffer_size() <= limit {
-            return;
+            return Ok(());
         }
         let elapsed_ms = (self.started_at.elapsed().as_millis() as u64).saturating_add(1);
+        self.rotate_over_budget_at(elapsed_ms)
+    }
+
+    fn rotate_over_budget_at(&self, elapsed_ms: u64) -> Result<(), StoreError> {
         let last = self.last_wb_rotate_elapsed_ms.load(Ordering::Relaxed);
         if last != 0 && elapsed_ms.saturating_sub(last) < WRITE_BUFFER_ROTATE_INTERVAL_MS {
-            return;
+            return Ok(());
         }
 
         let mut best_idx = None;
@@ -333,19 +357,81 @@ impl FjallStore {
             }
         }
         let Some(idx) = best_idx else {
-            return;
+            return Ok(());
         };
         if self
             .last_wb_rotate_elapsed_ms
             .compare_exchange(last, elapsed_ms, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
-            return;
+            return Ok(());
         }
         self.column_written_bytes[idx].store(0, Ordering::Relaxed);
         if let Some(ks) = self.keyspaces.get(idx) {
-            let _ = ks.rotate_memtable();
+            ks.rotate_memtable().map_err(map_err)?;
         }
+        Ok(())
+    }
+
+    /// Called only under the clean overlay's read lock. Each call queues a
+    /// limited amount of work for Fjall's workers and never waits for a flush.
+    pub(crate) fn trim_idle_memtables(&self) -> Result<usize, StoreError> {
+        if self.db.write_buffer_size() == 0
+            || self
+                .keyspaces
+                .iter()
+                .any(|ks| ks.sealed_memtable_count() != 0)
+        {
+            return Ok(0);
+        }
+        // Fjall 3.1 subtracts flushed bytes from the write buffer even when
+        // old versions still retain the sealed memtables. The history sum can
+        // count a shared table more than once, so use it only as a hint.
+        let retained = self.estimated_memtable_bytes();
+        if retained <= QUIET_TIP_MEMTABLE_BYTES
+            || self.db.supervisor.snapshot_tracker.open_snapshots() != 0
+        {
+            return Ok(0);
+        }
+
+        let mut candidates: Vec<_> = self
+            .keyspaces
+            .iter()
+            .enumerate()
+            .map(|(idx, ks)| (ks.tree.active_memtable().size(), idx))
+            .filter(|&(bytes, _)| bytes > 0)
+            .collect();
+        candidates.sort_unstable_by_key(|&(bytes, _)| std::cmp::Reverse(bytes));
+        // Rotation runs version GC before its own flush has finished. GC
+        // keeps the newest version below the snapshot watermark, which can
+        // lag the last flush by one sequence number. Reserve up to two small
+        // tables for later polls to advance it. Never synthesize writes.
+        let count = candidates
+            .len()
+            .saturating_sub(2)
+            .clamp(1, QUIET_TIP_MAX_ROTATIONS);
+        let mut rotated = 0;
+        for (bytes, idx) in candidates.into_iter().take(count) {
+            if rotated > 0 && bytes < QUIET_TIP_BULK_MIN_BYTES {
+                break;
+            }
+            if self.keyspaces[idx].rotate_memtable().map_err(map_err)? {
+                self.column_written_bytes[idx].store(0, Ordering::Relaxed);
+                rotated += 1;
+            }
+        }
+        fluxd_log::log_debug!(
+            "Quiet tip rotated {rotated} Fjall memtables (estimated {retained} B before rotation, block cache {} of {} B)",
+            self.db.cache_size(),
+            self.db.cache_capacity()
+        );
+        Ok(rotated)
+    }
+
+    fn estimated_memtable_bytes(&self) -> u64 {
+        self.keyspaces.iter().fold(0u64, |sum, ks| {
+            sum.saturating_add(ks.tree.version_memtable_size_sum())
+        })
     }
 
     pub fn telemetry_snapshot(&self) -> FjallTelemetrySnapshot {
@@ -362,6 +448,8 @@ impl FjallStore {
             self.keyspace_telemetry(Column::HeaderIndex);
 
         FjallTelemetrySnapshot {
+            block_cache_bytes: self.db.cache_size(),
+            block_cache_capacity_bytes: self.db.cache_capacity(),
             write_buffer_bytes: self.db.write_buffer_size(),
             max_write_buffer_bytes: self.max_write_buffer_bytes,
             journal_count: self.db.journal_count() as u64,
@@ -399,6 +487,10 @@ impl FjallStore {
 }
 
 impl KeyValueStore for FjallStore {
+    fn batch_is_durable(&self) -> bool {
+        self.fsync_interval_ms == Some(0)
+    }
+
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let ks = self.keyspace(column)?;
         let value = ks.get(key).map_err(map_err)?;
@@ -406,19 +498,15 @@ impl KeyValueStore for FjallStore {
     }
 
     fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
-        let ks = self.keyspace(column)?;
-        ks.insert(key, value).map_err(map_err)?;
-        self.note_column_written(column, (key.len().saturating_add(value.len())) as u64);
-        self.enforce_write_buffer_budget();
-        Ok(())
+        let mut batch = WriteBatch::new();
+        batch.put(column, key, value);
+        self.write_batch(&batch)
     }
 
     fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
-        let ks = self.keyspace(column)?;
-        ks.remove(key).map_err(map_err)?;
-        self.note_column_written(column, key.len() as u64);
-        self.enforce_write_buffer_budget();
-        Ok(())
+        let mut batch = WriteBatch::new();
+        batch.delete(column, key);
+        self.write_batch(&batch)
     }
 
     fn scan_prefix(
@@ -469,7 +557,10 @@ impl KeyValueStore for FjallStore {
 
     fn sync(&self) -> Result<(), StoreError> {
         self.db.persist(PersistMode::SyncData).map_err(map_err)?;
-        self.last_fsync_ms.store(now_millis(), Ordering::Relaxed);
+        self.last_fsync_ms.fetch_max(
+            self.started_at.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
         self.flushes_completed.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -482,7 +573,7 @@ impl KeyValueStore for FjallStore {
         let mut sync_now_ms = None;
         let mut persist_mode = PersistMode::Buffer;
         if let Some(interval_ms) = self.fsync_interval_ms {
-            let now = now_millis();
+            let now = self.started_at.elapsed().as_millis() as u64;
             let last = self.last_fsync_ms.load(Ordering::Relaxed);
             if now.saturating_sub(last) >= interval_ms {
                 persist_mode = PersistMode::SyncData;
@@ -518,9 +609,9 @@ impl KeyValueStore for FjallStore {
                 self.note_column_written_index(idx, bytes);
             }
         }
-        self.enforce_write_buffer_budget();
+        self.enforce_write_buffer_budget()?;
         if let Some(now) = sync_now_ms {
-            self.last_fsync_ms.store(now, Ordering::Relaxed);
+            self.last_fsync_ms.fetch_max(now, Ordering::Relaxed);
             self.flushes_completed.fetch_add(1, Ordering::Relaxed);
         }
         let elapsed = commit_start.elapsed();
@@ -549,13 +640,6 @@ impl KeyValueStore for FjallStore {
     }
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 fn map_err(err: fjall::Error) -> StoreError {
     StoreError::Backend(err.to_string())
 }
@@ -572,6 +656,135 @@ mod tests {
             .as_nanos();
         dir.push(format!("fluxd_fjall_{tag}_{}_{nanos}", std::process::id()));
         dir
+    }
+
+    #[test]
+    fn quiet_tip_defers_to_snapshots_and_batches_then_releases_retained_versions() {
+        use crate::overlay::WriteOverlayStore;
+
+        let dir = temp_store_dir("quiet_tip");
+        let opts = FjallOptions {
+            cache_bytes: Some(3 << 20),
+            memtable_bytes: Some(8 << 20),
+            write_buffer_bytes: Some(40 << 20),
+            fsync_ms: None,
+            ..Default::default()
+        };
+        let store = WriteOverlayStore::new(FjallStore::open_with_options(&dir, opts).unwrap());
+        let db = store.inner();
+        store.put(Column::Meta, b"tip", b"old").unwrap();
+        assert_eq!(store.trim_idle_memtables().unwrap(), 0);
+        let hot = [
+            Column::Utxo,
+            Column::TxIndex,
+            Column::SpentIndex,
+            Column::BlockHeader,
+        ];
+        for n in 0u32..4 {
+            let mut batch = WriteBatch::new();
+            for col in hot {
+                for i in 0..256 {
+                    batch.put(col, (n * 256 + i).to_be_bytes(), [n as u8; 4096]);
+                }
+            }
+            store.write_batch(&batch).unwrap();
+        }
+        store.put(Column::HeightIndex, b"height", b"hash").unwrap();
+        assert!(db.db.write_buffer_size() > QUIET_TIP_MEMTABLE_BYTES);
+        let snapshot = store.snapshot();
+        store.put(Column::Meta, b"tip", b"new").unwrap();
+        assert_eq!(store.trim_idle_memtables().unwrap(), 0);
+        assert_eq!(snapshot.get(Column::Meta, b"tip").unwrap().unwrap(), b"old");
+        drop(snapshot);
+
+        store.enable_buffering().unwrap();
+        store.delete(Column::Utxo, &0u32.to_be_bytes()).unwrap();
+        assert_eq!(store.trim_idle_memtables().unwrap(), 0);
+        assert!(db.get(Column::Utxo, &0u32.to_be_bytes()).unwrap().is_some());
+        store.sync().unwrap();
+        store.disable_if_clean().unwrap();
+        assert_eq!(store.trim_idle_memtables().unwrap(), 4);
+        assert!(hot
+            .iter()
+            .all(|&c| db.keyspace(c).unwrap().tree.active_memtable().is_empty()));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let wait = || {
+            while db.db.write_buffer_size() > QUIET_TIP_MEMTABLE_BYTES
+                || db
+                    .keyspaces
+                    .iter()
+                    .any(|ks| ks.sealed_memtable_count() != 0)
+            {
+                assert!(Instant::now() < deadline, "worker flush timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Workers can advance GC between rotations. Allow both small
+        // keyspaces to drive GC, stopping as soon as memory is below budget.
+        for _ in 0..2 {
+            wait();
+            if store.trim_idle_memtables().unwrap() == 0 {
+                break;
+            }
+        }
+        wait();
+        assert_eq!(store.trim_idle_memtables().unwrap(), 0);
+        assert!(db.estimated_memtable_bytes() <= QUIET_TIP_MEMTABLE_BYTES);
+        let telemetry = db.telemetry_snapshot();
+        assert_eq!(telemetry.block_cache_capacity_bytes, 3 << 20);
+        assert_eq!(telemetry.block_cache_bytes, db.db.cache_size());
+        assert_eq!(db.max_write_buffer_bytes, Some(40 << 20));
+        assert_eq!(db.column_memtable_bytes[Column::Utxo.index()], 8 << 20);
+        assert_eq!(db.telemetry_snapshot().flushes_completed, 1);
+        assert!(!db.batch_is_durable());
+
+        store.put(Column::Utxo, b"resumed", b"value").unwrap();
+        store.sync().unwrap();
+        drop(store);
+        let reopened = FjallStore::open(&dir).unwrap();
+        assert_eq!(reopened.get(Column::Meta, b"tip").unwrap().unwrap(), b"new");
+        assert_eq!(
+            reopened.get(Column::Utxo, &0u32.to_be_bytes()).unwrap(),
+            None
+        );
+        assert_eq!(
+            reopened.get(Column::Utxo, b"resumed").unwrap().unwrap(),
+            b"value"
+        );
+        for col in hot {
+            assert_eq!(
+                reopened.get(col, &1023u32.to_be_bytes()).unwrap().unwrap(),
+                vec![3; 4096]
+            );
+        }
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_syncs_every_published_batch_and_respects_explicit_opt_out() {
+        for (setting, expected) in [(FjallOptions::default().fsync_ms, 3), (None, 0)] {
+            let dir = temp_store_dir("durability");
+            let store = FjallStore::open_with_options(
+                &dir,
+                FjallOptions {
+                    fsync_ms: setting,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            store.put(Column::Meta, b"old", b"1").unwrap();
+            let mut batch = WriteBatch::new();
+            batch.put(Column::Meta, b"tip", b"2");
+            batch.put(Column::BlockIndex, b"hash", b"location");
+            store.write_batch(&batch).unwrap();
+            store.delete(Column::Meta, b"old").unwrap();
+            assert_eq!(store.telemetry_snapshot().flushes_completed, expected);
+            store.sync().unwrap();
+            assert_eq!(store.telemetry_snapshot().flushes_completed, expected + 1);
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -633,12 +846,22 @@ mod tests {
             "expected write-buffer enforcement to rotate even when all columns are < 128 KiB"
         );
 
-        // Immediate follow-up checks within the 50ms cooldown must be rate-limited.
-        store.enforce_write_buffer_budget();
+        // Syncing a batch can itself take longer than the cooldown. Exercise
+        // both sides of the boundary independent of disk and scheduler load.
+        let deadline = first_rotate_ts + WRITE_BUFFER_ROTATE_INTERVAL_MS;
+        store.rotate_over_budget_at(deadline - 1).expect("cooldown");
         assert_eq!(
             store.last_wb_rotate_elapsed_ms.load(Ordering::Relaxed),
             first_rotate_ts,
             "consecutive calls within cooldown must not thrash rotations"
+        );
+
+        store
+            .rotate_over_budget_at(deadline)
+            .expect("next rotation");
+        assert_eq!(
+            store.last_wb_rotate_elapsed_ms.load(Ordering::Relaxed),
+            deadline
         );
 
         let mut saw_segment = false;

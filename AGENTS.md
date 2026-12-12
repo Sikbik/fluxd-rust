@@ -18,7 +18,15 @@
 | `crates/storage` | `KeyValueStore` trait, Fjall 3.1 backend, write-back IBD overlay, flatfile block/undo store |
 | `crates/chainstate` | UTXO set, block connect/disconnect, reorgs, snapshots, GCS block filters, secondary indexes |
 | `crates/log` | Zero-dependency structured logger with bounded ring buffer for TUI and `/logs` |
-| `crates/node` | P2P (`p2p.rs`, `p2p_server.rs`, `socks5.rs`, `bip324.rs`), mempool, JSON-RPC, wallet, SSP 2-of-2, PQ vaults, TUI, dashboard, `fluxd-cli` |
+| `crates/crypto` | Key derivation and system randomness |
+| `crates/p2p` | Peer messages, Flux v2 transport, service negotiation and SOCKS5 |
+| `crates/rpc` | Shared HTTP client and server framing |
+| `crates/wallet` | HD keys and mnemonic handling |
+| `crates/vaults` | Hash vaults, timelocks and SSP script and signing routines |
+| `crates/cold` | Offline transaction review, signing and QR framing |
+| `crates/lightserver` | Electrum and Esplora protocol helpers and request limits |
+| `crates/tui` | Terminal graphics and chart rendering |
+| `crates/node` | Chain sync, peer and mempool policy, service integration, wallet storage and command dispatch |
 | `tools/changelog` | Zero-dependency Python release versioning, changelog validator, and GitHub Release publisher |
 
 Keep new features modular: put substantive new logic in dedicated modules rather than growing `main.rs`, `rpc.rs`, or `tui.rs` unnecessarily.
@@ -57,9 +65,15 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -A clippy::too_many_arguments -A clippy::type_complexity -A clippy::large_enum_variant
 cargo test --workspace --locked
 cargo test -p fluxd-storage --features fjall --locked
+cargo clippy -p fluxd --no-default-features --all-targets --locked -- -D warnings -A clippy::too_many_arguments -A clippy::type_complexity -A clippy::large_enum_variant
+python3 -B scripts/test_isolated.py cargo test -p fluxd --no-default-features --locked
+cargo build --locked -p fluxd --bin fluxd-rust --no-default-features --target-dir target/validator
+FLUXD_VALIDATOR_BIN="$PWD/target/validator/debug/fluxd-rust" python3 -B scripts/test_validator.py
 python3 -B -m unittest discover -s tools/changelog -p "test_*.py"
 python3 -B tools/changelog/changelog.py check --base-ref origin/development --notify-main-ref origin/main --require-entry
 ```
+
+On Linux run the validator smoke test in a private loopback-only network namespace to include its unavailable-proxy checks. For example, use `unshare -Urn bash -ec 'ip link set lo up; FLUXD_VALIDATOR_BIN="$PWD/target/validator/debug/fluxd-rust" exec python3 -B scripts/test_validator.py'` where user namespaces are enabled.
 
 If `Cargo.lock` or any dependency changes, also run:
 

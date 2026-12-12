@@ -76,6 +76,7 @@ impl AssumeUtxoBgHealth {
         }
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub(crate) fn last_alert(&self) -> Option<String> {
         self.last_alert.lock().ok().and_then(|guard| guard.clone())
     }
@@ -326,7 +327,8 @@ fn open_shadow_chainstate(
     backend: Backend,
     verify_root: &std::path::Path,
     state: &AssumeUtxoState,
-) -> Result<ChainState<Store>, String> {
+    shutdown: watch::Sender<bool>,
+) -> Result<Arc<ChainState<Store>>, String> {
     let expected_marker = expected_shadow_marker(state);
     let marker_path = verify_root.join(SHADOW_SNAPSHOT_MARKER);
     if verify_root.exists() {
@@ -381,13 +383,20 @@ fn open_shadow_chainstate(
     let undo = FlatFileStore::new_with_prefix(&blocks_dir, "undo", DEFAULT_MAX_FLATFILE_SIZE)
         .map_err(|err| format!("failed to open AssumeUTXO shadow undo flatfiles: {err}"))?;
 
-    Ok(ChainState::new_with_utxo_cache_capacity_and_options(
-        shadow_store,
-        blocks,
-        undo,
+    let shadow = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+        Arc::clone(&shadow_store),
+        blocks.with_durability(Arc::clone(shadow_store.durability())),
+        undo.with_durability(Arc::clone(shadow_store.durability())),
         50_000,
         ChainStateOptions::lite(),
-    ))
+    ));
+    crate::configure_durability(&shadow, shutdown);
+    if matches!(backend, Backend::Fjall) {
+        shadow
+            .recover_flatfiles_on_startup()
+            .map_err(|e| format!("AssumeUTXO shadow flatfile recovery failed: {e}"))?;
+    }
+    Ok(shadow)
 }
 
 fn load_local_block_bytes(
@@ -593,7 +602,12 @@ async fn run_validation_session(
         if *cfg.shutdown_rx.borrow() {
             return SessionOutcome::Finished;
         }
-        match open_shadow_chainstate(cfg.backend, verify_root, &initial_state) {
+        match open_shadow_chainstate(
+            cfg.backend,
+            verify_root,
+            &initial_state,
+            cfg.shutdown_tx.clone(),
+        ) {
             Ok(shadow) => break shadow,
             Err(err) => {
                 let alert = format!(
@@ -1393,6 +1407,73 @@ mod tests {
         (src_cs, params, flags, raw_blocks)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn shadow_directory_sync_failure_halts_future_publication() {
+        use fluxd_chainstate::assumeutxo::{AssumeUtxoStatus, CommitmentVersion};
+        use fluxd_storage::KeyValueStore;
+        let dir = TempDirGuard::new("shadow-fsync");
+        let (_primary, params, flags, raw) = build_trustless_regtest_chain(dir.path(), 0);
+        let state = AssumeUtxoState {
+            commitment_version: CommitmentVersion::V4,
+            snapshot_height: 0,
+            snapshot_block_hash: raw[0].0,
+            snapshot_file_sha256: [0; 32],
+            snapshot_state_commitment: [0; 32],
+            background_validated_height: -1,
+            status: AssumeUtxoStatus::ActiveValidating,
+            started_at_unix: 1,
+            verified_at_unix: None,
+        };
+        let (shutdown, stopped) = watch::channel(false);
+        let root = dir.path().join("shadow");
+        let shadow = open_shadow_chainstate(Backend::Fjall, &root, &state, shutdown).unwrap();
+        shadow.try_set_flatfile_sync_on_append(false).unwrap();
+        let block = Block::consensus_decode(&raw[0].1).unwrap();
+        let mut headers = WriteBatch::new();
+        shadow
+            .insert_headers_batch_with_pow(
+                std::slice::from_ref(&block.header),
+                &params.consensus,
+                &mut headers,
+                true,
+            )
+            .unwrap();
+        shadow.commit_batch(headers).unwrap();
+        let batch = shadow
+            .connect_block(
+                &block,
+                0,
+                &params,
+                &flags,
+                false,
+                None,
+                None,
+                Some(&raw[0].1),
+                None,
+            )
+            .unwrap();
+        // The buffered file remains open but syncing its directory now fails.
+        fs::rename(root.join("blocks"), root.join("offline")).unwrap();
+        let err = shadow.commit_batch(batch).unwrap_err();
+        assert!(
+            matches!(err, fluxd_chainstate::state::ChainStateError::Store(_)),
+            "{err}"
+        );
+        assert!(*stopped.borrow());
+        fs::rename(root.join("offline"), root.join("blocks")).unwrap();
+        assert!(shadow.store().put(Column::Meta, b"next", b"write").is_err());
+        drop(shadow);
+        let (shutdown, _stopped) = watch::channel(false);
+        let recovered = open_shadow_chainstate(Backend::Fjall, &root, &state, shutdown).unwrap();
+        assert!(recovered.best_block().unwrap().is_none());
+        assert!(recovered
+            .store()
+            .get(Column::Meta, b"next")
+            .unwrap()
+            .is_none());
+    }
+
     fn make_bg_config(
         primary_chainstate: Arc<ChainState<Store>>,
         params: Arc<ChainParams>,
@@ -1548,6 +1629,7 @@ mod tests {
             ChainStateOptions::standard(),
         ));
         cs.save_assumeutxo_state(&AssumeUtxoState {
+            commitment_version: fluxd_chainstate::assumeutxo::CommitmentVersion::V4,
             snapshot_height: 10,
             snapshot_block_hash: [0x11; 32],
             snapshot_file_sha256: [0x22; 32],
@@ -1593,6 +1675,7 @@ mod tests {
         ));
         // ActiveValidating snapshot at height 5 with missing historical blocks/index -> pure stall.
         cs.save_assumeutxo_state(&AssumeUtxoState {
+            commitment_version: fluxd_chainstate::assumeutxo::CommitmentVersion::V4,
             snapshot_height: 5,
             snapshot_block_hash: [0xaa; 32],
             snapshot_file_sha256: [0xbb; 32],
@@ -1779,6 +1862,7 @@ mod tests {
                     Backend::Fjall,
                     &dst_dir.join(ASSUMEUTXO_VERIFY_DIR),
                     &state,
+                    cfg.shutdown_tx.clone(),
                 )
                 .expect("open fjall shadow");
                 let mut pre = BackgroundChainValidator::new(

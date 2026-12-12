@@ -1,0 +1,162 @@
+"""Cross-check release daemons on isolated regtest with pre-provisioned public parameters."""
+
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import time
+import unittest
+
+from shadow_sync_compare import total_amount_zat
+from test_daemon import HOST, REGTEST_GENESIS, RegtestCase
+from test_validator import sync_validator
+
+
+class Differential(RegtestCase):
+    def setUp(self):
+        super().setUp()
+        self.cpp_bin = Path(os.environ["FLUX_CPP_BIN_DIR"]).resolve()
+        self.reader = Path(os.environ["FLUX_CPP_UTXO_READER"]).resolve()
+        params = Path(os.environ["FLUXD_PARAMS_DIR"]).resolve(strict=True)
+        (self.root / ".zcash-params").symlink_to(params, target_is_directory=True)
+
+    def start_cpp(self, name):
+        root = self.root / name
+        root.mkdir(mode=0o700)
+        conf = root / "flux.conf"
+        conf.write_text(f"rpcuser=regtest\nrpcpassword={secrets.token_hex(32)}\n")
+        conf.chmod(0o600)
+        opts = ["-regtest", f"-datadir={root}", f"-conf={conf}", f"-rpcport={self.free_port()}"]
+        log = (root / "node.log").open("ab")
+        self.addCleanup(log.close)
+        proc = subprocess.Popen(
+            [self.cpp_bin / "fluxd", *opts, "-daemon=0", "-server=1", "-printtoconsole=1",
+             "-showmetrics=0", "-listen=0", "-dnsseed=0", "-discover=0", "-connect=0",
+             "-listenonion=0", "-upnp=0", "-dbcache=64", "-par=2", "-rpcbind=127.0.0.1"],
+            env=self.env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+
+        self.addCleanup(cleanup)
+
+        def call(*args):
+            return subprocess.run([self.cpp_bin / "flux-cli", *opts, *args], env=self.env,
+                                  capture_output=True, timeout=90, check=True).stdout.strip()
+
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            self.assertIsNone(proc.poll(), f"{name} exited during regtest startup")
+            try:
+                block = call("getbestblockhash")
+            except subprocess.CalledProcessError:
+                time.sleep(0.2)
+                continue
+            self.assertEqual(block.decode(), REGTEST_GENESIS)
+            return proc, call
+        self.fail("C++ regtest did not become ready")
+
+    def assert_snapshot(self, cpp):
+        cpp_chain = json.loads(cpp("getblockchaininfo"))
+        rust_chain = json.loads(self.cli("rust", "getblockchaininfo"))
+        for key in ("chaintip", "nextblock"):
+            self.assertEqual(cpp_chain["consensus"][key], rust_chain["consensus"][key], key)
+        cpp_info = cpp("gettxoutsetinfo")
+        rust_info = self.cli("rust", "gettxoutsetinfo")
+        left = json.loads(cpp_info, parse_float=Decimal)
+        right = json.loads(rust_info, parse_float=Decimal)
+        for key in ("height", "bestblock", "transactions", "txouts", "hash_serialized"):
+            self.assertEqual(left[key], right[key], key)
+        self.assertEqual(total_amount_zat(left), total_amount_zat(right))
+        return cpp_info, rust_info
+
+    def test_chain_and_reorg(self):
+        rust = self.start("rust", "--no-v2transport", "--tx-peers", "0", "--verify-all-scripts", "--regtest-pon")
+        reference, cpp = self.start_cpp("reference")
+        self.assert_snapshot(cpp)
+        self.assertEqual(self.cli("rust", "getbestblockhash").decode(), REGTEST_GENESIS)
+        # The regtest PoN template pays a fixed address and uses the clock
+        # to distinguish branches. Keep all generated times in the past.
+        base = int(time.time()) - 1200
+        cpp("setmocktime", str(base))
+        original = json.loads(cpp("generate", "3"))
+        self.assertEqual(len(original), 3)
+        for block_hash in original:
+            raw = cpp("getblock", block_hash, "0").decode()
+            self.assertIn(self.cli("rust", "submitblock", raw), (b"", b"null"))
+            self.assertEqual(self.cli("rust", "getbestblockhash").decode(), block_hash)
+        self.assert_snapshot(cpp)
+
+        # A non-positive compact target cannot extend the current chain. Both
+        # clients must reject it and leave their selected chain untouched.
+        sample = bytearray.fromhex(cpp("getblock", original[-1], "0").decode())
+        sample[4:36] = bytes.fromhex(original[-1])[::-1]
+        sample[104:108] = bytes(4)
+        for call in (cpp, lambda *args: self.cli("rust", *args)):
+            rejection = call("submitblock", sample.hex())
+            self.assertNotIn(rejection, (b"", b"null", b"duplicate"))
+            self.assertEqual(call("getbestblockhash").decode(), original[-1])
+        self.assert_snapshot(cpp)
+
+        # Create a competing branch in C++ and feed just the new bodies
+        # through Rust's normal submission and activation paths.
+        cpp("invalidateblock", original[1])
+        cpp("setmocktime", str(base + 30))
+        replacement = json.loads(cpp("generate", "3"))
+        self.assertNotEqual(replacement[0], original[1])
+        for block_hash in replacement:
+            self.cli("rust", "submitblock", cpp("getblock", block_hash, "0").decode())
+        self.assertEqual(self.cli("rust", "getbestblockhash").decode(), replacement[-1])
+        self.assert_snapshot(cpp)
+        # Cross the first difficulty window and subsidy reduction.
+        extension = json.loads(cpp("generate", "97"))
+        self.assertEqual(len(extension), 97)
+        for height, block_hash in enumerate(extension, 5):
+            raw = cpp("getblock", block_hash, "0").decode()
+            self.assertIn(self.cli("rust", "submitblock", raw), (b"", b"null"), height)
+        self.assertEqual(self.cli("rust", "getbestblockhash").decode(), extension[-1])
+        cpp_info, rust_info = self.assert_snapshot(cpp)
+        cpp("stop")
+        self.assertEqual(reference.wait(timeout=45), 0)
+        self.stop(rust, "rust")
+        # The ordinary regtest daemon must refuse this PoN history.
+        mismatch = subprocess.run(self.command("rust", "--db-integrity"), env=self.env,
+                                  capture_output=True, timeout=20)
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn(b"--regtest-pon", mismatch.stdout + mismatch.stderr)
+        # An optional independent validator must sync from this peer over P2P.
+        peer = f"{HOST}:{self.free_port()}" if os.environ.get("FLUXD_VALIDATOR_BIN") else None
+        listen = ["--p2p-addr", peer] if peer else []
+        reopened = self.start("rust", *listen, "--regtest-pon", "--verify-all-scripts",
+                              "--no-v2transport", "--tx-peers", "0")
+        self.assertEqual(self.cli("rust", "getbestblockhash").decode(), extension[-1])
+        # Keyspace compaction changes allocation at shutdown. Every logical
+        # field, including both commitments and the pool balances, must match.
+        before = json.loads(rust_info, parse_float=Decimal)
+        after = json.loads(self.cli("rust", "gettxoutsetinfo"), parse_float=Decimal)
+        for snapshot in (before, after):
+            snapshot.pop("disk_size")
+        self.assertEqual(after, before)
+        if peer:
+            sync_validator(self, 101, extension[-1], after["txouts"], peer, after["total_amount_zat"])
+        self.stop(reopened, "rust")
+        (self.root / "cpp.json").write_bytes(cpp_info)
+        (self.root / "rust.json").write_bytes(rust_info)
+        subprocess.run([sys.executable, "-B", Path(__file__).with_name("cpp_utxo_commitment.py"),
+                        "--reader", self.reader,
+                        "--chainstate", self.root / "reference" / "regtest" / "chainstate",
+                        "--cpp-info", self.root / "cpp.json", "--rust-info", self.root / "rust.json"],
+                       env=self.env, check=True, timeout=30)
+
+
+if __name__ == "__main__":
+    unittest.main()

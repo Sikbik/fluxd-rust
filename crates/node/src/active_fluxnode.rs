@@ -113,6 +113,7 @@ pub struct ActiveFluxnodeIdentity {
     pub fluxbench_daemon_path: Option<PathBuf>,
     pub fluxbench_cli_path: Option<PathBuf>,
     pon_minter_running: AtomicBool,
+    pon_minter_halt: std::sync::OnceLock<&'static str>,
     pon_blocks_minted: AtomicU64,
     runtime: Mutex<ActiveFluxnodeRuntimeStatus>,
     managed_bench_child: Mutex<Option<Child>>,
@@ -202,6 +203,7 @@ impl ActiveFluxnodeIdentity {
             fluxbench_daemon_path,
             fluxbench_cli_path,
             pon_minter_running: AtomicBool::new(false),
+            pon_minter_halt: std::sync::OnceLock::new(),
             pon_blocks_minted: AtomicU64::new(0),
             runtime: Mutex::new(ActiveFluxnodeRuntimeStatus {
                 last_tried_confirm_height: -100,
@@ -250,8 +252,25 @@ impl ActiveFluxnodeIdentity {
         self.pon_minter_running.store(running, Ordering::Release);
     }
 
+    /// A halted minter can only be reset by loading a fresh identity at startup.
+    /// Keep diagnostic paths and raw I/O errors in the local log only.
+    pub fn halt_pon_minter(&self, reason: &'static str) {
+        let _ = self.pon_minter_halt.set(reason);
+        self.pon_minter_running.store(false, Ordering::Release);
+    }
+
+    pub fn pon_minter_halt_reason(&self) -> Option<&'static str> {
+        self.pon_minter_halt.get().copied()
+    }
+
+    #[cfg(any(feature = "operator", test))]
+    pub fn is_pon_minter_halted(&self) -> bool {
+        self.pon_minter_halt_reason().is_some()
+    }
+
+    #[cfg(any(feature = "operator", test))]
     pub fn is_pon_minter_running(&self) -> bool {
-        self.pon_minter_running.load(Ordering::Acquire)
+        self.pon_minter_running.load(Ordering::Acquire) && !self.is_pon_minter_halted()
     }
 
     pub fn record_pon_block_minted(&self) {
@@ -1088,7 +1107,11 @@ pub fn try_manage_active_fluxnode<S: KeyValueStore>(
         .map(|h| h.height)
         .unwrap_or(best_block.height);
     // Do not attempt confirmations while still in IBD.
-    if best_header_height.saturating_sub(best_block.height) > 2 {
+    if crate::sync_gate::Activity::Confirm.waiting(
+        &params.consensus,
+        Some(&best_block),
+        best_header_height,
+    ) {
         return Ok(None);
     }
 
@@ -1200,6 +1223,7 @@ pub fn try_manage_active_fluxnode<S: KeyValueStore>(
     Ok(Some(txid))
 }
 
+#[cfg(feature = "operator")]
 #[derive(Clone, Debug)]
 pub struct ConfirmTxBroadcastOutcome {
     pub txid: Hash256,
@@ -1210,6 +1234,7 @@ pub struct ConfirmTxBroadcastOutcome {
 /// broadcasts a deterministic FluxNode confirmation transaction (backing the
 /// `createconfirmationtransaction` RPC used by FluxOS).
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "operator")]
 pub fn create_and_broadcast_confirm_tx<S: KeyValueStore>(
     identity: &ActiveFluxnodeIdentity,
     chainstate: &ChainState<S>,

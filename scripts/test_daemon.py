@@ -14,9 +14,10 @@ import unittest
 BIN = Path(os.environ.get("FLUXD_BIN_DIR", "target/release")).resolve()
 HOST = "127.0.0.1"
 REGTEST_GENESIS = "01998760a88dc2b5715f69d2f18c1d90e0b604612242d9099eaff3048dd1e0ce"
+GENESIS_COINBASE = "94c7aed6b2c67f1718006684bfc3b92081a2f19d59075691b189160d6f3aa13a"
 
 
-class DaemonTests(unittest.TestCase):
+class RegtestCase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="flux-regtest-")
         self.addCleanup(temp.cleanup)
@@ -51,7 +52,9 @@ class DaemonTests(unittest.TestCase):
         self.addCleanup(cleanup)
         # Probe the first available listener. Retrying a missing tip would hide
         # a startup race from clients that issue a request as soon as RPC binds.
-        deadline = time.monotonic() + 10
+        # Initial durable keyspace creation can take longer than 10 seconds
+        # on a busy disk. Keep probing the first RPC listener throughout.
+        deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             self.assertIsNone(proc.poll(), f"{name} exited during startup")
             if (self.root / name / "rpc.cookie").exists():
@@ -61,7 +64,7 @@ class DaemonTests(unittest.TestCase):
                 except OSError:
                     pass
             time.sleep(0.001)
-        self.fail(f"{name} did not start")
+        self.fail(f"{name} did not open the RPC listener in 45 seconds")
 
     def cli(self, name, *args):
         return subprocess.run([BIN / "fluxd-cli", "-regtest", f"-datadir={self.root / name}",
@@ -74,19 +77,35 @@ class DaemonTests(unittest.TestCase):
         for cookie in ("rpc.cookie", ".cookie", "rpc.regtest.cookie"):
             self.assertFalse((self.root / name / cookie).exists())
 
+
+class DaemonTests(RegtestCase):
     def test_health_and_shutdown(self):
-        for name, flags in (("standard", []), ("lite", ["--lite"]), ("index", ["--explorer"])):
+        # Public test vector for scalar one, with nonexistent collateral.
+        # Regtest disables external benchmarks. Never enable the minter here.
+        fluxnode = ["--txindex", "--fluxnode", "--no-pon-minter",
+                    "--fluxnodeoutpoint", "11" * 32, "--fluxnodeindex", "0",
+                    "--fluxnodeprivkey", "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87JcbXMTcA"]
+        for name, flags in (("standard", []), ("lite", ["--lite"]),
+                            ("fluxnode", fluxnode), ("index", ["--explorer"])):
             with self.subTest(name=name):
                 proc = self.start(name, *flags)
                 info = json.loads(self.cli(name, "getblockchaininfo"))
                 self.assertEqual(info["pruned"], name == "lite")
                 self.assertEqual(info["bestblockhash"], REGTEST_GENESIS)
+                self.assertFalse(info["initialblockdownload"])
+                # A successful null RPC result produces no CLI output.
+                self.assertEqual(self.cli(name, "gettxout", GENESIS_COINBASE, "0"), b"")
+                utxo = json.loads(self.cli(name, "gettxoutsetinfo"))
+                self.assertEqual(utxo["bestblock"], REGTEST_GENESIS)
+                self.assertEqual(utxo["txouts"], 0)
+                self.assertEqual(utxo["total_amount_zat"], 0)
+                self.assertRegex(utxo["utxo_commitment_v1"], r"^[0-9a-f]{64}$")
                 header = json.loads(self.cli(name, "getblockheader", info["bestblockhash"]))
                 self.assertEqual(header["hash"], info["bestblockhash"])
                 raw = self.cli(name, "getblockheader", info["bestblockhash"], "false")
                 self.assertTrue(bytes.fromhex(raw.decode()))
                 self.assertEqual(self.cli(name, "verifychain"), b"true")
-                if name != "index":
+                if name in ("standard", "lite"):
                     with self.assertRaises(subprocess.CalledProcessError) as error:
                         self.cli(name, "verifychain", "3")
                     self.assertIn(b"txindex", error.exception.stderr)
@@ -95,13 +114,17 @@ class DaemonTests(unittest.TestCase):
                                         timeout=15, check=True, capture_output=True)
                 report = json.loads(output.stdout)["verifychain"]
                 self.assertEqual(report["checked_blocks"], 1)
-                self.assertEqual(report["skipped_indexes"], [] if name == "index" else
-                                 ["txindex", "spentindex", "addressindex"])
+                expected = {"index": [], "fluxnode": ["spentindex", "addressindex"]}
+                self.assertEqual(report["skipped_indexes"], expected.get(
+                    name, ["txindex", "spentindex", "addressindex"]))
 
     def test_shutdown_with_regtest_peer(self):
         addr = f"{HOST}:{self.free_port()}"
         listener = self.start("listener", "--lite", "--p2p-addr", addr)
-        client = self.start("peer", "--addnode", addr)
+        stats_port = self.free_port()
+        client = self.start("peer", "--addnode", addr, "--header-peer", addr,
+                            "--header-peers", "1", "--tx-peers", "0",
+                            "--dashboard-addr", f"{HOST}:{stats_port}")
         for _ in range(100):
             if (json.loads(self.cli("listener", "getpeerinfo"))
                     and json.loads(self.cli("peer", "getpeerinfo"))):
@@ -109,6 +132,26 @@ class DaemonTests(unittest.TestCase):
             time.sleep(0.05)
         else:
             self.fail("manual regtest peers did not pair")
+        # A first reply at the same tip is normally empty. A capable
+        # peer should then wait for pushed headers until a liveness probe.
+        def header_requests():
+            conn = http.client.HTTPConnection(HOST, stats_port, timeout=5)
+            try:
+                conn.request("GET", "/stats")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                return json.loads(response.read())["header_request_batches"]
+            finally:
+                conn.close()
+
+        for _ in range(100):
+            if header_requests() > 0:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("no header probe reached the regtest peer")
+        time.sleep(0.25)
+        self.assertLessEqual(header_requests(), 4, "idle header probes should be paced")
         self.stop(client, "peer")
         self.stop(listener, "listener")
 
@@ -143,6 +186,7 @@ class DaemonTests(unittest.TestCase):
             self.assertIn(b"checkpoint", error.exception.stderr.lower())
         result = json.loads(self.cli("rpc", "loadtxoutset", str(snapshot), digest))
         self.assertEqual(result["tip_hash"].encode(), tip)
+        self.assertEqual(result["coins_loaded"], 0)
         self.assertEqual(server.wait(timeout=10), 0)
         self.check_import("rpc", [], tip)
         retry = subprocess.run(self.command("rpc", "snapshot", "serve"), env=self.env,

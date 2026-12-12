@@ -4,7 +4,7 @@ name: Release tag
 # push (or on manual dispatch on `main`), builds and uploads multi-platform
 # release archives and SHA256SUMS.txt via `release.yml`, and marks the release
 # published (creating tag `v<VERSION>` and setting Latest) ONLY after every
-# platform binary build and upload succeeds.
+# platform binary build, upload and regtest parity check succeeds.
 
 on:
   push:
@@ -61,9 +61,18 @@ jobs:
       id-token: write
       attestations: write
 
+  # The publisher creates its tag with github.token. Check the candidate
+  # directly, without depending on another workflow starting from that tag.
+  parity:
+    needs: [tag-release, attach-binaries]
+    if: needs.tag-release.outputs.draft == 'true'
+    uses: ./.github/workflows/parity.yml
+    with:
+      use_release_artifact: true
+
   publish-release:
     name: Publish verified GitHub Release
-    needs: [tag-release, attach-binaries]
+    needs: [tag-release, attach-binaries, parity]
     if: needs.tag-release.outputs.draft == 'true' && needs.tag-release.outputs.release_id != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10

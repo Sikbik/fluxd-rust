@@ -13,9 +13,9 @@ const V2_FLUXNODE_COLLAT_NIMBUS: Amount = 12_500 * COIN;
 const V2_FLUXNODE_COLLAT_STRATUS: Amount = 40_000 * COIN;
 
 pub fn block_subsidy(height: i32, params: &ConsensusParams) -> Amount {
-    if network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon) {
+    if params.pon_blocks_active(height) {
         let mut subsidy = params.pon_initial_subsidy as Amount * COIN;
-        let activation_height = params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height;
+        let activation_height = params.pon_schedule_origin();
         let blocks_since_pon = height.saturating_sub(activation_height);
         let years_elapsed = blocks_since_pon / params.pon_subsidy_reduction_interval;
         let reductions = years_elapsed.min(params.pon_max_reductions);
@@ -61,7 +61,7 @@ pub fn fluxnode_subsidy(
     tier: i32,
     params: &ConsensusParams,
 ) -> Amount {
-    if network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon) {
+    if params.pon_blocks_active(height) {
         const PON_INITIAL_TOTAL: Amount = 14 * COIN;
         const PON_CUMULUS_BASE: Amount = COIN;
         const PON_NIMBUS_BASE: Amount = 35 * COIN / 10;
@@ -134,7 +134,7 @@ pub fn fluxnode_collateral_matches_tier(
 }
 
 pub fn min_dev_fund_amount(height: i32, params: &ConsensusParams) -> Amount {
-    if !network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon) {
+    if !params.pon_blocks_active(height) {
         return 0;
     }
     let block_value = block_subsidy(height, params);

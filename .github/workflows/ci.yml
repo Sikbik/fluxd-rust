@@ -15,6 +15,7 @@ permissions:
   contents: read
 
 env:
+  RUSTUP_TOOLCHAIN: "1.99.1"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
@@ -25,8 +26,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt
       - run: cargo fmt --all --check
 
@@ -36,8 +38,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run cargo clippy
@@ -54,10 +57,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: python3 -B scripts/test_isolated.py cargo test --workspace --locked
       - name: Run Fjall storage durability tests
         run: cargo test -p fluxd-storage --features fjall --locked
       - name: Check parity comparison outcomes
@@ -104,7 +109,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binaries and verify the active crypto backend
         shell: bash
@@ -118,3 +125,7 @@ jobs:
           ./target/release/fluxd-cli --help
       - name: Exercise daemon startup, snapshots, diagnostics and shutdown on regtest
         run: python3 -B scripts/test_daemon.py
+      - name: Check offline wallet recovery and C++ UTXO commitment vectors
+        run: |
+          python3 -B scripts/test_wallet_recovery.py
+          python3 -B scripts/test_cpp_utxo_commitment.py

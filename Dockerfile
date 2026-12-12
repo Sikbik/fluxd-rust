@@ -1,36 +1,40 @@
-# For reproducible production images, pin both base images to immutable `@sha256:...` digests
-# (for example `rust:1-bookworm@sha256:<digest>` and `debian:bookworm-slim@sha256:<digest>`).
-FROM rust:1-bookworm AS builder
+# Pin the multi-platform indexes. See docs/CONTAINERS.md for refresh checks.
+FROM docker.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
     ca-certificates \
     cmake \
+    perl \
     pkg-config \
+    python3 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 
-# Copy only the Rust workspace and Cargo build config to keep build context minimal.
-# Note: `.cargo/config.toml` sets `--cfg curve25519_dalek_backend="serial"` to disable the
-# AVX-512 SIMD path (RUSTSEC-2026-0620). Do NOT set a custom `RUSTFLAGS` env var without
-# preserving `--cfg curve25519_dalek_backend="serial"`, because Cargo replaces rather than
-# merges `.cargo/config.toml` rustflags when `RUSTFLAGS` is set.
+# Use the compiler installed in the image without fetching rustfmt and Clippy.
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
+COPY Cargo.toml Cargo.lock rust-toolchain.toml VERSION ./
+# Keep the serial curve backend flags. RUSTFLAGS can override them.
 COPY .cargo/config.toml ./.cargo/config.toml
-COPY Cargo.toml Cargo.lock ./
+COPY scripts/check_release_backend.py ./scripts/
 COPY crates/ ./crates/
 
-RUN cargo build -p fluxd --release --locked --bins
+# Propagate Cargo failures even if the curve build script already succeeded.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN cargo build -p fluxd --release --locked --jobs "${CARGO_BUILD_JOBS:-2}" --bins --message-format=json-render-diagnostics | \
+    python3 -B scripts/check_release_backend.py
+RUN test "$(target/release/fluxd-rust --version)" = "fluxd-rust $(cat VERSION)"
 
-FROM debian:bookworm-slim
+FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
   && rm -rf /var/lib/apt/lists/*
 
-RUN useradd -r -u 10001 -m -d /home/fluxd fluxd \
-  && mkdir -p /data \
-  && chown fluxd:fluxd /data
+RUN useradd -r -U -u 10001 -m -d /home/fluxd fluxd \
+  && install -d -o fluxd -g fluxd -m 0700 /data
 
 COPY --from=builder /src/target/release/fluxd-rust /usr/local/bin/fluxd-rust
 COPY --from=builder /src/target/release/fluxd /usr/local/bin/fluxd
@@ -38,16 +42,13 @@ COPY --from=builder /src/target/release/fluxd-cli /usr/local/bin/fluxd-cli
 
 USER fluxd
 WORKDIR /data
-
+# Check that all three binaries load with the runtime libraries as the service user.
+RUN fluxd-rust --version && fluxd --version && fluxd-cli --version
 VOLUME ["/data"]
 
-# P2P (mainnet/testnet/regtest), RPC, dashboard HTTP, and ZMQ ports.
-EXPOSE 16125 26125 36125 16124 26124 36124 8080
-
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -sf http://127.0.0.1:8080/healthz || exit 1
+  CMD ["curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:18080/healthz"]
 
+# Use docker exec for local RPC. Inbound P2P requires explicit opt-in.
 ENTRYPOINT ["/usr/local/bin/fluxd-rust"]
-# Dashboard binds to loopback (`127.0.0.1:8080`) by default so the local HTTP dashboard is
-# not exposed outside the container unless an operator explicitly overrides `--dashboard-addr`.
-CMD ["--headless","--network","mainnet","--data-dir","/data","--params-dir","/data/params","--fetch-params","--rpc-addr","0.0.0.0:16124","--dashboard-addr","127.0.0.1:8080"]
+CMD ["--headless", "--network", "mainnet", "--data-dir", "/data", "--params-dir", "/data/params", "--no-p2p-listen", "--rpc-addr", "127.0.0.1:16124", "--dashboard-addr", "127.0.0.1:18080"]

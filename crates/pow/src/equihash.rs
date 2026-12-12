@@ -41,16 +41,7 @@ pub fn validate_equihash_solution(
     height: i32,
     params: &ConsensusParams,
 ) -> Result<(), EquihashError> {
-    if header.solution.is_empty() {
-        return Err(EquihashError::MissingSolution);
-    }
-
-    let solution_params = params_from_solution_size(header.solution.len())
-        .ok_or(EquihashError::UnsupportedSolutionSize)?;
-    let allowed = allowed_params_for_height(height, params);
-    if !allowed.contains(&solution_params) {
-        return Err(EquihashError::DisallowedParameters);
-    }
+    let solution_params = check_solution_parameters(header, height, params)?;
 
     let input = equihash_input_bytes(header);
     let nonce = hash_to_le_bytes(&header.nonce);
@@ -76,6 +67,25 @@ pub fn validate_equihash_solution(
             Err(EquihashError::InvalidSolution)
         }
     }
+}
+
+pub(crate) fn check_solution_parameters(
+    header: &BlockHeader,
+    height: i32,
+    params: &ConsensusParams,
+) -> Result<EquihashParams, EquihashError> {
+    if header.solution.is_empty() {
+        return Err(EquihashError::MissingSolution);
+    }
+
+    let solution_params = params_from_solution_size(header.solution.len())
+        .ok_or(EquihashError::UnsupportedSolutionSize)?;
+    let allowed = allowed_params_for_height(height, params);
+    if !allowed.contains(&solution_params) {
+        return Err(EquihashError::DisallowedParameters);
+    }
+
+    Ok(solution_params)
 }
 
 fn params_from_solution_size(size: usize) -> Option<EquihashParams> {

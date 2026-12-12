@@ -51,6 +51,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use fluxd_log as logging;
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::metrics::ConnectMetrics;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::validation::ValidationFlags;
@@ -101,7 +102,7 @@ const RECENT_BLOCKS_CAP: usize = 48;
 const MEMPOOL_ROWS_CAP: usize = 512;
 /// Gap (in blocks) at or below which the Monitor tab switches from IBD throughput to tip cadence.
 const NEAR_TIP_GAP: i64 = 5;
-/// Fixed network fee used by the built-in 2-of-2 and Post Quantum Hash Vault spend flows.
+/// Fixed network fee used by the built-in 2-of-2 and Hash Vault spend flows.
 const VAULT_SPEND_FEE_ZAT: i64 = 10_000;
 /// Default dashboard port probed by `fluxd-rust tui` / `--tui-attach` when none is given.
 const DEFAULT_ATTACH_PORT: u16 = 18080;
@@ -121,7 +122,7 @@ const NA: &str = "-";
 const SSP_PUBLIC_RELAY_HOST: &str = "relay.sspwallet.io";
 const WALLET_MODE_STANDARD: &str = "Standard (t/z)";
 const WALLET_MODE_SSP: &str = "2-of-2 Mobile Multisig (SSP-Compatible)";
-const WALLET_MODE_PQ: &str = "Post Quantum Hash Vaults";
+const WALLET_MODE_PQ: &str = "Hash Vaults";
 const WALLET_MODE_FLUXNODES: &str = "FluxNodes & PA";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -225,7 +226,7 @@ impl WalletMode {
         match self {
             WalletMode::Standard => "Standard",
             WalletMode::SspMultisig => "SSP 2-of-2",
-            WalletMode::PqVault => "PQ Vaults",
+            WalletMode::PqVault => "Hash Vaults",
             WalletMode::FluxNodes => "Nodes & PA",
         }
     }
@@ -383,7 +384,7 @@ struct Theme {
     /// Coral rose: danger / destructive.
     danger: Color,
     danger_bg: Color,
-    /// Amethyst violet: post-quantum, shielded, and Tor surfaces.
+    /// Amethyst violet: hash vault, shielded, and Tor surfaces.
     violet: Color,
     violet_bg: Color,
     /// Deep obsidian ink used on saturated luminous emerald backgrounds.
@@ -1001,7 +1002,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         command: "/timelock",
         aliases: &["/tl", "/inherit", "/clawback"],
-        description: "Post Quantum Time-Locked Vaults & alarms",
+        description: "Time-Locked Vaults & alarms",
         category: "Wallet",
         quick: false,
         action: CommandAction::WalletTogglePqTimelock,
@@ -2101,7 +2102,7 @@ enum UiButtonAction {
     PqOpenRecover,
     PqToggleArchive,
     PqToggleShowArchived,
-    /// Position inside the currently visible Post Quantum Hash Vault list.
+    /// Position inside the currently visible Hash Vault list.
     PqSelectVault(usize),
     /// Wallet-integrated FluxNode & Fusion PA actions.
     FluxnodeSelect(usize),
@@ -2854,20 +2855,7 @@ fn execute_ui_click(
             state.pq_timelock_open = !state.pq_timelock_open;
             state.wallet_force_refresh = true;
             if state.pq_timelock_open {
-                let tip = state
-                    .last_snapshot
-                    .as_ref()
-                    .map(|s| s.best_block_height)
-                    .unwrap_or(0);
-                state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
-                    &state.data_dir,
-                    wallet_ops.map(|ops| ops.mempool),
-                    tip,
-                    unix_seconds(),
-                );
-                state.pq_timelock_selected = state
-                    .pq_timelock_selected
-                    .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
+                state.refresh_timelock_snapshot(wallet_ops);
             }
         }
         UiButtonAction::PqSelectTimelockVault(index) => {
@@ -3258,7 +3246,7 @@ fn open_send_modal(state: &mut TuiState) {
     state.wallet_send_form = WalletSendForm::default();
 }
 
-/// Watch-only import belongs to the Standard (t/z) wallet only; the 2-of-2 and Post Quantum
+/// Watch-only import belongs to the Standard (t/z) wallet only; the 2-of-2 and hash-locked
 /// Hash Vault modes never open it.
 fn open_local_explorer_feedback(state: &mut TuiState) {
     let has_candidate = state
@@ -3507,17 +3495,7 @@ fn run_command(
             state.set_wallet_mode(WalletMode::PqVault);
             state.pq_timelock_open = true;
             state.wallet_force_refresh = true;
-            let tip = state
-                .last_snapshot
-                .as_ref()
-                .map(|s| s.best_block_height)
-                .unwrap_or(0);
-            state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
-                &state.data_dir,
-                wallet_ops.map(|ops| ops.mempool),
-                tip,
-                unix_seconds(),
-            );
+            state.refresh_timelock_snapshot(wallet_ops);
         }
         CommandAction::WalletOpenFluxNodes => {
             open_managed_nodes(state, wallet_ops);
@@ -4341,10 +4319,12 @@ fn submit_pq_recover(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
             let total_zat = summary
                 .total_confirmed_zat
                 .saturating_add(summary.total_unconfirmed_zat);
-            let idx_note = if summary.address_index_enabled {
-                ""
+            let idx_note = if !summary.address_index_enabled {
+                " · Address history unavailable"
+            } else if summary.warning.is_some() {
+                " · History incomplete. Do not reuse flagged vaults."
             } else {
-                " · Note: -addressindex disabled (spent history unavailable)"
+                ""
             };
             state.wallet_status = Some(format!(
                 "✓ Recovered {} PQ vault(s) ({} funded · {} FLUX) across {}/{} scanned indices.{idx_note}",
@@ -4449,7 +4429,7 @@ fn submit_import_key(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
         };
     if !state.wallet_import_key_form.acknowledged_backup {
         state.wallet_status = Some(
-            "Confirm the wallet.dat backup warning first (press Space or click the checkbox)."
+            "Confirm the wallet backup warning first (press Space or click the checkbox)."
                 .to_string(),
         );
         state.wallet_import_key_form.focus = WalletImportKeyField::ConfirmAck;
@@ -4490,9 +4470,11 @@ fn submit_import_key(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
                 indexed_txids.insert(delta.txid);
                 Ok(())
             };
-            let _ = ops
-                .chainstate
-                .for_each_address_delta(&imported.script_pubkey, &mut visitor);
+            if ops.chainstate.index_ready(SecondaryIndex::Address) {
+                let _ = ops
+                    .chainstate
+                    .for_each_address_delta(&imported.script_pubkey, &mut visitor);
+            }
             if !indexed_txids.is_empty() {
                 if let Ok(mut guard) = ops.wallet.lock() {
                     let _ = guard.record_txids(indexed_txids);
@@ -4590,35 +4572,29 @@ fn setup_backup_wallet(state: &mut TuiState, wallet_ops: Option<&InProcessWallet
     let Some(setup) = state.setup.as_mut() else {
         return;
     };
-    let target_dir = setup.data_dir.clone();
-    let backup_path = target_dir.join(format!(
-        "{}.bak.{}",
-        crate::wallet::WALLET_FILE_NAME,
-        unix_seconds()
-    ));
-    if target_dir == setup.active_data_dir {
+    if is_remote {
+        setup.status = Some(wallet_ops_unavailable(true));
+        return;
+    }
+    let result = if setup.data_dir == setup.active_data_dir {
         let Some(ops) = wallet_ops else {
-            setup.status = Some(wallet_ops_unavailable(is_remote));
+            setup.status = Some(wallet_ops_unavailable(false));
             return;
         };
-        setup.status = Some(match ops.wallet.lock() {
-            Ok(mut guard) => match guard.backup_to(&backup_path) {
-                Ok(()) => format!("Wallet backup saved to {}", backup_path.display()),
-                Err(err) => format!("Backup failed: {err}"),
-            },
-            Err(_) => "Wallet lock poisoned".to_string(),
-        });
+        let name = format!("wallet-backup-{}.bundle", unix_seconds());
+        crate::rpc::backup_wallet_with_sidecars(ops.wallet, &name, None)
+            .map_err(|err| err.message().to_owned())
     } else {
-        let source = target_dir.join(crate::wallet::WALLET_FILE_NAME);
-        if !source.exists() {
-            setup.status = Some("wallet.dat not found in selected data dir".to_string());
-            return;
-        }
-        setup.status = Some(match fs::copy(&source, &backup_path) {
-            Ok(_) => format!("Wallet backup saved to {}", backup_path.display()),
-            Err(err) => format!("Backup failed: {err}"),
-        });
-    }
+        crate::wallet::recovery::backup_inactive(&setup.data_dir, setup.network)
+            .map_err(|err| err.to_string())
+    };
+    setup.status = Some(match result {
+        Ok(path) => format!(
+            "Saved wallet bundle to backups/{}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        Err(err) => format!("Backup failed: {err}"),
+    });
 }
 
 fn tui_wallet_new_transparent(
@@ -6822,13 +6798,12 @@ fn submit_wallet_encrypt(state: &mut TuiState, wallet_ops: Option<&InProcessWall
             state.wallet_force_refresh = true;
             if !unencrypted_pre_restore.is_empty() {
                 state.wallet_status = Some(format!(
-                    "Note: {} unencrypted pre-restore backup(s) remain in backups/ ({}); remove them if no longer needed.",
-                    unencrypted_pre_restore.len(),
-                    unencrypted_pre_restore.join(", ")
+                    "{} unencrypted backup file(s) remain in backups/. Move them to secure offline storage.",
+                    unencrypted_pre_restore.len()
                 ));
                 state.toast(
                     ToastTone::Warning,
-                    "Wallet encrypted (unencrypted pre-restore backup(s) remain in backups/)",
+                    "Wallet encrypted (plaintext backup files remain in backups/)",
                 );
             } else {
                 state.toast(
@@ -7207,11 +7182,10 @@ fn submit_hd_restore(state: &mut TuiState, wallet_ops: Option<&InProcessWalletOp
 
 fn open_backup_file_modal(state: &mut TuiState) {
     if state.is_remote {
-        state.wallet_status =
-            Some("Remote attach mode: wallet.dat backup requires local TUI.".to_string());
+        state.wallet_status = Some("Wallet bundles require a local TUI.".to_string());
         return;
     }
-    state.hd_backup_form.filename = format!("wallet-backup-{}.dat", unix_seconds());
+    state.hd_backup_form.filename = format!("wallet-backup-{}.bundle", unix_seconds());
     state.wallet_status = None;
     state.wallet_modal = Some(WalletModal::BackupFile);
 }
@@ -7227,15 +7201,13 @@ fn submit_wallet_backup(state: &mut TuiState, wallet_ops: Option<&InProcessWalle
             Some("Enter a plain filename (no slashes or '..'); saved inside backups/.".to_string());
         return;
     }
-    // L6: Share the exact RPC backup path so coin_control.json, PQ/SSP/timelock sidecars, and
-    // pq_vault.json.bak.* files are backed up atomically alongside wallet.dat.
     match crate::rpc::backup_wallet_with_sidecars(ops.wallet, &name, None) {
-        Ok(resolved) => {
+        Ok(_) => {
             state.hd_backup_form.filename.clear();
             state.wallet_modal = None;
             state.toast(
                 ToastTone::Success,
-                format!("Saved 0600 backup (+ sidecars) to {}", resolved.display()),
+                format!("Saved wallet bundle to backups/{name}"),
             );
         }
         Err(err) => {
@@ -7262,10 +7234,10 @@ fn tui_pq_open_sweep_modal(state: &mut TuiState) {
     let bal = state.pq_balance_for(&rec.address);
     let total = bal.total_zat();
     if total <= VAULT_SPEND_FEE_ZAT {
-        state.wallet_status = Some(
-            "Selected PQ vault has no spendable balance yet (deposit FLUX to its t3… address first)."
-                .to_string(),
-        );
+        state.wallet_status = Some(match state.pq_reuse_warning(&rec) {
+            Some(warning) => format!("No spendable balance. {warning}"),
+            None => "Selected PQ vault has no spendable balance yet.".to_string(),
+        });
         return;
     }
     // The form captures the vault it was opened for. Later list refreshes, archive toggles, or
@@ -8207,7 +8179,7 @@ enum PqSweepStage {
     Review,
 }
 
-/// Sweep form for one specific Post Quantum Hash Vault.
+/// Sweep form for one specific Hash Vault.
 ///
 /// The source vault identity (`source_address` plus its redeem script) is captured when the
 /// modal opens and is the only thing the spend path trusts. The vault list can refresh, be
@@ -8246,9 +8218,9 @@ impl PqSweepForm {
 
 fn pq_vault_kind_label(kind: &str) -> &'static str {
     if kind == "pq_2of2_multisig" {
-        "2-of-2 Post Quantum Hash Vault"
+        "2-of-2 Hash Vault"
     } else {
-        "1-of-1 Post Quantum Hash Vault"
+        "1-of-1 Hash Vault"
     }
 }
 
@@ -8441,25 +8413,11 @@ fn data_dir_in_use(dir: &Path) -> Result<bool, String> {
     }
 }
 
-/// Blocking RFC 1928 no-auth greeting against `addr`.
-fn probe_socks5_blocking(addr: std::net::SocketAddr, timeout: Duration) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() {
-        return false;
-    }
-    let mut reply = [0u8; 2];
-    stream.read_exact(&mut reply).is_ok() && reply == [0x05, 0x00]
-}
-
 /// Looks for a local Tor SOCKS5 proxy on the default ports (`9050`, then `9150`).
 fn probe_local_tor(timeout: Duration) -> TorProbe {
     for port in crate::socks5::DEFAULT_TOR_SOCKS_PORTS {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        if probe_socks5_blocking(addr, timeout) {
+        if crate::socks5::probe_socks5_blocking(addr, timeout) {
             return TorProbe::Reachable(addr.to_string());
         }
     }
@@ -10553,6 +10511,48 @@ impl TuiState {
         self.pq_balances.get(address).copied().unwrap_or_default()
     }
 
+    fn refresh_timelock_snapshot(&mut self, wallet_ops: Option<&InProcessWalletOps<'_>>) {
+        self.pq_timelock_snapshot = match wallet_ops {
+            Some(ops) => crate::tui_features::load_timelock_snapshot(
+                ops.chainstate,
+                ops.mempool,
+                ops.wallet,
+                self.last_snapshot
+                    .as_ref()
+                    .map_or(0, |s| s.best_block_height),
+                unix_seconds(),
+            ),
+            None => crate::tui_features::TimelockSnapshot {
+                error: Some(wallet_ops_unavailable(self.is_remote)),
+                ..Default::default()
+            },
+        };
+        self.pq_timelock_selected = self
+            .pq_timelock_selected
+            .min(self.pq_timelock_snapshot.rows.len().saturating_sub(1));
+    }
+
+    fn pq_tracking(&self, address: &str) -> Option<&crate::pq_vault::VaultSpend> {
+        self.pq_vault.as_ref()?.spends.get(address)
+    }
+
+    fn recheck_vault_qr(&mut self) {
+        if self.wallet_mode == WalletMode::PqVault
+            && self.wallet_qr_expanded
+            && self.qr_frames.is_empty()
+            && self.active_wallet_qr_payload() != self.qr_frozen
+        {
+            self.close_qr_popup();
+        }
+    }
+
+    fn pq_reuse_warning(&self, record: &crate::ssp::PqVaultRecord) -> Option<&'static str> {
+        if record.spent_txid.is_some() || record.pending_spend_txid.is_some() {
+            return Some("Preimage exposed. Do not reuse this vault.");
+        }
+        self.pq_tracking(&record.address)?.reuse_warning()
+    }
+
     /// Resolves the vault the sweep form was opened for from the current store. The lookup is
     /// by the locked address only; the list selection is never consulted. The record must still
     /// be the one the user reviewed (same kind and redeem script) and must not have been spent.
@@ -10660,6 +10660,9 @@ impl TuiState {
                     .pq_timelock_snapshot
                     .rows
                     .get(self.pq_timelock_selected)?;
+                if row.preimage_exposed || row.pending_spend || row.spent_txid.is_some() {
+                    return None;
+                }
                 let kind_label = match row.kind {
                     crate::pq_timelock::PqTimelockVaultKind::Inheritance => "Inheritance",
                     crate::pq_timelock::PqTimelockVaultKind::Clawback => "Clawback",
@@ -10673,7 +10676,7 @@ impl TuiState {
             }
             WalletMode::PqVault => {
                 let rec = self.selected_pq_vault()?;
-                if rec.archived {
+                if rec.archived || self.pq_reuse_warning(rec).is_some() {
                     return None;
                 }
                 Some((
@@ -11925,15 +11928,40 @@ pub fn run_tui(
                 if let Some(runtime) = runtime.as_ref() {
                     if state.wallet_mode == WalletMode::PqVault && state.pq_timelock_open {
                         state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
-                            &state.data_dir,
-                            Some(runtime.mempool.as_ref()),
+                            runtime.chainstate.as_ref(),
+                            runtime.mempool.as_ref(),
+                            runtime.wallet.as_ref(),
                             tip_height.unwrap_or(0),
                             unix_seconds(),
                         );
                         state.pq_timelock_selected = state
                             .pq_timelock_selected
                             .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
+                    } else if let Err(err) = crate::rpc::reconcile_pq_timelock_pending_spends(
+                        runtime.chainstate.as_ref(),
+                        runtime.mempool.as_ref(),
+                        runtime.wallet.as_ref(),
+                        state.network,
+                    ) {
+                        state.pq_timelock_snapshot = crate::tui_features::TimelockSnapshot {
+                            error: Some(err),
+                            ..Default::default()
+                        };
                     }
+                    match crate::rpc::reconcile_pq_vault_pending_spends(
+                        runtime.chainstate.as_ref(),
+                        runtime.mempool.as_ref(),
+                        runtime.wallet.as_ref(),
+                        state.network,
+                    ) {
+                        Ok(true) => state.reload_ssp_vault(),
+                        Ok(false) => {}
+                        Err(err) => {
+                            state.pq_vault = None;
+                            state.wallet_status = Some(format!("Vault verification failed. {err}"));
+                        }
+                    }
+                    state.recheck_vault_qr();
                     match refresh_wallet_details(
                         runtime.chainstate.as_ref(),
                         runtime.mempool.as_ref(),
@@ -11984,22 +12012,6 @@ pub fn run_tui(
                                     None
                                 }
                             });
-                            if crate::rpc::reconcile_pq_vault_pending_spends(
-                                runtime.chainstate.as_ref(),
-                                runtime.mempool.as_ref(),
-                                runtime.wallet.as_ref(),
-                                state.network,
-                            )
-                            .unwrap_or(false)
-                            {
-                                state.reload_ssp_vault();
-                            }
-                            let _ = crate::rpc::reconcile_pq_timelock_pending_spends(
-                                runtime.chainstate.as_ref(),
-                                runtime.mempool.as_ref(),
-                                runtime.wallet.as_ref(),
-                                state.network,
-                            );
                             state.pq_balances = state
                                 .pq_vault
                                 .as_ref()
@@ -12404,96 +12416,18 @@ fn parse_remote_host_port(endpoint: &str) -> Result<(String, u16), String> {
 }
 
 fn decode_http_response_body(raw: &[u8]) -> Result<String, String> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "invalid http response".to_string())?;
-    let head = std::str::from_utf8(&raw[..split])
-        .map_err(|_| "remote response headers not valid utf-8".to_string())?;
-    let body_bytes = &raw[split + 4..];
-
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or_default();
-    if status_line.split_whitespace().nth(1) != Some("200") {
-        return Err(format!("remote returned '{status_line}'"));
+    let mut reader = raw;
+    let limits = crate::http_client::ResponseLimits::uniform(REMOTE_MAX_RESPONSE_BYTES);
+    let head = crate::http_client::read_head(&mut reader, limits).map_err(|err| err.to_string())?;
+    if head.status_code != 200 {
+        return Err(format!("remote returned HTTP {}", head.status_code));
     }
-
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim();
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                let parsed = value
-                    .parse::<usize>()
-                    .map_err(|_| "invalid Content-Length header".to_string())?;
-                if parsed > REMOTE_MAX_RESPONSE_BYTES {
-                    return Err("remote response too large".to_string());
-                }
-                if let Some(prev) = content_length {
-                    if prev != parsed {
-                        return Err("conflicting Content-Length headers".to_string());
-                    }
-                }
-                content_length = Some(parsed);
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && value
-                    .split(',')
-                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
-            {
-                is_chunked = true;
-            }
+    let decoded = head.read_body(&mut reader).map_err(|err| match err {
+        crate::http_client::ResponseError::TooLarge { .. } => {
+            "remote response too large".to_string()
         }
-    }
-
-    let decoded: Vec<u8> = if is_chunked {
-        let mut out = Vec::new();
-        let mut pos = 0usize;
-        let mut saw_terminator = false;
-        while pos < body_bytes.len() {
-            let Some(crlf_rel) = body_bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
-                return Err("truncated chunked response header".to_string());
-            };
-            let size_line = std::str::from_utf8(&body_bytes[pos..pos + crlf_rel])
-                .map_err(|_| "invalid chunk size encoding".to_string())?;
-            let size_hex = size_line.split(';').next().unwrap_or("").trim();
-            let chunk_len = usize::from_str_radix(size_hex, 16)
-                .map_err(|_| "invalid chunk size".to_string())?;
-            pos += crlf_rel + 2;
-            if chunk_len == 0 {
-                if !body_bytes[pos..].starts_with(b"\r\n") {
-                    return Err("truncated chunked response trailer".to_string());
-                }
-                saw_terminator = true;
-                break;
-            }
-            if out.len().saturating_add(chunk_len) > REMOTE_MAX_RESPONSE_BYTES {
-                return Err("remote response too large".to_string());
-            }
-            if pos.saturating_add(chunk_len).saturating_add(2) > body_bytes.len() {
-                return Err("truncated chunked response body".to_string());
-            }
-            out.extend_from_slice(&body_bytes[pos..pos + chunk_len]);
-            pos += chunk_len;
-            if &body_bytes[pos..pos + 2] != b"\r\n" {
-                return Err("malformed chunked response delimiter".to_string());
-            }
-            pos += 2;
-        }
-        if !saw_terminator {
-            return Err("truncated chunked response (missing final chunk)".to_string());
-        }
-        out
-    } else if let Some(expected) = content_length {
-        if body_bytes.len() < expected {
-            return Err("truncated remote response (premature EOF)".to_string());
-        }
-        body_bytes[..expected].to_vec()
-    } else {
-        body_bytes.to_vec()
-    };
-
+        other => other.to_string(),
+    })?;
     String::from_utf8(decoded).map_err(|_| "remote response not valid utf-8".to_string())
 }
 
@@ -12919,7 +12853,7 @@ fn collect_wallet_utxos(
 
     let mut seen: HashSet<OutPoint> = HashSet::new();
     let mut out = Vec::new();
-    if chainstate.options().index_address {
+    if chainstate.index_ready(SecondaryIndex::Address) {
         for script_pubkey in scripts {
             let outpoints = chainstate
                 .address_outpoints(script_pubkey)
@@ -14138,17 +14072,7 @@ fn handle_base_key(
                 state.pq_timelock_open = !state.pq_timelock_open;
                 state.wallet_force_refresh = true;
                 if state.pq_timelock_open {
-                    let tip = state
-                        .last_snapshot
-                        .as_ref()
-                        .map(|s| s.best_block_height)
-                        .unwrap_or(0);
-                    state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
-                        &state.data_dir,
-                        wallet_ops.map(|ops| ops.mempool),
-                        tip,
-                        unix_seconds(),
-                    );
+                    state.refresh_timelock_snapshot(wallet_ops);
                 }
             }
         }
@@ -15091,7 +15015,10 @@ fn collect_peer_rows(state: &TuiState, peer_registry: &PeerRegistry) -> Vec<Peer
                 bytes_recv: peer.bytes_recv,
                 bytes_sent: peer.bytes_sent,
                 rtt_ms: peer.rtt_ms,
-                transport_v2: peer.transport_protocol_type.as_deref() == Some("v2"),
+                transport_v2: matches!(
+                    peer.transport_protocol_type.as_deref(),
+                    Some("flux-v2" | "v2")
+                ),
                 v2_session_id: peer.v2_session_id.as_deref().map(sanitize_terminal_text),
             })
             .collect()
@@ -17000,7 +16927,9 @@ fn draw_fluxnode_readiness(frame: Frame<'_, '_>, state: &TuiState, area: Rect) {
             running,
             if id.pon_minter_enabled { "◐" } else { "○" },
             "PoN minter",
-            if running {
+            if let Some(reason) = id.pon_minter_halt_reason() {
+                format!("HALTED, {reason}. Check log before restart.")
+            } else if running {
                 "running".to_string()
             } else if id.pon_minter_enabled {
                 "enabled, waiting for an eligible slot".to_string()
@@ -18193,7 +18122,7 @@ fn draw_stats_chain(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             let filters_str = if snapshot.block_filter_index_enabled {
                 match snapshot.block_filter_index_height {
                     Some(h) => format!("BIP157 #{}", fmt_int(i64::from(h))),
-                    None => "BIP157 indexing".to_string(),
+                    None => "BIP157 unavailable".to_string(),
                 }
             } else {
                 "BIP157 off".to_string()
@@ -18696,8 +18625,8 @@ fn draw_peers(
     if let (Some(detail), Some(peer)) = (detail_rect, selected.and_then(|index| rows.get(index))) {
         let transport = if peer.is_v2() {
             match peer.v2_session_id.as_deref() {
-                Some(sid) => format!("v2 ({sid})"),
-                None => "v2".to_string(),
+                Some(sid) => format!("flux-v2 ({sid})"),
+                None => "flux-v2".to_string(),
             }
         } else {
             "v1".to_string()
@@ -18931,7 +18860,7 @@ fn draw_db_engine(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState, are
                 style_ok(),
             ),
             None => (
-                "◐ BIP 157/158 enabled (awaiting tip)".to_string(),
+                "◐ BIP 157/158 incomplete (--reindex-blockfilterindex)".to_string(),
                 style_warn(),
             ),
         }
@@ -20026,12 +19955,12 @@ fn draw_wallet_mode_bar(frame: Frame<'_, '_>, plots: &mut Plots, state: &mut Tui
     // Canonical names when they fit, abbreviated selector labels otherwise.
     let full_width = pills_width(WalletMode::ALL.iter().map(|mode| mode.label()));
     let short_width = pills_width(WalletMode::ALL.iter().map(|mode| mode.short_label()));
-    let use_full = full_width <= area.width;
+    // Use shorter labels when that keeps both the icons and the keyboard
+    // hint visible. Choose the label width and icon budget together.
+    let reserve = 2 * WalletMode::ALL.len() as u16 + 12;
+    let icons = plots.has_pixels() && area.width >= short_width + reserve;
+    let use_full = full_width + if icons { reserve } else { 0 } <= area.width;
     let compact = short_width > area.width;
-    let label_width = if use_full { full_width } else { short_width };
-    // Give labels and the keyboard hint priority over icons.
-    let icons =
-        plots.has_pixels() && area.width >= label_width + 2 * WalletMode::ALL.len() as u16 + 12;
     let active = state.wallet_mode;
     let mut row = PillRow::new(area);
     for mode in WalletMode::ALL {
@@ -21421,11 +21350,20 @@ fn draw_ssp_qr(
     draw_qr_fitted(frame, qr, &payload, true, style_panel());
 }
 
-// --- Post Quantum Hash Vaults ----------------------------------------------------------------
+// --- Hash Vaults ----------------------------------------------------------------
 
-fn pq_vault_badge(record: &crate::ssp::PqVaultRecord) -> (&'static str, Style) {
+fn pq_vault_badge(state: &TuiState, record: &crate::ssp::PqVaultRecord) -> (&'static str, Style) {
     if record.spent_txid.is_some() {
         ("SPENT", style_error())
+    } else if state.pq_reuse_warning(record).is_some() {
+        if state
+            .pq_tracking(&record.address)
+            .is_some_and(|s| s.exposure_unknown)
+        {
+            ("UNKNOWN", style_warn())
+        } else {
+            ("EXPOSED", style_error())
+        }
     } else if record.archived {
         ("ARCH ", style_muted())
     } else if record.kind == "pq_2of2_multisig" {
@@ -21531,7 +21469,7 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
                 UiButtonAction::PqNewMultisig,
                 PillTone::Violet,
             );
-            if selected.is_some() {
+            if state.active_wallet_qr_payload().is_some() {
                 row.pill(
                     state,
                     "QR (Enter)",
@@ -21625,15 +21563,33 @@ fn draw_wallet_pq(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             );
             stack.push(row.line());
         }
+        let warning = if state.pq_timelock_open {
+            state
+                .pq_timelock_snapshot
+                .rows
+                .get(state.pq_timelock_selected)
+                .filter(|row| row.preimage_exposed)
+                .map(|_| "Preimage exposed. Do not reuse this vault.")
+        } else {
+            selected
+                .as_ref()
+                .and_then(|record| state.pq_reuse_warning(record))
+        };
         stack.push(kv_line(
             "Policy",
             label_w,
             vec![Span::styled(
                 shorten(
-                    "Use once. A sweep reveals the preimage. Never reuse the address.",
+                    warning.unwrap_or(
+                        "Use once. A sweep reveals the preimage. Never reuse the address.",
+                    ),
                     (inner.width as usize).saturating_sub(label_w),
                 ),
-                style_muted(),
+                if warning.is_some() {
+                    style_error()
+                } else {
+                    style_muted()
+                },
             )],
         ));
         stack.render(frame, style_panel());
@@ -21726,7 +21682,7 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             frame,
             inner,
             vec![Line::from(Span::styled(
-                format!("Failed to load pq_timelock_vaults.json: {safe_err}"),
+                format!("Timelock refresh failed. {safe_err}"),
                 style_error(),
             ))],
             style_panel(),
@@ -21739,7 +21695,7 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             inner,
             vec![
                 Line::from(Span::styled(
-                    "No Post Quantum Time-Locked Vaults tracked in this data directory yet.",
+                    "No Time-Locked Vaults tracked in this data directory yet.",
                     style_muted(),
                 )),
                 Line::raw(""),
@@ -21793,6 +21749,8 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             ("ALARM!", style_error())
         } else if row.spent_txid.is_some() {
             ("SPENT", style_muted())
+        } else if row.preimage_exposed {
+            ("EXPOSED", style_error())
         } else if row.archived {
             ("ARCHIVED", style_muted())
         } else if row.expired {
@@ -21841,6 +21799,16 @@ fn draw_pq_timelock_view(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect)
             let mut dlines: Vec<Line<'static>> = Vec::new();
             let w = detail_area.width as usize;
             dlines.push(Line::from(Span::styled("─".repeat(w), fg(theme.border))));
+            if sel.preimage_exposed {
+                let status = if sel.verification_pending {
+                    "EXPOSED, do not reuse. Spend verification pending."
+                } else if sel.pending_spend {
+                    "EXPOSED, do not reuse. Spend pending."
+                } else {
+                    "EXPOSED, do not reuse."
+                };
+                dlines.push(Line::from(Span::styled(shorten(status, w), style_error())));
+            }
             if let Some(alert) = sel.active_alert.as_ref() {
                 let safe_msg = sanitize_terminal_text(&alert.message);
                 let shown_txid = if state.privacy_mode {
@@ -21946,7 +21914,7 @@ fn draw_pq_inventory(
     if visible.is_empty() {
         let lines = if vaults.is_empty() {
             vec![
-                muted_line("No Post Quantum Hash Vaults yet."),
+                muted_line("No Hash Vaults yet."),
                 muted_line("n creates a 1-of-1 vault · N creates a 2-of-2 vault"),
             ]
         } else {
@@ -21975,7 +21943,7 @@ fn draw_pq_inventory(
         };
         let is_selected = position == selected_pos;
         let balance = state.pq_balance_for(&record.address);
-        let (badge, badge_style) = pq_vault_badge(record);
+        let (badge, badge_style) = pq_vault_badge(state, record);
         let amount = if state.privacy_mode {
             crate::tui_features::MASKED_FLUX.to_string()
         } else if balance.unconfirmed_zat > 0 && balance.confirmed_zat == 0 {
@@ -21993,7 +21961,7 @@ fn draw_pq_inventory(
         } else {
             style_muted()
         };
-        let budget = width.saturating_sub(2 + 6 + text_width(&amount) + 1);
+        let budget = width.saturating_sub(2 + text_width(badge) + 2 + text_width(&amount));
         let address = if state.privacy_mode {
             shorten(&crate::tui_features::mask_address(&record.address), budget)
         } else {
@@ -22107,7 +22075,7 @@ fn draw_pq_details(
             "Status",
             label_w,
             vec![Span::styled(
-                shorten("⚠ SPENT and auto-archived, do not reuse", value_w),
+                shorten("SPENT · EXPOSED, do not reuse", value_w),
                 style_error(),
             )],
         ));
@@ -22123,6 +22091,22 @@ fn draw_pq_details(
                 style_muted(),
             )],
         ));
+    } else if state.pq_reuse_warning(record).is_some() {
+        let tracking = state.pq_tracking(&record.address);
+        let status = if tracking.is_some_and(|s| s.exposure_unknown) {
+            "History incomplete, do not reuse"
+        } else if tracking.is_some_and(|s| s.verification_pending()) {
+            "EXPOSED, do not reuse. Spend unverified."
+        } else if record.pending_spend_txid.is_some() {
+            "EXPOSED, do not reuse. Spend pending."
+        } else {
+            "EXPOSED, do not reuse."
+        };
+        lines.push(kv_line(
+            "Status",
+            label_w,
+            vec![Span::styled(shorten(status, value_w), style_error())],
+        ));
     } else if record.archived {
         lines.push(kv_line(
             "Status",
@@ -22136,9 +22120,9 @@ fn draw_pq_details(
             vec![Span::styled(
                 shorten(
                     if record.kind == "pq_2of2_multisig" {
-                        "2-of-2 Post Quantum Hash Vault (141-byte P2SH)"
+                        "2-of-2 Hash Vault (141-byte P2SH)"
                     } else {
-                        "1-of-1 Post Quantum Hash Vault (70-byte P2SH)"
+                        "1-of-1 Hash Vault (70-byte P2SH)"
                     },
                     value_w,
                 ),
@@ -22217,19 +22201,23 @@ fn draw_pq_qr(
         );
         return;
     };
+    if let Some(warning) = state.pq_reuse_warning(record) {
+        panel_message(
+            frame,
+            inner,
+            vec![
+                Line::from(Span::styled(warning, style_error())),
+                muted_line("Deposit QR disabled. Use a new vault."),
+            ],
+        );
+        return;
+    }
     if record.archived {
         panel_message(
             frame,
             inner,
             vec![
-                Line::from(Span::styled(
-                    if record.spent_txid.is_some() {
-                        "⚠ Spent and auto-archived vault"
-                    } else {
-                        "Archived vault"
-                    },
-                    style_error(),
-                )),
+                Line::from(Span::styled("Archived vault", style_error())),
                 Line::raw(""),
                 Line::from(Span::styled(
                     "The deposit QR is intentionally disabled.",
@@ -22987,7 +22975,7 @@ fn draw_wallet_ssp_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     );
 }
 
-/// Sweep modal for one Post Quantum Hash Vault. The source vault shown here is the identity
+/// Sweep modal for one Hash Vault. The source vault shown here is the identity
 /// captured in `PqSweepForm` when the modal opened, never the live list selection. Editing is
 /// followed by a read-only review step; only an explicit confirmation broadcasts.
 fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
@@ -22999,9 +22987,9 @@ fn draw_wallet_pq_sweep_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         frame,
         state,
         if review {
-            "Confirm Post Quantum Hash Vault Sweep"
+            "Confirm Hash Vault Sweep"
         } else {
-            "Sweep Post Quantum Hash Vault"
+            "Sweep Hash Vault"
         },
         if review { theme.danger } else { theme.violet },
         width,
@@ -23282,22 +23270,16 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             theme.warning,
         )
     } else if !revealed {
-        (
-            "⚠ Post Quantum Vault Sub-Seed · Security Warning",
-            theme.danger,
-        )
+        ("⚠ Hash Vault Sub-Seed · Security Warning", theme.danger)
     } else if confirming {
-        ("⚠ Confirm New Post Quantum Sub-Seed", theme.danger)
+        ("⚠ Confirm New Hash Vault Sub-Seed", theme.danger)
     } else if pq_covered && state.wallet_hd_meta.is_some() {
         (
-            "Post Quantum Vault Sub-Seed (Linked to Unified 24-Word HD)",
+            "Hash Vault Sub-Seed (Linked to Unified 24-Word HD)",
             theme.success,
         )
     } else {
-        (
-            "Post Quantum Vault Sub-Seed (24-word BIP-39)",
-            theme.warning,
-        )
+        ("Hash Vault Sub-Seed (24-word BIP-39)", theme.warning)
     };
     let (width, height) = modal_dimensions(frame.area(), 92, 24);
     let inner = begin_modal(frame, state, title, accent, width, height, false);
@@ -23432,7 +23414,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             })
             .unwrap_or(0);
         lines.push(Line::from(Span::styled(
-            "Generate a brand-new, independent 256-bit Post Quantum seed?",
+            "Generate a brand-new, independent 256-bit Hash Vault seed?",
             style_error(),
         )));
         lines.push(Line::raw(""));
@@ -23465,7 +23447,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     } else if let Some(store) = state.pq_vault.as_ref() {
         if store.is_sealed() {
             lines.push(Line::from(Span::styled(
-                "Wallet is locked — Post Quantum seed is sealed on disk.",
+                "Wallet is locked, Hash vault seed is sealed on disk.",
                 style_warn(),
             )));
             lines.push(Line::raw(""));
@@ -23566,7 +23548,7 @@ fn draw_wallet_pq_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         }
     } else {
         lines.push(Line::from(Span::styled(
-            "The Post Quantum vault store is not loaded.",
+            "The hash vault store is not loaded.",
             style_warn(),
         )));
         buttons = vec![("Close (Esc)", UiButtonAction::PqSeedClose, PillTone::Normal)];
@@ -23884,7 +23866,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             "  - Transparent (t1) BIP-44 receive & change addresses (m/44'/19167'/0')",
             "  - Sapling Shielded (za) ZIP-32 spending keys (m/32'/19167'/0')",
             if pq_covered {
-                "  - Post Quantum Hash Vaults (domain-separated sub-seed)"
+                "  - Hash Vaults (domain-separated sub-seed)"
             } else {
                 "  - Note: existing PQ Hash Vaults use a separate sub-seed (back up separately)"
             },
@@ -24038,7 +24020,7 @@ fn draw_wallet_hd_seed_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
             )));
         } else {
             lines.push(Line::from(Span::styled(
-                "• Imported standalone keys (if any) are stored only in wallet.dat and need a separate backup.",
+                "• Imported standalone keys (if any) are stored in wallet.dat. Keep a wallet recovery bundle.",
                 style_text(),
             )));
         }
@@ -24501,11 +24483,11 @@ fn draw_wallet_hd_restore_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
 }
 
 fn draw_wallet_backup_file_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
-    let (width, height) = modal_dimensions(frame.area(), 80, 12);
+    let (width, height) = modal_dimensions(frame.area(), 84, 14);
     let inner = begin_modal(
         frame,
         state,
-        "Backup wallet.dat + Vault Sidecars (0600 Atomic Copy)",
+        "Back up wallet and vaults",
         th().brand,
         width,
         height,
@@ -24519,7 +24501,17 @@ fn draw_wallet_backup_file_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let filename = state.hd_backup_form.filename.clone();
     let mut stack = RowStack::new(areas.body);
     stack.push(modal_note(
-        "Writes atomic 0600 backup copies of wallet.dat, coin_control.json, and vault sidecars inside backups/.",
+        "Saves wallet, vaults, FluxNodes, coin control and history in backups/.",
+        body_w,
+        style_text(),
+    ));
+    stack.push(modal_note(
+        "Keep the whole folder private. Older files may contain plaintext keys.",
+        body_w,
+        style_text(),
+    ));
+    stack.push(modal_note(
+        "Run fluxd-rust wallet restore-bundle --help for offline recovery.",
         body_w,
         style_text(),
     ));
@@ -24527,11 +24519,11 @@ fn draw_wallet_backup_file_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     push_form_field(
         &mut stack,
         state,
-        "Filename",
+        "Bundle directory name",
         &filename,
         true,
         0,
-        "wallet-backup.dat",
+        "wallet-backup.bundle",
     );
     stack.render(frame, style_surface());
     draw_modal_status(frame, state, areas.status);
@@ -24556,7 +24548,7 @@ fn draw_wallet_pq_recover_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
     let inner = begin_modal(
         frame,
         state,
-        "Recover Post Quantum Hash Vaults from Seed",
+        "Recover Hash Vaults from Seed",
         th().violet,
         width,
         height,
@@ -24940,7 +24932,7 @@ fn draw_wallet_import_key_modal(frame: Frame<'_, '_>, state: &mut TuiState) {
         state.register_button(ack_rect, UiButtonAction::WalletImportKeyToggleAck);
         let box_mark = if ack { "[✓] " } else { "[ ] " };
         let ack_text =
-            "I understand this key is NOT in my 24-word seed and requires a wallet.dat backup";
+            "I understand this key is NOT in my 24-word seed and requires a wallet backup";
         let (mark_style, text_style) = if focus == WalletImportKeyField::ConfirmAck {
             (
                 if ack {
@@ -27167,7 +27159,9 @@ mod tests {
                 bytes_recv: 1_000_000 * index as u64,
                 bytes_sent: 400_000 * index as u64,
                 rtt_ms: (index % 2 == 0).then_some(20 + index as u32),
-                transport_protocol_type: Some(if index % 5 == 0 { "v2" } else { "v1" }.to_string()),
+                transport_protocol_type: Some(
+                    if index % 5 == 0 { "flux-v2" } else { "v1" }.to_string(),
+                ),
                 v2_session_id: (index % 5 == 0)
                     .then(|| format!("{:016x}", 0xdead_beef_0000 + index)),
             })
@@ -27233,7 +27227,7 @@ mod tests {
         vault
     }
 
-    /// Creates two funded Post Quantum Hash Vaults via the real wallet-guarded path and returns
+    /// Creates two funded Hash Vaults via the real wallet-guarded path and returns
     /// their records.
     fn funded_pq_vaults(h: &mut Harness) -> Vec<crate::ssp::PqVaultRecord> {
         let env = TestWalletEnv::new(&h.data_dir, h.state.network);
@@ -27276,6 +27270,65 @@ mod tests {
     }
 
     // --- retained behavior ---------------------------------------------------------------------
+
+    #[test]
+    fn wallet_recovery_modal_and_both_setup_paths_create_restorable_bundles() {
+        let root = tempfile::tempdir().unwrap();
+        let active = root.path().join("active");
+        let inactive = root.path().join("inactive");
+        fs::create_dir(&active).unwrap();
+        fs::create_dir(&inactive).unwrap();
+        let network = Network::Regtest;
+        let env = TestWalletEnv::new(&active, network);
+        let mut state = TuiState::new();
+        state.network = network;
+        let mut wizard = bare_wizard(active.clone(), RunProfile::Default, 0);
+        wizard.network = network;
+        state.setup = Some(wizard);
+        let ops = env.ops();
+        let active_addr = env
+            .wallet
+            .lock()
+            .unwrap()
+            .generate_new_address(true)
+            .unwrap();
+        let mut other = Wallet::load_or_create(&inactive, network).unwrap();
+        let other_addr = other.generate_new_address(true).unwrap();
+        drop(other);
+        let history = "ssp_vault.json.bak.1";
+        fs::write(active.join(history), b"active").unwrap();
+        fs::write(inactive.join(history), b"inactive").unwrap();
+
+        open_backup_file_modal(&mut state);
+        assert!(state.hd_backup_form.filename.ends_with(".bundle"));
+        state.hd_backup_form.filename = "modal".into();
+        submit_wallet_backup(&mut state, Some(&ops));
+        assert!(state.wallet_modal.is_none());
+        setup_backup_wallet(&mut state, Some(&ops));
+        state.setup.as_mut().unwrap().data_dir = inactive.clone();
+        let lock = crate::lock_data_dir(&inactive).unwrap();
+        setup_backup_wallet(&mut state, Some(&ops));
+        assert!(!inactive.join("backups").exists());
+        drop(lock);
+        setup_backup_wallet(&mut state, Some(&ops));
+
+        for (dir, count, addr) in [(&active, 2, active_addr), (&inactive, 1, other_addr)] {
+            let bundles = fs::read_dir(dir.join("backups")).unwrap();
+            let mut found = 0;
+            for entry in bundles {
+                let bundle = entry.unwrap().path();
+                let dest = dir.join(format!("restored-{found}"));
+                crate::wallet::recovery::restore(&bundle, &dest, network).unwrap();
+                let wallet = Wallet::load_or_create(&dest, network).unwrap();
+                assert_eq!(wallet.default_address().unwrap().as_ref(), Some(&addr));
+                assert!(
+                    fs::read(dest.join(history)).unwrap() == fs::read(dir.join(history)).unwrap()
+                );
+                found += 1;
+            }
+            assert_eq!(found, count);
+        }
+    }
 
     #[test]
     fn setup_create_new_dataset_writes_starter_config() {
@@ -27435,7 +27488,7 @@ mod tests {
             .relay_url
             .starts_with("http://127.0.0.1"));
 
-        // Switch to Post Quantum Hash Vaults via `]`, create a 1-of-1 and a 2-of-2 vault.
+        // Switch to Hash Vaults via `]`, create a 1-of-1 and a 2-of-2 vault.
         h.key(KeyCode::Char(']'));
         assert_eq!(h.state.wallet_mode, WalletMode::PqVault);
         h.action(UiButtonAction::PqNewSingle);
@@ -28192,7 +28245,7 @@ mod tests {
             assert!(text.contains("170021 · BIP152"));
             assert!(
                 !text.contains(concat!("BIP152 · ", "v2")),
-                "the BIP 324 badge is gone"
+                "the Flux v2 badge is gone"
             );
             assert!(text.contains("clearnet"));
             h.key(KeyCode::Char('b'));
@@ -28801,7 +28854,39 @@ mod tests {
         }
     }
 
-    // --- Post Quantum Hash Vault sweep -----------------------------------------------------------
+    // --- Hash Vault sweep -----------------------------------------------------------
+
+    #[test]
+    fn pq_vault_row_warns_when_exposed_and_unconfirmed() {
+        let mut h = Harness::new("pq-exposed");
+        let vaults = funded_pq_vaults(&mut h);
+        h.state.pq_selected = 0;
+        h.state.open_qr_popup();
+        assert!(h.state.wallet_qr_expanded);
+        let store = h.state.pq_vault.as_mut().unwrap();
+        store
+            .spends
+            .entry(vaults[0].address.clone())
+            .or_default()
+            .expose(None);
+        store.vaults[0].pending_spend_txid = Some("12".repeat(32));
+        h.state.recheck_vault_qr();
+        assert!(!h.state.wallet_qr_expanded);
+        let pending = h.render(160, 44);
+        assert!(pending.contains("EXPOSED, do not reuse. Spend pending."));
+        assert!(h.state.active_wallet_qr_payload().is_none());
+        h.state.pq_vault.as_mut().unwrap().vaults[0].pending_spend_txid = None;
+        let evicted = h.render(160, 44);
+        assert!(evicted.contains("EXPOSED, do not reuse."));
+        assert!(evicted.contains("Deposit QR disabled"));
+        assert!(!evicted.contains("Spend pending"));
+        assert!(h.render(84, 26).contains("EXPOSED"));
+        h.state.pq_selected = 1;
+        assert_eq!(
+            h.state.active_wallet_qr_payload().unwrap().1,
+            vaults[1].address
+        );
+    }
 
     #[test]
     fn pq_sweep_locks_the_source_vault_and_requires_explicit_confirmation() {
@@ -28850,7 +28935,7 @@ mod tests {
         for (width, height) in [(80u16, 24u16), (120, 32)] {
             let text = h.render(width, height);
             for needle in [
-                "Confirm Post Quantum Hash Vault Sweep",
+                "Confirm Hash Vault Sweep",
                 "Nothing has been broadcast yet",
                 "Source vault",
                 first.address.as_str(),
@@ -29547,7 +29632,7 @@ mod tests {
         ] {
             assert!(!all.contains(banned), "wallet copy must not say {banned:?}");
         }
-        assert!(all.contains("Post Quantum Hash Vault"));
+        assert!(all.contains("Hash Vault"));
         assert_eq!(
             ssp_relay_kind_label("https://relay.sspwallet.io"),
             "third-party public relay"
@@ -30463,20 +30548,20 @@ mod tests {
     }
 
     #[test]
-    fn peers_view_displays_bip324_v2_indicator_and_session_id() {
-        let mut h = Harness::new("bip324-peers-view");
+    fn peers_view_displays_flux_v2_indicator_and_session_id() {
+        let mut h = Harness::new("flux_v2-peers-view");
         h.state.set_screen(Screen::Peers);
         h.state.is_remote = false;
 
         let registry =
-            PeerRegistry::new_with_services(crate::p2p::NODE_NETWORK | crate::p2p::NODE_P2P_V2);
+            PeerRegistry::new_with_services(crate::p2p::NODE_NETWORK | crate::p2p::NODE_FLUX_V2);
         let totals = NetTotals::default();
         let v2_addr: std::net::SocketAddr = "203.0.113.99:16125".parse().expect("v2 addr");
         let v2_id = registry.register(v2_addr, PeerKind::Relay);
         registry.update_version(
             v2_id,
             170_021,
-            crate::p2p::NODE_NETWORK | crate::p2p::NODE_P2P_V2,
+            crate::p2p::NODE_NETWORK | crate::p2p::NODE_FLUX_V2,
             "/FluxdRust:0.1.0/".to_string(),
             2_200_000,
         );
@@ -30516,7 +30601,7 @@ mod tests {
             "peer row missing v2 badge:\n{text}"
         );
         assert!(
-            text.contains("v2 (a1b2c3d4e5f60718)"),
+            text.contains("flux-v2 (a1b2c3d4e5f60718)"),
             "detail footer missing v2 session_id:\n{text}"
         );
     }
@@ -30939,6 +31024,7 @@ mod tests {
             tx_lock_time: 2_000_000,
             vault_locktime: 2_000_000,
             fee_zat: 10_000,
+            prevout_verified: true,
             confirmed: false,
             block_height: None,
             message: "Hot key spend detected in mempool".to_string(),
@@ -30957,6 +31043,9 @@ mod tests {
                     archived: false,
                     spent_txid: None,
                     spent_branch: None,
+                    preimage_exposed: false,
+                    pending_spend: false,
+                    verification_pending: false,
                     active_alert: None,
                     redeem_script_len: 142,
                 },
@@ -30975,6 +31064,9 @@ mod tests {
                     archived: false,
                     spent_txid: None,
                     spent_branch: None,
+                    preimage_exposed: true,
+                    pending_spend: false,
+                    verification_pending: false,
                     active_alert: Some(sample_alert.clone()),
                     redeem_script_len: 148,
                 },
@@ -30999,14 +31091,20 @@ mod tests {
         // Down arrow moves selection to the second (expired + alarmed) timelock vault.
         h.key(KeyCode::Down);
         assert_eq!(h.state.pq_timelock_selected, 1);
+        assert!(h.state.active_wallet_qr_payload().is_none());
+        let frame_second = h.render(140, 34);
+        assert!(frame_second.contains("! ALARM:"));
+        assert!(frame_second.contains("EXPOSED, do not reuse."));
+        h.state.pq_timelock_snapshot.rows[1].active_alert = None;
+        assert!(h.render(140, 34).contains("EXPOSED"));
+        // An expired vault with no known disclosure retains its warning.
+        h.state.pq_timelock_snapshot.rows[1].preimage_exposed = false;
         let (qr_label, qr_addr) = h
             .state
             .active_wallet_qr_payload()
             .expect("selected timelock qr payload");
         assert!(qr_label.contains("EXPIRED"));
         assert_eq!(qr_addr, "t3ClawbackVaultExample2222222222222");
-        let frame_second = h.render(140, 34);
-        assert!(frame_second.contains("! ALARM:"));
     }
 
     #[test]
@@ -31326,6 +31424,9 @@ mod tests {
                 archived: false,
                 spent_txid: None,
                 spent_branch: None,
+                preimage_exposed: false,
+                pending_spend: false,
+                verification_pending: false,
                 active_alert: None,
                 redeem_script_len: 142,
             }],

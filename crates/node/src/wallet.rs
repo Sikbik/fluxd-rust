@@ -1,10 +1,15 @@
 pub(crate) mod address_export;
+pub(crate) mod recovery;
+#[cfg(all(test, unix))]
+mod rekey_crash;
 
+pub use crate::private_file::write_private_file_atomic;
+use crate::private_file::{sync_parent_dir, sync_published_file, PRIVATE_TMP_SEQ};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{Cursor, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::{
@@ -925,7 +930,7 @@ impl Wallet {
         Ok(())
     }
 
-    /// Derives the domain-separated 32-byte Post Quantum Vault master seed from the active HD
+    /// Derives the domain-separated 32-byte Hash Vault master seed from the active HD
     /// seed when unlocked, returning `Ok(None)` if this wallet has no active HD seed.
     pub fn derive_hd_pq_master_seed(&self) -> Result<Option<Zeroizing<[u8; 32]>>, WalletError> {
         if self.is_encrypted() {
@@ -1141,71 +1146,6 @@ impl Wallet {
         Ok(results)
     }
 
-    /// Writes an atomic `0o600` pre-restore backup of `wallet.dat` (and any sidecar files) into
-    /// `<data_dir>/backups/` before destructive seed replacement (M4).
-    fn create_pre_restore_backup(&self) -> Result<Option<String>, WalletError> {
-        self.create_named_backup("pre-restore")
-    }
-
-    /// Writes an atomic `0o600` backup of `wallet.dat` (and any sidecar files) into
-    /// `<data_dir>/backups/` tagged with `prefix` (for example `"pre-restore"` or `"pre-hd-upgrade"`).
-    fn create_named_backup(&self, prefix: &str) -> Result<Option<String>, WalletError> {
-        let data_dir = self.data_dir();
-        let wallet_exists = self.path.exists();
-        let sidecar_names = [
-            "pq_vault.json",
-            "ssp_vault.json",
-            "pq_timelock_vaults.json",
-            "coin_control.json",
-            "fluxnodes.json",
-        ];
-        let existing_sidecars: Vec<(&str, PathBuf)> = sidecar_names
-            .iter()
-            .filter_map(|&name| {
-                let p = data_dir.join(name);
-                p.exists().then_some((name, p))
-            })
-            .collect();
-        if !wallet_exists && existing_sidecars.is_empty() {
-            return Ok(None);
-        }
-
-        let backups_dir = data_dir.join("backups");
-        ensure_private_backup_dir(&backups_dir)?;
-
-        static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let ts = current_unix_seconds();
-        let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stamp = format!("{ts}-{}-{}", std::process::id(), seq);
-
-        let mut wallet_backup_path = None;
-        if wallet_exists {
-            let src_meta = fs::symlink_metadata(&self.path)?;
-            if src_meta.file_type().is_symlink() {
-                return Err(WalletError::InvalidData(
-                    "refusing to back up symlinked wallet.dat before wallet migration",
-                ));
-            }
-            let bytes = Zeroizing::new(fs::read(&self.path)?);
-            let dest = backups_dir.join(format!("wallet-{prefix}-{stamp}.dat"));
-            write_private_file_new_in_existing_dir(&dest, &bytes)?;
-            wallet_backup_path = Some(dest.display().to_string());
-        }
-
-        for (name, src_path) in existing_sidecars {
-            if let Ok(meta) = fs::symlink_metadata(&src_path) {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    continue;
-                }
-                let bytes = Zeroizing::new(fs::read(&src_path)?);
-                let dest = backups_dir.join(format!("{prefix}-{stamp}-{name}"));
-                write_private_file_new_in_existing_dir(&dest, &bytes)?;
-            }
-        }
-
-        Ok(wallet_backup_path)
-    }
-
     /// Non-destructively upgrades a legacy pre-0.2.0 wallet (one with no HD master seed) to a
     /// unified 24-word BIP-39 HD wallet.
     ///
@@ -1227,7 +1167,7 @@ impl Wallet {
             return Err(WalletError::InvalidData("wallet already has an HD seed"));
         }
 
-        let backup_path = self.create_named_backup("pre-hd-upgrade")?;
+        let backup_path = recovery::automatic_backup(self, "pre-hd-upgrade")?;
 
         let prev_hd_meta = self.hd_meta.clone();
         let prev_hd_seed = self.hd_seed.clone();
@@ -1387,7 +1327,7 @@ impl Wallet {
         let new_birthday = birthday_height.max(0);
 
         // M4: Always create a 0600 pre-restore backup before replacing wallet state on disk.
-        let backup_path = self.create_pre_restore_backup()?;
+        let backup_path = recovery::automatic_backup(self, "pre-restore")?;
 
         // Derive BIP-44 receive + change look-ahead keys and ZIP-32 Sapling account 0.
         let mut new_keys = Vec::with_capacity((clamped_gap as usize) * 2);
@@ -2128,83 +2068,18 @@ impl Wallet {
         self.refresh_covered_keys_from_memory();
         self.lock_inner();
 
-        // N5: Warn if any unencrypted pre-restore wallet backups remain in `<data_dir>/backups/`.
-        let unencrypted_pre_restore = self.find_unencrypted_pre_restore_backups();
-        if !unencrypted_pre_restore.is_empty() {
+        let count = self.find_unencrypted_pre_restore_backups().len();
+        if count != 0 {
             log_warn!(
-                "Wallet encrypted, but {} unencrypted pre-restore backup(s) remain in {}: {:?}. Remove or move them offline if no longer needed.",
-                unencrypted_pre_restore.len(),
-                data_dir.join("backups").display(),
-                unencrypted_pre_restore
+                "Wallet encrypted, but {count} unencrypted backup file(s) remain in backups/. Move them to secure offline storage."
             );
         }
         Ok(())
     }
 
-    /// Lists filenames of any unencrypted `wallet-pre-restore-*.dat` or sidecar
-    /// (`pre-restore-*-pq_vault.json`, `pre-restore-*-pq_timelock_vaults.json`,
-    /// `pre-restore-*-ssp_vault.json`) backups in `<data_dir>/backups/`.
+    /// Include both recovery directories and pre-bundle migration backups.
     pub fn find_unencrypted_pre_restore_backups(&self) -> Vec<String> {
-        let backups_dir = self.data_dir().join("backups");
-        let Ok(entries) = fs::read_dir(&backups_dir) else {
-            return Vec::new();
-        };
-        let mut found = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
-            let is_wallet_backup = (name.starts_with("wallet-pre-restore-")
-                || name.starts_with("wallet-pre-hd-upgrade-"))
-                && name.ends_with(".dat");
-            let is_sidecar_backup =
-                name.starts_with("pre-restore-") || name.starts_with("pre-hd-upgrade-");
-            if is_wallet_backup {
-                // Read only the 14-byte wallet header (4B version + 1B network + 8B pay_tx_fee +
-                // 1B encrypted_flag) so plaintext wallet secrets are never copied into heap memory.
-                if let Ok(mut file) = fs::File::open(&path) {
-                    let mut header = [0u8; 14];
-                    if file.read_exact(&mut header).is_ok() && header[13] == 0 {
-                        found.push(name);
-                    }
-                }
-            } else if is_sidecar_backup && name.ends_with("-pq_vault.json") {
-                if let Ok(Some(store)) = crate::pq_vault::PqVaultStore::load_from_path(&path) {
-                    if store.has_unsealed_secrets() {
-                        found.push(name);
-                    }
-                }
-            } else if is_sidecar_backup && name.ends_with("-pq_timelock_vaults.json") {
-                if let Ok(Some(store)) =
-                    crate::pq_timelock::PqTimelockVaultStore::load_from_path(&path)
-                {
-                    if store.has_unsealed_secrets() {
-                        found.push(name);
-                    }
-                }
-            } else if is_sidecar_backup && name.ends_with("-ssp_vault.json") {
-                if let Ok(Some(state)) = crate::ssp::SspVaultState::load_from_path(&path) {
-                    if state.has_unsealed_secrets() {
-                        found.push(name);
-                    }
-                }
-            } else if is_sidecar_backup && name.ends_with("-fluxnodes.json") {
-                if let Ok(Some(store)) =
-                    crate::fluxnode_manager::FluxnodeManagerStore::load_from_path(&path)
-                {
-                    if store.has_unsealed_secrets() {
-                        found.push(name);
-                    }
-                }
-            }
-        }
-        found.sort();
-        found
+        recovery::unencrypted_backups(&self.data_dir())
     }
 
     pub fn walletpassphrase(
@@ -4638,60 +4513,10 @@ impl Wallet {
         Ok(None)
     }
 
+    /// Saves a complete directory bundle. Call with the PQ, SSP and wallet
+    /// locks held in that order, or under exclusive ownership in offline tests.
     pub fn backup_to(&mut self, destination: &Path) -> Result<(), WalletError> {
-        self.lock_if_expired();
-        if destination
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            return Err(WalletError::InvalidData(
-                "backup destination must not contain parent directory traversal",
-            ));
-        }
-        if let Ok(meta) = fs::symlink_metadata(destination) {
-            if meta.file_type().is_symlink() {
-                return Err(WalletError::InvalidData(
-                    "backup destination must not be a symlink",
-                ));
-            }
-            if meta.is_dir() {
-                return Err(WalletError::InvalidData(
-                    "backup destination is a directory",
-                ));
-            }
-            return Err(WalletError::InvalidData(
-                "refusing to overwrite existing backup destination",
-            ));
-        }
-
-        // Flush latest state before checking canonical paths and copying.
-        self.save()?;
-
-        let src_canonical = fs::canonicalize(&self.path)?;
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let parent_meta = fs::symlink_metadata(parent)
-            .map_err(|_| WalletError::InvalidData("backup destination directory does not exist"))?;
-        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-            return Err(WalletError::InvalidData(
-                "backup destination directory must be a real directory (not a symlink)",
-            ));
-        }
-        let file_name = destination
-            .file_name()
-            .ok_or(WalletError::InvalidData("invalid backup destination"))?;
-        let dst_canonical = fs::canonicalize(parent)?.join(file_name);
-        if dst_canonical == src_canonical {
-            return Err(WalletError::InvalidData(
-                "backup destination must differ from wallet.dat",
-            ));
-        }
-
-        let bytes = Zeroizing::new(fs::read(&src_canonical)?);
-        write_private_file_new_in_existing_dir(destination, &bytes)?;
-        Ok(())
+        recovery::backup_locked(self, destination)
     }
 
     /// Computes a canonical 32-byte HMAC-SHA256 over the security-critical public index
@@ -6351,12 +6176,15 @@ pub struct AddressReuseStatus {
 
 /// Checks whether `script_pubkey` already has on-chain spends via the address delta index.
 ///
-/// Spending from a transparent address exposes its public key on-chain; reusing that address
-/// forfeits hash-based quantum resistance at rest.
+/// Spending a transparent output can reveal its public key. The historical
+/// field name `quantum_pubkey_exposed` indicates observed address reuse only.
 pub fn check_address_reuse<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     script_pubkey: &[u8],
 ) -> Result<AddressReuseStatus, WalletError> {
+    if !chainstate.index_ready(fluxd_chainstate::index_readiness::SecondaryIndex::Address) {
+        return Err(WalletError::ChainState("addressindex unavailable".into()));
+    }
     let deltas = chainstate
         .address_deltas(script_pubkey)
         .map_err(|err| WalletError::ChainState(err.to_string()))?;
@@ -6979,6 +6807,11 @@ fn commit_staged_files_with_sync(
         return Err(err);
     }
 
+    #[cfg(all(test, unix))]
+    let sync_target = |target: &Path| {
+        sync_target(target)?;
+        rekey_crash::after_publish(target)
+    };
     let mut published = 0;
     for staged in &staged_files {
         let result = fs::rename(&staged.tmp, &staged.target).and_then(|()| {
@@ -6993,6 +6826,8 @@ fn commit_staged_files_with_sync(
                 for file in staged_files[..published].iter().rev() {
                     fs::rename(&file.target, &file.tmp)?;
                     sync_parent_dir(&file.tmp)?;
+                    #[cfg(all(test, unix))]
+                    rekey_crash::after_restage(&file.target);
                     if let Some(previous) = &file.previous_bytes {
                         write_private_file_atomic(&file.target, previous)?;
                     }
@@ -7061,102 +6896,6 @@ fn decrypt_wallet_secrets(
             },
         )
         .map_err(|_| WalletError::IncorrectPassphrase)
-}
-
-static PRIVATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(unix)]
-fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let dir = File::open(parent)?;
-    match dir.sync_all() {
-        // Some Unix filesystems explicitly reject fsync on directory descriptors.
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
-            ) =>
-        {
-            static WARN: std::sync::Once = std::sync::Once::new();
-            WARN.call_once(|| log_warn!("Filesystem does not support directory sync. Private file renames may not survive power loss."));
-            Ok(())
-        }
-        result => result,
-    }
-}
-
-// std::fs has no portable directory handle for fsync outside Unix.
-// The file itself is still synced before publication.
-#[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-fn sync_published_file(path: &Path) -> std::io::Result<()> {
-    sync_parent_dir(path).map_err(|err| {
-        std::io::Error::new(
-            err.kind(),
-            format!("private file is visible but directory sync failed: {err}"),
-        )
-    })
-}
-
-/// Atomically writes a secret file with owner-only permissions (`0o600`) from creation,
-/// `sync_all()` before rename, parent-directory fsync, and a unique temp filename.
-/// Never deletes the existing destination file if rename fails.
-pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing to write private file through symlink",
-            ));
-        }
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("secret");
-    let seq = PRIVATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut rand_tag = [0u8; 4];
-    crate::crypto_rng::fill_os_random(&mut rand_tag).map_err(std::io::Error::other)?;
-    let tmp = path.with_file_name(format!(
-        "{file_name}.tmp.{}.{:02x}{:02x}{:02x}{:02x}.{seq}",
-        std::process::id(),
-        rand_tag[0],
-        rand_tag[1],
-        rand_tag[2],
-        rand_tag[3],
-    ));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_res = (|| -> Result<(), std::io::Error> {
-        let mut file = opts.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    sync_published_file(path)
 }
 
 /// An owner-only (`0o600`) staged temp file ready for atomic commit with rollback support.
@@ -7472,34 +7211,6 @@ fn upgrade_secrets_blob_flags(
         let mut out = Zeroizing::new(blob.to_vec());
         out[flags_offset] |= set_flags;
         Ok(out)
-    }
-}
-
-fn ensure_private_backup_dir(dir: &Path) -> Result<(), WalletError> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(WalletError::InvalidData(
-                    "backups path must be a real directory (not a symlink)",
-                ));
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = fs::DirBuilder::new();
-                builder.mode(0o700);
-                builder.create(dir)?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::create_dir(dir)?;
-            }
-            Ok(())
-        }
-        Err(err) => Err(WalletError::Io(err)),
     }
 }
 
@@ -8874,8 +8585,7 @@ mod tests {
 
         // 2. Reload BOTH wallet.dat and the backup cleanly before unlock.
         let bdir = temp_data_dir("fluxd-wallet-v16-upgrade-bak");
-        fs::create_dir_all(&bdir).unwrap();
-        fs::copy(&bak, bdir.join(WALLET_FILE_NAME)).unwrap();
+        recovery::restore(&bak, &bdir, Network::Regtest).expect("restore locked backup");
         assert!(Wallet::load_or_create(&bdir, Network::Regtest).is_ok());
 
         // 3. First unlock upgrades wallet.dat to v17 + header_mac + sidecars_sealed and MACs pq_vault.json.
@@ -9049,8 +8759,8 @@ mod tests {
         let bak_path = PathBuf::from(summary.backup_path.expect("pre-restore backup path"));
         assert!(bak_path.exists());
         let restored_from_bak_dir = temp_data_dir("fluxd-wallet-m4-pre-restore-verify");
-        fs::create_dir_all(&restored_from_bak_dir).unwrap();
-        fs::copy(&bak_path, restored_from_bak_dir.join(WALLET_FILE_NAME)).unwrap();
+        recovery::restore(&bak_path, &restored_from_bak_dir, Network::Regtest)
+            .expect("restore pre-restore bundle");
         let old_wallet =
             Wallet::load_or_create(&restored_from_bak_dir, Network::Regtest).expect("load backup");
         assert!(old_wallet.sapling_address_is_mine(&hd_z).unwrap());
@@ -9162,6 +8872,55 @@ mod tests {
         let _ = fs::remove_dir_all(&dir3);
     }
 
+    pub(super) fn populated_timelock_store() -> crate::pq_timelock::PqTimelockVaultStore {
+        let mut tl = crate::pq_timelock::PqTimelockVaultStore::new();
+        let (owner_sk, owner_pk) = crate::pq_timelock::generate_fresh_keypair().unwrap();
+        let (heir_sk, heir_pk) = crate::pq_timelock::generate_fresh_keypair().unwrap();
+        let owner_pre = *crate::pq_timelock::generate_fresh_preimage().unwrap();
+        let heir_pre = *crate::pq_timelock::generate_fresh_preimage().unwrap();
+        let spec = crate::pq_timelock::build_pq_inheritance_vault_with_secrets(
+            &owner_pk,
+            owner_pre,
+            &heir_pk,
+            sha256(&heir_pre),
+            Some(heir_pre),
+            10,
+            Network::Regtest,
+        )
+        .unwrap();
+        tl.vaults.push(crate::pq_timelock::PqTimelockVaultRecord {
+            kind: crate::pq_timelock::PqTimelockVaultKind::Inheritance,
+            address: spec.address.clone(),
+            label: None,
+            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
+            locktime: spec.locktime,
+            locktime_kind: spec.locktime_kind,
+            creation_height: None,
+            delay_blocks: None,
+            immediate_pubkey_hex: crate::ssp::hex_encode(&spec.owner_pubkey),
+            immediate_commit_hex: crate::ssp::hex_encode(&spec.owner_commit),
+            immediate_privkey_wif: Some(crate::pq_timelock::encode_secret_key_wif(
+                &owner_sk,
+                Network::Regtest,
+            )),
+            immediate_preimage_hex: Some(crate::ssp::hex_encode(&owner_pre)),
+            delayed_pubkey_hex: crate::ssp::hex_encode(&spec.heir_pubkey),
+            delayed_commit_hex: crate::ssp::hex_encode(&spec.heir_commit),
+            delayed_privkey_wif: Some(crate::pq_timelock::encode_secret_key_wif(
+                &heir_sk,
+                Network::Regtest,
+            )),
+            delayed_preimage_hex: Some(crate::ssp::hex_encode(&heir_pre)),
+            created_at: 1,
+            archived: false,
+            spent_txid: None,
+            spent_branch: None,
+            pending_spend_txid: None,
+            pending_spend_branch: None,
+        });
+        tl
+    }
+
     #[test]
     fn round2_audit_secrets_cap_sapling_order_and_sidecar_pre_restore_backups() {
         // Finding 2: `encode_secrets_blob` never reallocates with many issued keys + HD + Sapling.
@@ -9233,9 +8992,7 @@ mod tests {
         );
         assert!(victim.integrity_alert().is_some());
 
-        // Finding 4: `find_unencrypted_pre_restore_backups` detects BOTH wallet-pre-restore-*.dat
-        // (via 14-byte header read) AND plaintext sidecar backups (pq_vault, pq_timelock, ssp),
-        // and continues warning even after wallet-pre-restore-*.dat is removed.
+        // Keep warning about plaintext sidecars even when the wallet backup disappears.
         let dir2 = temp_data_dir("fluxd-wallet-r2-n5-sidecars");
         fs::create_dir_all(&dir2).unwrap();
         let mut w2 = Wallet::load_or_create(&dir2, Network::Regtest).unwrap();
@@ -9249,48 +9006,7 @@ mod tests {
             crate::ssp::SspVaultState::load_or_create_with_wallet(&dir2, None, &w2).unwrap();
         ssp.key_flux_xpub = Some(ssp.wallet_flux_xpub.clone());
         ssp.save_with_wallet(&dir2, &w2).unwrap();
-        let mut tl = crate::pq_timelock::PqTimelockVaultStore::new();
-        let (owner_sk, owner_pk) = crate::pq_timelock::generate_fresh_keypair().unwrap();
-        let (_heir_sk, heir_pk) = crate::pq_timelock::generate_fresh_keypair().unwrap();
-        let owner_pre = *crate::pq_timelock::generate_fresh_preimage().unwrap();
-        let heir_pre = *crate::pq_timelock::generate_fresh_preimage().unwrap();
-        let spec = crate::pq_timelock::build_pq_inheritance_vault_with_secrets(
-            &owner_pk,
-            owner_pre,
-            &heir_pk,
-            sha256(&heir_pre),
-            Some(heir_pre),
-            10,
-            Network::Regtest,
-        )
-        .unwrap();
-        tl.vaults.push(crate::pq_timelock::PqTimelockVaultRecord {
-            kind: crate::pq_timelock::PqTimelockVaultKind::Inheritance,
-            address: spec.address.clone(),
-            label: None,
-            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
-            locktime: spec.locktime,
-            locktime_kind: spec.locktime_kind,
-            creation_height: None,
-            delay_blocks: None,
-            immediate_pubkey_hex: crate::ssp::hex_encode(&spec.owner_pubkey),
-            immediate_commit_hex: crate::ssp::hex_encode(&spec.owner_commit),
-            immediate_privkey_wif: Some(crate::pq_timelock::encode_secret_key_wif(
-                &owner_sk,
-                Network::Regtest,
-            )),
-            immediate_preimage_hex: Some(crate::ssp::hex_encode(&owner_pre)),
-            delayed_pubkey_hex: crate::ssp::hex_encode(&spec.heir_pubkey),
-            delayed_commit_hex: crate::ssp::hex_encode(&spec.heir_commit),
-            delayed_privkey_wif: None,
-            delayed_preimage_hex: None,
-            created_at: 1,
-            archived: false,
-            spent_txid: None,
-            spent_branch: None,
-            pending_spend_txid: None,
-            pending_spend_branch: None,
-        });
+        let tl = populated_timelock_store();
         tl.save_with_wallet(&dir2, &w2).unwrap();
 
         const ABANDON_ART: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
@@ -9298,30 +9014,25 @@ mod tests {
             .restore_from_hd_mnemonic(ABANDON_ART, "", 0, 20, true)
             .unwrap();
         let before_del = w2.find_unencrypted_pre_restore_backups();
+        assert!(before_del.iter().any(|n| n.ends_with("/wallet.dat")));
+        assert!(before_del.iter().any(|n| n.ends_with("/pq_vault.json")));
+        assert!(before_del.iter().any(|n| n.ends_with("/ssp_vault.json")));
         assert!(before_del
             .iter()
-            .any(|n| n.starts_with("wallet-pre-restore-")));
-        assert!(before_del.iter().any(|n| n.ends_with("-pq_vault.json")));
-        assert!(before_del.iter().any(|n| n.ends_with("-ssp_vault.json")));
-        assert!(before_del
-            .iter()
-            .any(|n| n.ends_with("-pq_timelock_vaults.json")));
+            .any(|n| n.ends_with("/pq_timelock_vaults.json")));
 
         // Delete the wallet .dat backup: plaintext sidecar backups must still be detected!
-        for name in before_del
-            .iter()
-            .filter(|n| n.starts_with("wallet-pre-restore-"))
-        {
+        for name in before_del.iter().filter(|n| n.ends_with("/wallet.dat")) {
             fs::remove_file(dir2.join("backups").join(name)).unwrap();
         }
         w2.encryptwallet("strong-r2-n5-passphrase").unwrap();
         let remaining = w2.find_unencrypted_pre_restore_backups();
         assert_eq!(remaining.len(), 3);
-        assert!(remaining.iter().any(|n| n.ends_with("-pq_vault.json")));
-        assert!(remaining.iter().any(|n| n.ends_with("-ssp_vault.json")));
+        assert!(remaining.iter().any(|n| n.ends_with("/pq_vault.json")));
+        assert!(remaining.iter().any(|n| n.ends_with("/ssp_vault.json")));
         assert!(remaining
             .iter()
-            .any(|n| n.ends_with("-pq_timelock_vaults.json")));
+            .any(|n| n.ends_with("/pq_timelock_vaults.json")));
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
@@ -9387,6 +9098,27 @@ mod tests {
             .backup_path
             .as_deref()
             .is_some_and(|p| p.contains("wallet-pre-hd-upgrade-")));
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("before-upgrade");
+        let bundle = Path::new(summary.backup_path.as_deref().unwrap());
+        recovery::restore(bundle, &dest, Network::Regtest).expect("restore pre-upgrade backup");
+        let mut recovered = Wallet::load_or_create(&dest, Network::Regtest).unwrap();
+        assert!(recovered.is_encrypted() && !recovered.is_unlocked_in_memory());
+        recovered
+            .walletpassphrase("strong-legacy-up-1", 60)
+            .unwrap();
+        assert!(recovered.integrity_alert().is_none());
+        assert!(!recovered.has_hd_seed());
+        for (address, key) in [(&legacy_t1, &legacy_t1_wif), (&legacy_t2, &legacy_t2_wif)] {
+            assert!(recovered.dump_wif_for_address(address).unwrap().as_ref() == Some(key));
+        }
+        assert!(
+            recovered
+                .sapling_extsk_for_address(&legacy_z)
+                .unwrap()
+                .as_ref()
+                == Some(&legacy_z_extsk)
+        );
         assert_eq!(summary.legacy_transparent_keys_preserved, 2);
         assert!(summary.legacy_sapling_keys_preserved >= 1);
         assert!(summary.keypool_keys_derived >= DEFAULT_KEYPOOL_SIZE);

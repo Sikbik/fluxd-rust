@@ -369,11 +369,17 @@ Notes:
 
 ### backupwallet
 
-- Params: `<destination>` (string path).
-- Result: `null`
+`backupwallet <destination>` creates a new, private recovery **directory** on the node host and returns `null`. The destination must not exist. Keep all payloads, `manifest.json` and `COMPLETE` together. See [offline restore and limitations](UPGRADING.md#wallet-backup-and-restore).
 
-Notes:
-- Writes a copy of `wallet.dat` to the destination path.
+### Single-use vault status
+
+`listpqvaults` and `listpqtimelockvaults` report `pendingSpendTxid`, `spentTxid`, `spentHeight`, `spentBlockHash` and `preimageExposed`. Disclosure can be recorded before submission and survives reorgs. Confirmation requires evidence of the actual spender on the active chain. Historical RPC names remain available. The scripts still use ECDSA.
+
+Both lists include `attemptHeight`, `reuseWarning` and `spendVerificationPending`. When a previous confirmation cannot be verified locally, the node keeps a locator for a later retry and clears the current confirmation fields. A pending verification does not establish that the funds are still spendable. Each pass schedules up to 4,096 distinct spend heights, including a recent fallback of up to 64 blocks for unanchored records. If the history exceeds this limit, later calls start with deferred records in the same running node. Unconfirmed sweeps without live funding can show pending verification until checked. The scan order resets on restart or when the set of scripts changes. `recoverpqvaults` and `listpqvaults` report `exposureUnknown` when recovery lacks a complete address index or reaches the scan limit. The wallet saves this warning for each recovered address, even when the balance is zero. A known exposure stays recorded. Retire addresses with a reuse warning.
+
+On a clean standard or lite node without a complete address index, recovery can return zero addresses if no live coins are found. Both next indexes then remain zero. Before deriving more addresses, rebuild the address index or pass `pq recover --count N` (RPC `force_count`) to cover all previously derived indexes. A gap limit alone does not retain unused addresses. A saved unknown-history warning can remain after a later scan. `pq balance` flags reuse and incomplete spend verification in the displayed set.
+
+`checkpqvaultalarms` reports the count of unavailable blocks in `unreadableHeights`. The scan reserves the last 500 blocks for all tracked timelock vaults. `historyLimited` flags a limit on additional index searches or older candidate heights. Repeat the call to check deferred vaults. A single address with more than 4,096 deltas can still have incomplete history. The text output of `pq alarms` distinguishes confirmed spends, pending spends, unverified openings and incomplete scans. Each alert includes `prevoutVerified`. A script opening can disclose a preimage even when the referenced output cannot be verified. Such an alert alone does not prove that the vault was spent.
 
 ### dumpwallet
 
@@ -806,10 +812,16 @@ Notes:
 
 Notes:
 - Inserts into the local in-memory mempool.
-- If `--tx-peers > 0`, announces the txid to relay peers via P2P (`inv` + `getdata`/`tx`).
+- The node queues transaction IDs for [paced P2P announcements](CONFIGURATION.md#mempool) to eligible peers. Setting `--tx-peers 0` disables dedicated outbound transaction peers.
 - Supports spending mempool parents (parents must already be present in the local mempool).
 
+#### Local transaction replacement
+
+Local submission through `sendrawtransaction`, Electrum `blockchain.transaction.broadcast` or Esplora `POST /tx` can replace a transaction if the conflicts signal opt-in replacement directly or through an unconfirmed ancestor and the replacement meets fee and dependency rules. This policy applies to local admission. Ordinary P2P conflicts are rejected. C++ Flux peers do not relay replacements. Seeing the new transaction in the local mempool gives no assurance that peers or miners accepted it. The original can still confirm.
+
 ### gettxout
+
+Confirmed outputs are available without a transaction index. The unspendable genesis coinbase returns `null`. The `version` field of an older unspent coin can be `null` when its source block is no longer available. Newly stored coins retain the originating transaction version.
 
 - Params:
   - `txid` (hex string)
@@ -825,14 +837,15 @@ Notes:
 
 ### gettxoutsetinfo
 
-Returns a summary of the current transparent UTXO set.
+Returns the tip, UTXOs and shielded pool amounts from one database snapshot. The separate disk size estimate is cached and may lag the snapshot.
 
 Fields:
 - `height`, `bestblock`
 - `transactions` - number of transactions with at least one unspent output
 - `txouts` - number of unspent outputs
 - `bytes_serialized` - serialized size of the canonical UTXO stream (see notes)
-- `hash_serialized` - serialized UTXO set hash (fluxd parity; see notes)
+- `hash_serialized` retains the legacy serialization for compatibility.
+- `utxo_commitment_v1` commits to every spendable coin and the active tip. It is a separate digest from the legacy hash and the AssumeUTXO commitment.
 - `total_amount` - sum of all unspent output values (transparent only)
 - `sprout_pool`, `sapling_pool` - shielded pool totals
 - `shielded_amount` - `sprout_pool + sapling_pool`
@@ -845,7 +858,8 @@ Notes:
   legacy C++ `coins` LevelDB value sizes.
 - UTXO stats are maintained incrementally in the chainstate `Meta` column under `utxo_stats_v1`.
 - Shielded value pools are maintained incrementally in the chainstate `Meta` column under `value_pools_v1`.
-- `*_zat` fields are provided for exact integer values.
+- Use `total_amount_zat`, `sprout_pool_zat` and `sapling_pool_zat` for exact integer comparisons.
+- V1 is SHA-256 in normal digest byte order over ASCII `FLUXD-UTXO-COMMIT-V1`, signed 32-bit height, raw tip hash, all coins and an unsigned 64-bit coin count. Sort lexicographically by the raw 36-byte outpoint key. For each coin append the raw txid, unsigned 32-bit output index, signed 64-bit value in zatoshis, CompactSize-prefixed script, unsigned 32-bit creation height and a 0 or 1 coinbase byte. Integers use little-endian order. The optional originating transaction version is excluded.
 
 ### verifychain
 
@@ -928,6 +942,8 @@ Returns the transaction ids for one or more transparent addresses.
 - `getlocalsolps` reports local POW header validation throughput; it returns `0.0` when idle.
 
 ### getmininginfo
+
+`ponminter_halted` and `ponminter_halt_reason` distinguish a persistence failure from waiting for a slot. See [operator recovery](UPGRADING.md#minting-halt).
 
 Returns a summary of mining state (modeled after the legacy C++ daemon).
 

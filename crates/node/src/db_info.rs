@@ -59,6 +59,8 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
     let txindex_version = meta_u32(crate::TXINDEX_VERSION_KEY)?;
     let spentindex_version = meta_u32(crate::SPENTINDEX_VERSION_KEY)?;
     let addressindex_version = meta_u32(crate::ADDRESSINDEX_VERSION_KEY)?;
+    let timestamp = fluxd_chainstate::index_readiness::SecondaryIndex::Timestamp;
+    let timestampindex_version = meta_u32(timestamp.version_key())?;
     let blockfilterindex_version = meta_u32(crate::BLOCKFILTERINDEX_VERSION_KEY)?;
 
     let db_dir = data_dir.join("db");
@@ -68,7 +70,7 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
     let banlist_path = data_dir.join(crate::BANLIST_FILE_NAME);
     let mempool_path = data_dir.join(crate::MEMPOOL_FILE_NAME);
     let fee_estimates_path = data_dir.join(crate::FEE_ESTIMATES_FILE_NAME);
-    let cookie_path = data_dir.join(crate::rpc::RPC_COOKIE_FILE);
+    let cookie_path = data_dir.join(crate::RPC_COOKIE_FILE);
     let reindex_flag_path = data_dir.join(crate::REINDEX_REQUEST_FILE_NAME);
 
     let block_meta = scan_flatfile_meta_blocks(store)?;
@@ -132,6 +134,7 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
             .ok_or_else(|| "total supply overflow".to_string())?;
         json!({
             "available": true,
+            "txouts": utxo_stats.txouts,
             "transparent_zat": utxo_stats.total_amount,
             "sprout_zat": value_pools.sprout,
             "sapling_zat": value_pools.sapling,
@@ -208,6 +211,8 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
             "expected_spentindex_version": crate::SPENTINDEX_VERSION,
             "addressindex_version": addressindex_version,
             "expected_addressindex_version": crate::ADDRESSINDEX_VERSION,
+            "timestampindex_version": timestampindex_version,
+            "expected_timestampindex_version": timestamp.version(),
             "blockfilterindex_version": blockfilterindex_version,
             "expected_blockfilterindex_version": crate::BLOCKFILTERINDEX_VERSION,
         },
@@ -217,6 +222,8 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
             "blocks_dir": blocks_dir.display().to_string(),
         },
         "chain": {
+            "best_header_hash": best_header.as_ref().map(|tip| crate::stats::hash256_to_hex(&tip.hash)),
+            "best_block_hash": best_block.as_ref().map(|tip| crate::stats::hash256_to_hex(&tip.hash)),
             "best_header_height": best_header.as_ref().map(|tip| tip.height).unwrap_or(-1).max(0),
             "best_block_height": best_block.as_ref().map(|tip| tip.height).unwrap_or(-1).max(0),
         },

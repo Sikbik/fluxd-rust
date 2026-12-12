@@ -1,4 +1,6 @@
 use fluxd_log as logging;
+#[cfg(feature = "operator")]
+use fluxd_tui::{sixel, splash, tui_visuals};
 
 macro_rules! log_at {
     ($level:expr, $($arg:tt)*) => {{
@@ -39,44 +41,80 @@ macro_rules! log_trace {
     }};
 }
 
+#[cfg(all(test, unix))]
+mod crash_harness;
+mod display_path;
+mod private_file;
+#[cfg(not(feature = "operator"))]
+mod validator;
+const RPC_COOKIE_FILE: &str = "rpc.cookie";
+
 mod active_fluxnode;
-pub mod airgap_qr;
+#[cfg(feature = "operator")]
+pub use fluxd_cold::airgap_qr;
 mod assumeutxo_bg;
-pub mod bip324;
-pub mod bip324_transport;
+#[cfg(feature = "operator")]
 mod cli;
+#[cfg(feature = "operator")]
 pub mod coin_control;
-pub mod crypto_rng;
+use fluxd_crypto as crypto;
+pub use fluxd_crypto::crypto_rng;
+#[cfg(feature = "operator")]
 mod dashboard;
 mod db_info;
+#[cfg(feature = "operator")]
 pub mod electrum;
+#[cfg(feature = "operator")]
 pub mod explorer_ui;
 mod fee_estimator;
+mod offline;
+pub use fluxd_p2p::{flux_v2, flux_v2_transport};
+#[cfg(feature = "operator")]
 pub mod fluxnode_manager;
+#[cfg(feature = "operator")]
 pub mod fusion;
+#[cfg(feature = "operator")]
 pub mod hd_wallet;
+#[cfg(test)]
+mod historical_validation;
+#[cfg(feature = "operator")]
+use fluxd_rpc::{http_client, http_server};
 mod mempool;
 mod p2p;
 mod p2p_server;
 mod peer_book;
 mod pon_minter;
+#[cfg(feature = "operator")]
 pub mod pq_timelock;
+#[cfg(feature = "operator")]
 pub mod pq_vault;
+#[cfg(feature = "operator")]
+mod proving;
+mod regtest;
+mod reorg;
+#[cfg(feature = "operator")]
 mod rpc;
-mod sixel;
-mod socks5;
-mod splash;
+mod secondary_indexes;
+use fluxd_p2p::socks5;
+#[cfg(feature = "operator")]
 pub mod ssp;
+#[cfg(feature = "operator")]
 pub mod ssp_relay;
 mod stats;
+mod sync_gate;
+mod sync_pacing;
 mod tor_control;
+#[cfg(feature = "operator")]
 mod tui;
+#[cfg(feature = "operator")]
 mod tui_features;
-mod tui_visuals;
 mod tx_relay;
+#[cfg(feature = "operator")]
 pub mod tx_sim;
 mod verify_chain;
+#[cfg(feature = "operator")]
 mod wallet;
+#[cfg(feature = "operator")]
 pub mod watchtower;
 mod zmq;
 
@@ -94,12 +132,13 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{bounded, unbounded};
 use fluxd_chainstate::flatfiles::{FileLocation, FlatFileStore};
 use fluxd_chainstate::index::HeaderEntry;
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::metrics::ConnectMetrics;
 use fluxd_chainstate::state::{
     BlockFailureClass, ChainState, ChainStateError, ChainStateOptions, HeaderValidationCache,
 };
 use fluxd_chainstate::validation::{
-    validate_block_with_txids_and_size, ValidationError, ValidationFlags, ValidationMetrics,
+    validate_block_with_schedule, TxSchedule, ValidationError, ValidationFlags, ValidationMetrics,
 };
 use fluxd_consensus::money::{money_range, COIN, MAX_MONEY};
 use fluxd_consensus::params::{chain_params, hash256_from_hex, ChainParams, Network};
@@ -119,13 +158,12 @@ use fluxd_primitives::outpoint::OutPoint;
 use fluxd_primitives::transaction::{Transaction, TxIn, TxOut};
 use fluxd_primitives::{address_to_script_pubkey, AddressError};
 use fluxd_shielded::{
-    default_params_dir, fetch_params, load_params, load_proving_params, verify_transaction,
-    ShieldedError, ShieldedParams,
+    default_params_dir, load_params, verify_transaction, ShieldedError, ShieldedParams,
 };
 use fluxd_storage::fjall::{FjallOptions, FjallStore};
 use fluxd_storage::memory::MemoryStore;
-use fluxd_storage::overlay::{OverlayFlushStats, OverlayMetrics, WriteOverlayStore};
-use fluxd_storage::{KeyValueStore, StoreError, WriteBatch};
+use fluxd_storage::overlay::{OverlayMetrics, WriteOverlayStore};
+use fluxd_storage::{Durability, KeyValueStore, StoreError, WriteBatch};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -134,7 +172,7 @@ use tokio::task::JoinSet;
 use crate::p2p::{
     parse_addr_with_services, parse_blocktxn, parse_cmpctblock, parse_cmpheaders, parse_headers,
     parse_inv, parse_reject, NetTotals, Peer, PeerKind, PeerRegistry, TransportPreference,
-    MSG_BLOCK, NODE_COMPACT_FILTERS, NODE_NETWORK, NODE_NETWORK_LIMITED, NODE_P2P_V2,
+    MSG_BLOCK, NODE_FLUX_V2, NODE_NETWORK, NODE_NETWORK_LIMITED,
 };
 use crate::peer_book::HeaderPeerBook;
 use crate::stats::{hash256_to_hex, snapshot_stats, HeaderMetrics, SyncMetrics};
@@ -216,15 +254,18 @@ const FEE_ESTIMATES_FILE_NAME: &str = "fee_estimates.dat";
 const REINDEX_REQUEST_FILE_NAME: &str = "reindex.flag";
 pub(crate) const DATA_DIR_LOCK_FILE_NAME: &str = ".lock";
 pub(crate) const DB_SCHEMA_VERSION_KEY: &[u8] = b"db_schema_version";
-pub(crate) const DB_SCHEMA_VERSION: u32 = 2;
-pub(crate) const TXINDEX_VERSION_KEY: &[u8] = b"txindex_version";
-pub(crate) const TXINDEX_VERSION: u32 = 1;
-pub(crate) const SPENTINDEX_VERSION_KEY: &[u8] = b"spentindex_version";
-pub(crate) const SPENTINDEX_VERSION: u32 = 1;
-pub(crate) const ADDRESSINDEX_VERSION_KEY: &[u8] = b"addressindex_version";
-pub(crate) const ADDRESSINDEX_VERSION: u32 = 1;
-pub(crate) const BLOCKFILTERINDEX_VERSION_KEY: &[u8] = b"blockfilterindex_version";
-pub(crate) const BLOCKFILTERINDEX_VERSION: u32 = 1;
+// V3 accepts v2 rows and undo records. Writes can include transaction version
+// suffixes, which pre-upgrade binaries must never silently misinterpret.
+pub(crate) const DB_SCHEMA_VERSION: u32 = 3;
+const LEGACY_DB_SCHEMA_VERSION: u32 = 2;
+pub(crate) const TXINDEX_VERSION_KEY: &[u8] = SecondaryIndex::Tx.version_key();
+pub(crate) const TXINDEX_VERSION: u32 = SecondaryIndex::Tx.version();
+pub(crate) const SPENTINDEX_VERSION_KEY: &[u8] = SecondaryIndex::Spent.version_key();
+pub(crate) const SPENTINDEX_VERSION: u32 = SecondaryIndex::Spent.version();
+pub(crate) const ADDRESSINDEX_VERSION_KEY: &[u8] = SecondaryIndex::Address.version_key();
+pub(crate) const ADDRESSINDEX_VERSION: u32 = SecondaryIndex::Address.version();
+pub(crate) const BLOCKFILTERINDEX_VERSION_KEY: &[u8] = SecondaryIndex::BlockFilter.version_key();
+pub(crate) const BLOCKFILTERINDEX_VERSION: u32 = SecondaryIndex::BlockFilter.version();
 const PEERS_FILE_VERSION: u32 = 2;
 const PEERS_FILE_VERSION_V1: u32 = 1;
 const MEMPOOL_FILE_VERSION: u32 = 1;
@@ -358,10 +399,12 @@ enum SnapshotAction {
 struct Config {
     backend: Backend,
     data_dir: PathBuf,
+    #[cfg(feature = "operator")]
     conf_path: PathBuf,
     node_mode: NodeMode,
     profile: RunProfile,
     network: Network,
+    regtest_pon: bool,
     params_dir: PathBuf,
     fetch_params: bool,
     no_fetch_params: bool,
@@ -370,6 +413,7 @@ struct Config {
     reindex_txindex: bool,
     reindex_spentindex: bool,
     reindex_addressindex: bool,
+    reindex_timestampindex: bool,
     reindex_blockfilterindex: bool,
     index_tx: bool,
     index_spent: bool,
@@ -437,8 +481,10 @@ struct Config {
     fee_estimates_persist_interval_secs: u64,
     status_interval_secs: u64,
     tui: bool,
+    #[cfg(feature = "operator")]
     tui_auto_attach: bool,
     tui_start_in_setup: bool,
+    #[cfg(feature = "operator")]
     tui_privacy: bool,
     dashboard_addr: Option<SocketAddr>,
     electrum_addr: Option<SocketAddr>,
@@ -459,21 +505,31 @@ struct Config {
     ibd_batch_mb: u64,
     zmq: zmq::ZmqConfig,
     active_fluxnode: active_fluxnode::ActiveFluxnodeConfig,
+    #[cfg(feature = "operator")]
     watchtower_targets: Vec<watchtower::WatchTarget>,
+    #[cfg(feature = "operator")]
     watchtower_webhook: Option<watchtower::WebhookConfig>,
+    #[cfg(feature = "operator")]
     watchtower_confirm_warn_blocks: u32,
+    #[cfg(feature = "operator")]
     ssp_relay_url: String,
+    #[cfg(feature = "operator")]
     ssp_relay_server: Option<SocketAddr>,
+    #[cfg(feature = "operator")]
     fusion_api_url: String,
 }
 
 static ZMQ_PUBLISHER: std::sync::OnceLock<Arc<zmq::ZmqPublisher>> = std::sync::OnceLock::new();
 static ACTIVE_FLUXNODE: std::sync::OnceLock<Arc<active_fluxnode::ActiveFluxnodeIdentity>> =
     std::sync::OnceLock::new();
+#[cfg(feature = "operator")]
 static WATCHTOWER: std::sync::OnceLock<Arc<watchtower::WatchtowerEngine>> =
     std::sync::OnceLock::new();
+#[cfg(feature = "operator")]
 static SSP_RELAY_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+#[cfg(feature = "operator")]
 static SSP_RELAY_SERVER_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+#[cfg(feature = "operator")]
 static FUSION_API_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static P2P_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
 static P2P_PROXY_IS_TOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -494,6 +550,7 @@ static ASSUMEUTXO_CHECKPOINTS: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 static ASSUMEUTXO_ACTIVATE_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
 
+#[cfg(feature = "operator")]
 pub(crate) fn configured_assumeutxo_checkpoints(
 ) -> &'static [fluxd_chainstate::assumeutxo::AssumeUtxoCheckpoint] {
     ASSUMEUTXO_CHECKPOINTS
@@ -502,6 +559,7 @@ pub(crate) fn configured_assumeutxo_checkpoints(
         .unwrap_or(&[])
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn notify_assumeutxo_activated() {
     if let Some(notify) = ASSUMEUTXO_ACTIVATE_NOTIFY.get() {
         notify.notify_one();
@@ -675,6 +733,7 @@ pub(crate) fn register_onion_addnode(host: String, port: u16) {
     }
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn unregister_onion_addnode(host: &str, port: u16) {
     if let Some(lock) = ONION_ADDNODES.get() {
         if let Ok(mut list) = lock.lock() {
@@ -723,6 +782,7 @@ fn record_observed_external_ip(peer_ip: IpAddr, observed_local_ip: IpAddr) {
     }
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn configured_ssp_relay_url() -> String {
     SSP_RELAY_URL
         .get()
@@ -730,6 +790,7 @@ pub(crate) fn configured_ssp_relay_url() -> String {
         .unwrap_or_else(|| ssp::DEFAULT_SSP_RELAY_URL.to_string())
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn configured_fusion_api_url() -> String {
     FUSION_API_URL
         .get()
@@ -737,10 +798,12 @@ pub(crate) fn configured_fusion_api_url() -> String {
         .unwrap_or_else(|| fusion::DEFAULT_FUSION_API_URL.to_string())
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn built_in_ssp_relay_addr() -> Option<SocketAddr> {
     SSP_RELAY_SERVER_ADDR.get().copied()
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn built_in_ssp_relay_client_url() -> Option<String> {
     built_in_ssp_relay_addr().map(|addr| {
         let port = addr.port();
@@ -764,6 +827,7 @@ pub(crate) fn active_fluxnode() -> Option<&'static Arc<active_fluxnode::ActiveFl
 }
 
 #[allow(dead_code)]
+#[cfg(feature = "operator")]
 pub(crate) fn watchtower_engine() -> Option<&'static Arc<watchtower::WatchtowerEngine>> {
     WATCHTOWER.get()
 }
@@ -780,8 +844,20 @@ pub(crate) fn announce_new_block(hash: Hash256) {
     }
 }
 
+fn announce_near_tip<S: KeyValueStore>(chainstate: &ChainState<S>, hash: Hash256, height: i32) {
+    if chainstate
+        .best_header()
+        .ok()
+        .flatten()
+        .is_some_and(|header| header.height.saturating_sub(height) <= 2)
+    {
+        announce_new_block(hash);
+    }
+}
+
 enum CliAction {
     Run(Config),
+    #[cfg(feature = "operator")]
     TuiAttach {
         endpoint: String,
         data_dir: PathBuf,
@@ -789,6 +865,7 @@ enum CliAction {
         proxy: Option<SocketAddr>,
         tui_privacy: bool,
     },
+    #[cfg(feature = "operator")]
     Simple(cli::SimpleCommand),
     SnapshotInspect(PathBuf),
     PrintHelp,
@@ -819,10 +896,23 @@ struct VerifySettings {
     ibd_batch_bytes: usize,
 }
 
+impl VerifySettings {
+    fn tx_schedule(&self, batch_len: usize) -> TxSchedule {
+        // Keep Rayon available to the connecting thread during bulk verification.
+        // Small near-tip batches and single-worker pools can still split a block.
+        if self.verify_workers > 1 && batch_len >= IBD_BATCH_MIN_BLOCKS {
+            TxSchedule::Sequential
+        } else {
+            TxSchedule::Auto
+        }
+    }
+}
+
 const HEADER_DOWNLOAD_PENDING_CAP: usize = 8_192;
 const HEADER_DOWNLOAD_PENDING_KEEP_MARGIN: i32 = 512;
 
 struct HeaderDownloadState {
+    rewind_generation: u64,
     tip_hash: Hash256,
     tip_height: i32,
     pending: HashMap<Hash256, HeaderEntry>,
@@ -850,6 +940,9 @@ impl HeaderDownloadState {
         chainstate: &ChainState<S>,
         params: &ChainParams,
     ) -> Result<Self, String> {
+        // Sample before reading the tip. A concurrent rewind must either
+        // be reflected in that read or invalidate this cursor on the next turn.
+        let rewind_generation = chainstate.header_rewind_generation();
         let tip = chainstate.best_header().map_err(|err| err.to_string())?;
         let (tip_hash, tip_height) = if let Some(tip) = tip {
             (tip.hash, tip.height)
@@ -857,6 +950,7 @@ impl HeaderDownloadState {
             (params.consensus.hash_genesis_block, 0)
         };
         Ok(Self {
+            rewind_generation,
             tip_hash,
             tip_height,
             pending: HashMap::new(),
@@ -875,14 +969,37 @@ impl HeaderDownloadState {
         chainstate: &ChainState<S>,
         params: &ChainParams,
     ) -> Result<(), String> {
-        let next = HeaderDownloadState::new(chainstate, params)?;
-        self.tip_hash = next.tip_hash;
-        self.tip_height = next.tip_height;
-        self.pending.clear();
-        self.cache = HeaderValidationCache::default();
-        self.provisional_compact.clear();
-        self.provisional_unanchored_pow = 0;
+        // A reset can abandon a complete checkpoint interval. Drop its
+        // allocations too, including when no further headers arrive.
+        *self = Self::new(chainstate, params)?;
         Ok(())
+    }
+
+    fn reset_if_rewound<S: KeyValueStore>(
+        &mut self,
+        chainstate: &ChainState<S>,
+        params: &ChainParams,
+    ) -> Result<bool, String> {
+        if self.rewind_generation == chainstate.header_rewind_generation() {
+            return Ok(false);
+        }
+        self.reset(chainstate, params)?;
+        Ok(true)
+    }
+
+    fn has_room<S: KeyValueStore>(
+        &self,
+        chainstate: &ChainState<S>,
+        lead: i32,
+    ) -> Result<bool, String> {
+        if self.rewind_generation != chainstate.header_rewind_generation() {
+            return Ok(true);
+        }
+        let height = chainstate
+            .best_block()
+            .map_err(|err| err.to_string())?
+            .map_or(-1, |tip| tip.height);
+        Ok(self.tip_height.saturating_sub(height) < lead)
     }
 
     /// Holds pre-checkpoint compact PoW headers provisionally in memory until
@@ -913,17 +1030,19 @@ impl HeaderDownloadState {
                 {
                     return Err("no upcoming checkpoint for compact headers");
                 }
-                self.provisional_compact.push(hdr);
                 self.provisional_unanchored_pow = self.provisional_unanchored_pow.saturating_add(1);
-                if is_checkpoint {
-                    self.provisional_unanchored_pow = 0;
-                    ready.append(&mut self.provisional_compact);
-                }
-            } else if self.provisional_unanchored_pow > 0 {
+            }
+            if self.provisional_unanchored_pow > 0 {
                 self.provisional_compact.push(hdr);
                 if is_checkpoint {
                     self.provisional_unanchored_pow = 0;
-                    ready.append(&mut self.provisional_compact);
+                    if ready.is_empty() {
+                        // Move the whole interval into the commit queue.
+                        // Retaining its buffer here can pin over 100 MiB.
+                        ready = std::mem::take(&mut self.provisional_compact);
+                    } else {
+                        ready.append(&mut self.provisional_compact);
+                    }
                 }
             } else {
                 ready.push(hdr);
@@ -935,19 +1054,30 @@ impl HeaderDownloadState {
         Ok((!ready.is_empty()).then_some(HeaderBatch::Compact(ready)))
     }
 
-    /// Prunes already-committed entries from `pending` so headers-first sync over
-    /// millions of headers uses <1 MiB RAM instead of growing unboundedly.
+    /// Keep the in-flight branch and a short committed history. Reclaim
+    /// oversized checkpoint allocations once the working set is small.
     fn prune_committed(&mut self, committed_height: i32) {
-        if self.has_provisional_compact() || self.pending.len() <= HEADER_DOWNLOAD_PENDING_CAP {
+        if self.has_provisional_compact() {
             return;
         }
         let cutoff = committed_height.saturating_sub(HEADER_DOWNLOAD_PENDING_KEEP_MARGIN);
-        if cutoff <= 0 {
-            return;
+        if cutoff > 0 && self.pending.len() > HEADER_DOWNLOAD_PENDING_CAP {
+            let tip_hash = self.tip_hash;
+            self.pending
+                .retain(|hash, entry| *hash == tip_hash || entry.height >= cutoff);
         }
-        let tip_hash = self.tip_hash;
-        self.pending
-            .retain(|hash, entry| *hash == tip_hash || entry.height >= cutoff);
+        // HashMap::retain does not free buckets. Avoid resizing during
+        // normal rolling downloads, or when the queue is still backlogged.
+        if self.pending.len() <= HEADER_DOWNLOAD_PENDING_CAP
+            && self.pending.capacity() > 4 * HEADER_DOWNLOAD_PENDING_CAP
+        {
+            self.pending.shrink_to(HEADER_DOWNLOAD_PENDING_CAP);
+        }
+        if self.provisional_compact.is_empty()
+            && self.provisional_compact.capacity() > HEADER_DOWNLOAD_PENDING_CAP
+        {
+            self.provisional_compact = Vec::new();
+        }
     }
 }
 
@@ -1494,7 +1624,7 @@ fn addr_score(entry: &AddrBookEntry, now: u64, min_height: i32) -> i64 {
         if (entry.last_services & NODE_NETWORK) != 0 {
             score += 350;
         }
-        if (entry.last_services & NODE_P2P_V2) != 0 {
+        if (entry.last_services & NODE_FLUX_V2) != 0 {
             score += 50;
         }
         if entry.last_version >= fluxd_consensus::constants::PROTOCOL_VERSION {
@@ -1654,7 +1784,6 @@ struct HeaderCursor {
     tip_hash: Option<fluxd_consensus::Hash256>,
     tip_height: Option<i32>,
     generation: u64,
-    rewind_generation: u64,
     stalled_roots: HashMap<fluxd_consensus::Hash256, Instant>,
 }
 
@@ -1686,6 +1815,8 @@ impl HeaderCursor {
 }
 
 struct VerifyJob {
+    tx_schedule: TxSchedule,
+    compact_pow: bool,
     hash: fluxd_consensus::Hash256,
     height: i32,
     bytes: Arc<Vec<u8>>,
@@ -1710,6 +1841,7 @@ struct VerifyResult {
     bytes: Arc<Vec<u8>>,
     txids: Vec<fluxd_consensus::Hash256>,
     preverified_fluxnode_sigs: fluxd_chainstate::state::PreverifiedFluxnodeSigs,
+    checked_solution: Option<pow_validation::CheckedSolution>,
     needs_shielded: bool,
     error: Option<(String, BlockFailureClass)>,
 }
@@ -1735,6 +1867,7 @@ struct VerifiedBlock {
     bytes: Arc<Vec<u8>>,
     txids: Vec<fluxd_consensus::Hash256>,
     preverified_fluxnode_sigs: fluxd_chainstate::state::PreverifiedFluxnodeSigs,
+    checked_solution: Option<pow_validation::CheckedSolution>,
 }
 
 enum PipelineEvent {
@@ -1775,6 +1908,7 @@ impl VerifyPool {
                                             bytes: job.bytes,
                                             txids: Vec::new(),
                                             preverified_fluxnode_sigs: Default::default(),
+                                            checked_solution: None,
                                             needs_shielded: false,
                                             error: Some((
                                                 "peer invalid block decode: header hash mismatch"
@@ -1794,6 +1928,7 @@ impl VerifyPool {
                                     bytes: job.bytes,
                                     txids: Vec::new(),
                                     preverified_fluxnode_sigs: Default::default(),
+                                    checked_solution: None,
                                     needs_shielded: false,
                                     error: Some((
                                         format!("peer invalid block decode: {err}"),
@@ -1804,13 +1939,31 @@ impl VerifyPool {
                             }
                         };
                         let block_size = u32::try_from(job.bytes.len()).unwrap_or(u32::MAX);
-                        let (txids, error) = match validate_block_with_txids_and_size(
-                            block.as_ref(),
-                            job.height,
-                            &job.consensus,
-                            &job.pre_flags,
-                            Some(block_size),
-                        ) {
+                        // Compact headers arrive without the Equihash solution.
+                        // Verify it on the existing bounded workers when the full
+                        // block arrives, before any transaction-dependent checks.
+                        let mut checked_solution = None;
+                        let checks = (|| {
+                            if job.compact_pow {
+                                checked_solution = Some(
+                                    pow_validation::CheckedSolution::verify(
+                                        &block.header,
+                                        job.height,
+                                        &job.consensus,
+                                    )
+                                    .map_err(ValidationError::from)?,
+                                );
+                            }
+                            validate_block_with_schedule(
+                                block.as_ref(),
+                                job.height,
+                                &job.consensus,
+                                &job.pre_flags,
+                                Some(block_size),
+                                job.tx_schedule,
+                            )
+                        })();
+                        let (txids, error) = match checks {
                             Ok(txids) => (txids, None),
                             Err(err) => {
                                 let msg = err.to_string();
@@ -1852,6 +2005,7 @@ impl VerifyPool {
                                             bytes: job.bytes,
                                             txids,
                                             preverified_fluxnode_sigs: Default::default(),
+                                            checked_solution: None,
                                             needs_shielded,
                                             error: Some((
                                                 "shielded queue closed".to_string(),
@@ -1869,6 +2023,7 @@ impl VerifyPool {
                             bytes: job.bytes,
                             txids,
                             preverified_fluxnode_sigs,
+                            checked_solution,
                             needs_shielded,
                             error,
                         }));
@@ -1928,13 +2083,19 @@ impl Drop for VerifyPool {
 }
 
 trait IbdBatchControl {
-    fn enable_ibd_buffering(&self) {}
+    fn enable_ibd_buffering(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     fn ibd_dirty_bytes(&self) -> usize {
         0
     }
-    fn disable_and_flush_ibd_buffer(&self) -> Result<OverlayFlushStats, StoreError> {
-        Ok(OverlayFlushStats::default())
+    fn disable_clean_ibd_buffer(&self) -> Result<(), StoreError> {
+        Ok(())
     }
+    fn trim_idle_memtables(&self) -> Result<usize, StoreError> {
+        Ok(0)
+    }
+    fn halt_ibd(&self, _reason: &str) {}
 }
 
 impl IbdBatchControl for MemoryStore {}
@@ -1951,6 +2112,13 @@ impl Store {
 
     pub fn fjall(store: FjallStore) -> Self {
         Store::Fjall(WriteOverlayStore::new(store))
+    }
+
+    fn durability(&self) -> &Arc<Durability> {
+        match self {
+            Store::Memory(store) => store.durability(),
+            Store::Fjall(store) => store.durability(),
+        }
     }
 
     pub fn fjall_telemetry_snapshot(&self) -> Option<fluxd_storage::fjall::FjallTelemetrySnapshot> {
@@ -1976,11 +2144,16 @@ impl Store {
 }
 
 impl IbdBatchControl for Store {
-    fn enable_ibd_buffering(&self) {
+    fn enable_ibd_buffering(&self) -> Result<bool, StoreError> {
+        self.durability().check()?;
+        if self.ibd_overlay_metrics().active {
+            return Err(StoreError::Backend("overlapping IBD batches".into()));
+        }
         match self {
             Store::Memory(store) => store.enable_buffering(),
             Store::Fjall(store) => store.enable_buffering(),
-        }
+        }?;
+        Ok(true)
     }
 
     fn ibd_dirty_bytes(&self) -> usize {
@@ -1990,15 +2163,47 @@ impl IbdBatchControl for Store {
         }
     }
 
-    fn disable_and_flush_ibd_buffer(&self) -> Result<OverlayFlushStats, StoreError> {
+    fn disable_clean_ibd_buffer(&self) -> Result<(), StoreError> {
         match self {
-            Store::Memory(store) => store.disable_and_flush(),
-            Store::Fjall(store) => store.disable_and_flush(),
+            Store::Memory(store) => store.disable_if_clean(),
+            Store::Fjall(store) => store.disable_if_clean(),
         }
+    }
+
+    fn trim_idle_memtables(&self) -> Result<usize, StoreError> {
+        match self {
+            Store::Memory(_) => Ok(0),
+            Store::Fjall(store) => store.trim_idle_memtables(),
+        }
+    }
+
+    fn halt_ibd(&self, reason: &str) {
+        self.durability().fail(reason);
     }
 }
 
+fn configure_durability(chainstate: &Arc<ChainState<Store>>, shutdown: watch::Sender<bool>) {
+    let weak = Arc::downgrade(chainstate);
+    chainstate.store().durability().configure(
+        move || {
+            weak.upgrade()
+                .ok_or_else(|| StoreError::Backend("chainstate closed".into()))?
+                .sync_flatfiles()
+                .map_err(|err| StoreError::Backend(err.to_string()))
+        },
+        move |err| {
+            log_error!("Storage durability failure, shutting down for recovery: {err}");
+            let _ = shutdown.send(true);
+        },
+    );
+}
+
 impl KeyValueStore for Store {
+    #[inline]
+    fn check_health(&self) -> Result<(), StoreError> {
+        self.durability().check()
+    }
+
     fn get(
         &self,
         column: fluxd_storage::Column,
@@ -2085,11 +2290,13 @@ struct DataDirLock {
     _file: File,
 }
 
+#[cfg(feature = "operator")]
 struct TuiThreadGuard {
     shutdown_tx: watch::Sender<bool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(feature = "operator")]
 impl TuiThreadGuard {
     fn new(shutdown_tx: watch::Sender<bool>) -> Self {
         Self {
@@ -2099,6 +2306,7 @@ impl TuiThreadGuard {
     }
 }
 
+#[cfg(feature = "operator")]
 impl Drop for TuiThreadGuard {
     fn drop(&mut self) {
         let Some(handle) = self.handle.take() else {
@@ -2216,14 +2424,18 @@ fn set_restrictive_umask() {
     }
 }
 
+#[cfg(feature = "operator")]
 const DASHBOARD_ADDR_FILE_NAME: &str = "dashboard.addr";
+#[cfg(feature = "operator")]
 const DASHBOARD_TOKEN_FILE_NAME: &str = "dashboard.token";
 
+#[cfg(feature = "operator")]
 struct DashboardFilesGuard {
     addr_path: PathBuf,
     token_path: PathBuf,
 }
 
+#[cfg(feature = "operator")]
 impl Drop for DashboardFilesGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.addr_path);
@@ -2231,6 +2443,7 @@ impl Drop for DashboardFilesGuard {
     }
 }
 
+#[cfg(feature = "operator")]
 fn generate_dashboard_attach_token() -> zeroize::Zeroizing<String> {
     use rand::RngCore;
     let mut raw = zeroize::Zeroizing::new([0u8; 32]);
@@ -2242,6 +2455,7 @@ fn generate_dashboard_attach_token() -> zeroize::Zeroizing<String> {
     hex
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn is_data_dir_locked(data_dir: &Path) -> bool {
     let lock_path = data_dir.join(DATA_DIR_LOCK_FILE_NAME);
     let Ok(meta) = fs::symlink_metadata(&lock_path) else {
@@ -2263,6 +2477,7 @@ pub(crate) fn is_data_dir_locked(data_dir: &Path) -> bool {
     }
 }
 
+#[cfg(feature = "operator")]
 fn read_dashboard_attach_token(data_dir: &Path) -> Option<zeroize::Zeroizing<String>> {
     let token_path = data_dir.join(DASHBOARD_TOKEN_FILE_NAME);
     let meta = fs::symlink_metadata(&token_path).ok()?;
@@ -2277,6 +2492,7 @@ fn read_dashboard_attach_token(data_dir: &Path) -> Option<zeroize::Zeroizing<Str
     Some(zeroize::Zeroizing::new(trimmed.to_string()))
 }
 
+#[cfg(feature = "operator")]
 fn probe_fluxd_dashboard_healthz(
     addr: SocketAddr,
     attach_token: Option<&str>,
@@ -2329,6 +2545,7 @@ fn probe_fluxd_dashboard_healthz(
     }
 }
 
+#[cfg(feature = "operator")]
 fn normalize_local_dashboard_probe_addr(addr: SocketAddr) -> Option<SocketAddr> {
     if addr.ip().is_loopback() {
         Some(addr)
@@ -2343,6 +2560,7 @@ fn normalize_local_dashboard_probe_addr(addr: SocketAddr) -> Option<SocketAddr> 
     }
 }
 
+#[cfg(feature = "operator")]
 fn resolve_tui_auto_attach(
     tui_explicit: bool,
     default_tui: bool,
@@ -2354,6 +2572,7 @@ fn resolve_tui_auto_attach(
     tui_explicit || (default_tui && tui && raw_args_empty && !background && !headless_set)
 }
 
+#[cfg(feature = "operator")]
 fn discover_local_dashboard_addr(
     data_dir: &Path,
     explicit: Option<SocketAddr>,
@@ -2396,6 +2615,7 @@ fn discover_local_dashboard_addr(
         .then_some(fallback)
 }
 
+#[cfg(feature = "operator")]
 fn resolve_tui_attach_proxy(
     conf_path: &Path,
     cli_proxy: Option<SocketAddr>,
@@ -2453,7 +2673,10 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
     let cli = parse_args(default_tui)?;
     match cli {
         CliAction::PrintHelp => {
+            #[cfg(feature = "operator")]
             println!("{}", cli::short_usage());
+            #[cfg(not(feature = "operator"))]
+            println!("{}", usage());
             Ok(())
         }
         CliAction::PrintAdvancedHelp => {
@@ -2464,7 +2687,30 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             println!("fluxd-rust {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        CliAction::Simple(cmd) => cli::run_simple_command(cmd),
+        #[cfg(feature = "operator")]
+        CliAction::Simple(cli::SimpleCommand::Wallet {
+            opts,
+            subcommand,
+            args,
+        }) if subcommand.eq_ignore_ascii_case("restore-bundle") => {
+            wallet::recovery::restore_cli(&opts, &args)
+        }
+        #[cfg(feature = "operator")]
+        CliAction::Simple(cmd) => {
+            let wallet_note = match &cmd {
+                cli::SimpleCommand::Wallet { subcommand, .. } => match subcommand.as_str() {
+                    "help" | "-h" | "--help" => Some(wallet::recovery::HELP),
+                    "backup" => Some(wallet::recovery::BACKUP_NOTE),
+                    _ => None,
+                },
+                _ => None,
+            };
+            cli::run_simple_command(cmd)?;
+            if let Some(note) = wallet_note {
+                println!("{note}");
+            }
+            Ok(())
+        }
         CliAction::SnapshotInspect(path) => {
             let file = fs::File::open(&path)
                 .map_err(|err| format!("failed to open snapshot {}: {err}", path.display()))?;
@@ -2485,6 +2731,7 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             );
             Ok(())
         }
+        #[cfg(feature = "operator")]
         CliAction::TuiAttach {
             endpoint,
             data_dir,
@@ -2504,6 +2751,7 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             Ok(())
         }
         CliAction::Run(config) => {
+            #[cfg(feature = "operator")]
             if config.tui_auto_attach {
                 if let Some(probe_addr) =
                     discover_local_dashboard_addr(&config.data_dir, config.dashboard_addr)
@@ -2541,17 +2789,8 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         timestamps: config.log_timestamps,
     });
 
-    let spawn_tui = config.tui
-        && !config.db_info
-        && !config.db_info_keys
-        && !config.db_integrity
-        && config.snapshot_action.is_none()
-        && !config.scan_flatfiles
-        && !config.scan_supply
-        && !config.scan_fluxnodes
-        && config.debug_fluxnode_payee_script.is_none()
-        && config.debug_fluxnode_payout_height.is_none()
-        && config.debug_fluxnode_payee_candidates.is_none();
+    let inspect = offline::requested(&config);
+    let spawn_tui = config.tui && !inspect && config.snapshot_action.is_none();
 
     if spawn_tui || config.dashboard_addr.is_some() {
         logging::enable_capture(4096);
@@ -2566,12 +2805,13 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         config.network,
         config.node_mode.as_str(),
         config.profile.as_str(),
-        tui_features::abbreviate_home_path(&config.data_dir)
+        display_path::abbreviate_home_path(&config.data_dir)
     );
-    let params = Arc::new(chain_params(config.network));
+    let params = Arc::new(regtest::params(config.network, config.regtest_pon)?);
     let network = config.network;
     let backend = config.backend;
     let status_interval_secs = config.status_interval_secs;
+    #[cfg(feature = "operator")]
     let dashboard_addr = config.dashboard_addr;
     let getdata_batch = config.getdata_batch;
     let block_peers_target = config.block_peers;
@@ -2584,50 +2824,44 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     let blocks_path = data_dir.join("blocks");
     let reindex_flag_path = data_dir.join(REINDEX_REQUEST_FILE_NAME);
 
-    fs::create_dir_all(data_dir).map_err(|err| err.to_string())?;
+    if inspect {
+        offline::check_request(&config, &db_path, &blocks_path)?;
+    } else {
+        fs::create_dir_all(data_dir).map_err(|err| err.to_string())?;
+    }
     let _data_dir_lock = lock_data_dir(data_dir)?;
+    regtest::check_directory(data_dir, config.regtest_pon)?;
 
     let net_totals = Arc::new(NetTotals::default());
-    let block_filter_enabled = matches!(config.node_mode, NodeMode::Full)
-        && (config.block_filter_index || config.reindex_blockfilterindex);
     let mut local_services = match config.node_mode {
         NodeMode::Full => NODE_NETWORK,
         NodeMode::Lite => NODE_NETWORK_LIMITED,
     };
-    if block_filter_enabled {
-        local_services |= NODE_COMPACT_FILTERS;
-    }
     if config.v2_transport {
-        local_services |= NODE_P2P_V2;
+        local_services |= NODE_FLUX_V2;
     }
     let peer_registry = Arc::new(PeerRegistry::new_with_transport(
         local_services,
         config.v2_only,
     ));
     if config.v2_only {
-        log_info!("BIP 324 v2 encrypted P2P transport: strict (--v2-only)");
+        log_info!("Flux v2 encrypted P2P transport: strict (--v2-only)");
     } else if config.v2_transport {
-        log_info!("BIP 324 v2 encrypted P2P transport: enabled (opportunistic with v1 fallback)");
+        log_info!("Flux v2 encrypted P2P transport: enabled (opportunistic with v1 fallback)");
     } else {
-        log_info!("BIP 324 v2 encrypted P2P transport: disabled (--no-v2transport)");
+        log_info!("Flux v2 encrypted P2P transport: disabled (--no-v2transport)");
     }
 
+    #[cfg(feature = "operator")]
     let mut tui_thread = TuiThreadGuard::new(shutdown_tx.clone());
-    let mut tui_init_tx: Option<crossbeam_channel::Sender<tui::TuiInit>> = None;
-    let mut mempool_flags_tx: Option<crossbeam_channel::Sender<ValidationFlags>> = None;
-    let mut mempool_flags_rx: Option<crossbeam_channel::Receiver<ValidationFlags>> = None;
-
-    if spawn_tui {
+    #[cfg(feature = "operator")]
+    let tui_channels = if spawn_tui {
         log_info!(
             "Startup: spawning TUI bootstrap at {}ms",
             start_time.elapsed().as_millis()
         );
         let (init_tx, init_rx) = bounded::<tui::TuiInit>(1);
         let (flags_tx, flags_rx) = bounded::<ValidationFlags>(1);
-        tui_init_tx = Some(init_tx);
-        mempool_flags_tx = Some(flags_tx);
-        mempool_flags_rx = Some(flags_rx);
-
         let tui_data_dir = config.data_dir.clone();
         let tui_conf_path = config.conf_path.clone();
         let tui_start_in_setup = config.tui_start_in_setup;
@@ -2658,17 +2892,17 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                 log_error!("{err}");
             }
         }));
-    }
+        Some((init_tx, flags_tx, flags_rx))
+    } else {
+        None
+    };
 
     let mut reindex_from_flatfiles = false;
     if matches!(config.snapshot_action, Some(SnapshotAction::Serve))
         && (config.resync
             || config.reindex
             || reindex_flag_path.exists()
-            || config.reindex_txindex
-            || config.reindex_spentindex
-            || config.reindex_addressindex
-            || config.reindex_blockfilterindex
+            || !secondary_indexes::selected(&config).is_empty()
             || !matches!(config.backend, Backend::Fjall))
     {
         return Err(
@@ -2709,7 +2943,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         let _ = fs::remove_file(data_dir.join(MEMPOOL_FILE_NAME));
         let _ = fs::remove_file(data_dir.join(FEE_ESTIMATES_FILE_NAME));
         let _ = fs::remove_file(&reindex_flag_path);
-    } else if config.reindex || reindex_flag_path.exists() {
+    } else if !inspect && (config.reindex || reindex_flag_path.exists()) {
         validate_reindex_allowed(config.node_mode, &blocks_path, &db_path)?;
         reindex_from_flatfiles = blocks_path.exists();
         log_info!(
@@ -2734,45 +2968,24 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
-    let any_selective_reindex = config.reindex_txindex
-        || config.reindex_spentindex
-        || config.reindex_addressindex
-        || config.reindex_blockfilterindex;
-    let mut reset_columns = Vec::new();
-    if matches!(config.backend, Backend::Fjall) && any_selective_reindex {
-        if config.reindex_txindex {
-            log_info!("Selective reindex: resetting txindex keyspace");
-            reset_columns.push(fluxd_storage::Column::TxIndex);
-        }
-        if config.reindex_spentindex {
-            log_info!("Selective reindex: resetting spentindex keyspace");
-            reset_columns.push(fluxd_storage::Column::SpentIndex);
-        }
-        if config.reindex_addressindex {
-            log_info!("Selective reindex: resetting addressindex keyspaces");
-            reset_columns.push(fluxd_storage::Column::AddressOutpoint);
-            reset_columns.push(fluxd_storage::Column::AddressDelta);
-        }
-        if config.reindex_blockfilterindex {
-            log_info!("Selective reindex: resetting blockfilterindex keyspaces");
-            reset_columns.push(fluxd_storage::Column::BlockFilter);
-            reset_columns.push(fluxd_storage::Column::BlockFilterHeader);
-        }
-    } else if matches!(config.backend, Backend::Memory) && any_selective_reindex {
-        log_warn!("Selective reindex flags are only meaningful for --backend fjall; ignoring for memory backend");
-    }
-
     let open_store_start = Instant::now();
-    let store = open_store(config.backend, &db_path, &config, reset_columns)?;
+    let selected = secondary_indexes::selected(&config);
+    let store = secondary_indexes::open_for_rebuild(&config, &db_path, &selected)?;
     log_info!(
         "Startup: opened store in {}ms",
         open_store_start.elapsed().as_millis()
     );
     let store = Arc::new(store);
 
+    let chainstate_options = chainstate_options_for(&config);
     let schema_start = Instant::now();
-    let _db_schema_version = ensure_db_schema_version(store.as_ref(), config.node_mode)?;
-    ensure_secondary_index_versions(store.as_ref())?;
+    let db_schema_version = if inspect {
+        offline::read_schema(&store, chainstate_options)?
+    } else {
+        let version = ensure_db_schema_version(store.as_ref(), config.node_mode)?;
+        ensure_secondary_index_versions(store.as_ref(), chainstate_options)?;
+        version
+    };
     fluxd_chainstate::snapshot::check_snapshot_import_complete(store.as_ref())
         .map_err(|err| err.to_string())?;
     let assumeutxo_mismatch = Arc::new(AtomicBool::new(false));
@@ -2804,26 +3017,19 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         .map_err(|err| err.to_string())?;
     let undo = FlatFileStore::new_with_prefix(&blocks_path, "undo", DEFAULT_MAX_FLATFILE_SIZE)
         .map_err(|err| err.to_string())?;
-    let chainstate_options = match config.node_mode {
-        NodeMode::Full => ChainStateOptions {
-            index_tx: config.index_tx || config.reindex_txindex,
-            index_spent: config.index_spent || config.reindex_spentindex,
-            index_address: config.index_address || config.reindex_addressindex,
-            index_timestamp: config.index_timestamp,
-            block_filter_index: config.block_filter_index || config.reindex_blockfilterindex,
-            ..ChainStateOptions::standard()
-        },
-        NodeMode::Lite => ChainStateOptions::lite(),
-    };
     let chainstate = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
         Arc::clone(&store),
-        blocks,
-        undo,
+        blocks.with_durability(Arc::clone(store.durability())),
+        undo.with_durability(Arc::clone(store.durability())),
         config.utxo_cache_entries,
         chainstate_options,
     ));
+    if inspect {
+        return offline::run(&config, &chainstate, &params, &blocks_path);
+    }
+    configure_durability(&chainstate, shutdown_tx.clone());
 
-    if !reindex_from_flatfiles && !config.db_info {
+    if !reindex_from_flatfiles {
         let recovered = chainstate
             .recover_flatfiles_on_startup()
             .map_err(|err| format!("flatfile startup verification failed: {err}"))?;
@@ -2834,6 +3040,17 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                 recovered.undo_files_recovered
             );
         }
+    }
+
+    if db_schema_version == LEGACY_DB_SCHEMA_VERSION {
+        upgrade_db_schema(store.as_ref())?;
+    }
+    if chainstate
+        .migrate_genesis_utxo()
+        .map_err(|e| e.to_string())?
+    {
+        chainstate.sync().map_err(|e| e.to_string())?;
+        log_info!("Removed legacy zero-value genesis coin from the UTXO set");
     }
 
     let _ = ASSUMEUTXO_CHECKPOINTS.set(config.assumeutxo_checkpoints.clone());
@@ -2849,6 +3066,9 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     if let Some(action) = &config.snapshot_action {
         let started = Instant::now();
         match action {
+            #[cfg(not(feature = "operator"))]
+            SnapshotAction::Serve => return Err(validator::REQUIRES_OPERATOR.into()),
+            #[cfg(feature = "operator")]
             SnapshotAction::Serve => {
                 let addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
                 if !addr.ip().is_loopback() {
@@ -3026,19 +3246,6 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
-    if config.db_info {
-        let info = db_info::collect_db_info(
-            chainstate.as_ref(),
-            store.as_ref(),
-            data_dir,
-            backend,
-            true,
-            config.db_info_keys,
-        )?;
-        let json = serde_json::to_string_pretty(&info).map_err(|err| err.to_string())?;
-        println!("{json}");
-        return Ok(());
-    }
     let header_peer_book = Arc::new(HeaderPeerBook::default());
     let addr_book = Arc::new(AddrBook::default());
     let added_nodes = Arc::new(Mutex::new(HashSet::<String>::new()));
@@ -3050,7 +3257,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     match load_peers_file(&peers_path) {
         Ok(entries) => {
             for (addr, entry) in &entries {
-                if (entry.last_services & NODE_P2P_V2) != 0 {
+                if (entry.last_services & NODE_FLUX_V2) != 0 {
                     peer_registry.note_peer_v2_capable(*addr);
                 }
             }
@@ -3074,16 +3281,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         Err(err) => log_warn!("failed to load anchor peers: {err}"),
     }
 
-    let is_offline_tool = config.db_integrity
-        || config.scan_flatfiles
-        || config.scan_supply
-        || config.scan_fluxnodes
-        || config.debug_fluxnode_payee_script.is_some()
-        || config.debug_fluxnode_payout_height.is_some()
-        || config.debug_fluxnode_payee_candidates.is_some();
-    let active_proxy: Option<SocketAddr> = if is_offline_tool {
-        None
-    } else if let Some(proxy_addr) = config.proxy {
+    let active_proxy: Option<SocketAddr> = if let Some(proxy_addr) = config.proxy {
         let probe_ok = if config.tor {
             socks5::probe_tor_socks5_proxy(proxy_addr, Duration::from_secs(3)).await
         } else {
@@ -3130,7 +3328,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     };
 
     let onion_book_opt: Option<(Arc<tor_control::OnionAddrBook>, PathBuf)> =
-        if !is_offline_tool && active_proxy.is_some() {
+        if active_proxy.is_some() {
             let onion_book = Arc::new(tor_control::OnionAddrBook::default());
             let onion_peers_path = data_dir.join(tor_control::ONION_PEERS_FILE_NAME);
             match onion_book.load_file(&onion_peers_path) {
@@ -3155,7 +3353,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
             None
         };
 
-    if !is_offline_tool && !config.addnode_nodes.is_empty() {
+    if !config.addnode_nodes.is_empty() {
         if let Ok(mut guard) = added_nodes.lock() {
             guard.extend(config.addnode_nodes.iter().cloned());
         }
@@ -3214,95 +3412,6 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         config.backend
     );
 
-    if config.db_integrity {
-        const CHECKLEVEL: u32 = 5;
-        const NUMBLOCKS: u32 = 288;
-
-        let verify = crate::verify_chain::verify_chain(chainstate.as_ref(), CHECKLEVEL, NUMBLOCKS);
-        let verify_json = match verify.as_ref() {
-            Ok(report) => serde_json::json!({
-                "ok": true,
-                "checklevel": CHECKLEVEL,
-                "numblocks": NUMBLOCKS,
-                "checked_blocks": report.checked_blocks,
-                "skipped_indexes": report.skipped_indexes,
-                "history_boundary": report.history_boundary,
-            }),
-            Err(err) => serde_json::json!({
-                "ok": false,
-                "checklevel": CHECKLEVEL,
-                "numblocks": NUMBLOCKS,
-                "error": err,
-            }),
-        };
-
-        let mut info = db_info::collect_db_info(
-            chainstate.as_ref(),
-            store.as_ref(),
-            data_dir,
-            backend,
-            false,
-            false,
-        )?;
-        if let Some(obj) = info.as_object_mut() {
-            obj.insert("verifychain".to_string(), verify_json);
-        } else {
-            info = serde_json::json!({
-                "verifychain": verify_json,
-                "db_info": info,
-            });
-        }
-        let output = serde_json::to_string_pretty(&info).map_err(|err| err.to_string())?;
-        println!("{output}");
-
-        let flatfiles_ok = info
-            .as_object()
-            .and_then(|obj| obj.get("integrity"))
-            .and_then(|value| value.get("ok"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if verify.is_err() || !flatfiles_ok {
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
-    if config.scan_flatfiles {
-        scan_flatfiles(chainstate.as_ref(), &blocks_path)?;
-        return Ok(());
-    }
-
-    if config.scan_supply {
-        scan_supply(chainstate.as_ref(), params.as_ref())?;
-        return Ok(());
-    }
-
-    if config.scan_fluxnodes {
-        scan_fluxnodes(chainstate.as_ref())?;
-        return Ok(());
-    }
-
-    if let Some(script) = config.debug_fluxnode_payee_script.as_deref() {
-        debug_find_fluxnode_payee_script(chainstate.as_ref(), script)?;
-        return Ok(());
-    }
-
-    if let Some(height) = config.debug_fluxnode_payout_height {
-        debug_print_expected_fluxnode_payouts(chainstate.as_ref(), params.as_ref(), height)?;
-        return Ok(());
-    }
-
-    if let Some(args) = config.debug_fluxnode_payee_candidates {
-        debug_print_fluxnode_payee_candidates(
-            chainstate.as_ref(),
-            params.as_ref(),
-            args.tier,
-            args.height,
-            args.limit,
-        )?;
-        return Ok(());
-    }
-
     let zmq_privacy_mode = config.tor || active_proxy.is_some();
     if let Some(publisher) = zmq::ZmqPublisher::start_with_privacy(
         &config.zmq,
@@ -3314,35 +3423,48 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     {
         let _ = ZMQ_PUBLISHER.set(publisher);
     }
-    if let Some(bind_addr) = config.ssp_relay_server {
-        let bound = ssp_relay::spawn_ssp_relay_server(bind_addr, shutdown_rx.clone()).await?;
-        let _ = SSP_RELAY_SERVER_ADDR.set(bound);
-        let effective_url = if config.ssp_relay_url == ssp::DEFAULT_SSP_RELAY_URL {
-            built_in_ssp_relay_client_url().unwrap_or_else(|| format!("http://{bound}"))
+    #[cfg(feature = "operator")]
+    let (rpc_addr, rpc_auth, rpc_allowlist, _rpc_info_guard, _rpc_cookie_guard) = {
+        if let Some(bind_addr) = config.ssp_relay_server {
+            let bound = ssp_relay::spawn_ssp_relay_server(bind_addr, shutdown_rx.clone()).await?;
+            let _ = SSP_RELAY_SERVER_ADDR.set(bound);
+            let effective_url = if config.ssp_relay_url == ssp::DEFAULT_SSP_RELAY_URL {
+                built_in_ssp_relay_client_url().unwrap_or_else(|| format!("http://{bound}"))
+            } else {
+                config.ssp_relay_url.clone()
+            };
+            let _ = SSP_RELAY_URL.set(effective_url.clone());
+            log_info!(
+                "Built-in SSP Relay listening on http://{bound} (active relay: {effective_url})"
+            );
         } else {
-            config.ssp_relay_url.clone()
-        };
-        let _ = SSP_RELAY_URL.set(effective_url.clone());
-        log_info!("Built-in SSP Relay listening on http://{bound} (active relay: {effective_url})");
-    } else {
-        let _ = SSP_RELAY_URL.set(config.ssp_relay_url.clone());
-    }
-    let _ = FUSION_API_URL.set(config.fusion_api_url.clone());
+            let _ = SSP_RELAY_URL.set(config.ssp_relay_url.clone());
+        }
+        let _ = FUSION_API_URL.set(config.fusion_api_url.clone());
 
-    let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
-    let (rpc_auth, _rpc_cookie_guard) = rpc::load_or_create_auth(
-        config.rpc_user.clone(),
-        config.rpc_pass.clone(),
-        data_dir,
-        config.rpc_cookie_file.as_deref(),
-        network,
-    )?;
-    let _rpc_info_guard = match config.rpc_info_file.as_deref() {
-        Some(info_path) => Some(rpc::write_rpc_info_file(info_path, data_dir, rpc_addr)?),
-        None => None,
+        let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
+        let (rpc_auth, _rpc_cookie_guard) = rpc::load_or_create_auth(
+            config.rpc_user.clone(),
+            config.rpc_pass.clone(),
+            data_dir,
+            config.rpc_cookie_file.as_deref(),
+            network,
+        )?;
+        let _rpc_info_guard = match config.rpc_info_file.as_deref() {
+            Some(info_path) => Some(rpc::write_rpc_info_file(info_path, data_dir, rpc_addr)?),
+            None => None,
+        };
+        let rpc_allowlist = rpc::RpcAllowList::from_allow_ips(&config.rpc_allow_ips)
+            .map_err(|err| err.to_string())?;
+        (
+            rpc_addr,
+            rpc_auth,
+            rpc_allowlist,
+            _rpc_info_guard,
+            _rpc_cookie_guard,
+        )
     };
-    let rpc_allowlist =
-        rpc::RpcAllowList::from_allow_ips(&config.rpc_allow_ips).map_err(|err| err.to_string())?;
+
     {
         let shutdown_tx = shutdown_tx.clone();
         tokio::spawn(async move {
@@ -3373,6 +3495,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         });
     }
 
+    #[cfg(feature = "operator")]
     if !rpc_addr.ip().is_loopback() && config.rpc_allow_ips.is_empty() {
         log_warn!(
             "Warning: RPC is bound to {} but no rpcallowip is set; only localhost connections will be permitted",
@@ -3411,77 +3534,62 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     let (block_announce, _) = broadcast::channel::<Hash256>(256);
     let _ = BLOCK_ANNOUNCE.set(block_announce.clone());
 
-    let wallet_start = Instant::now();
-    let wallet =
-        wallet::Wallet::load_or_create(data_dir, config.network).map_err(|err| err.to_string())?;
-    log_info!(
-        "Startup: loaded wallet in {}ms",
-        wallet_start.elapsed().as_millis()
-    );
-    let wallet = Arc::new(Mutex::new(wallet));
-
-    let watchtower_engine = Arc::new(watchtower::WatchtowerEngine::load_or_new(
-        data_dir.to_path_buf(),
-        watchtower::WatchtowerConfig {
-            initial_targets: config.watchtower_targets.clone(),
-            webhook: config.watchtower_webhook.clone(),
-            confirm_warn_blocks: config.watchtower_confirm_warn_blocks,
-            alert_cooldown_secs: watchtower::DEFAULT_ALERT_COOLDOWN_SECS,
-        },
-    ));
-    let _ = WATCHTOWER.set(Arc::clone(&watchtower_engine));
-    if watchtower_engine.has_targets() {
+    #[cfg(feature = "operator")]
+    let (wallet, watchtower_engine) = {
+        let wallet_start = Instant::now();
+        let wallet = wallet::Wallet::load_or_create(data_dir, config.network)
+            .map_err(|err| err.to_string())?;
         log_info!(
+            "Startup: loaded wallet in {}ms",
+            wallet_start.elapsed().as_millis()
+        );
+        let wallet = Arc::new(Mutex::new(wallet));
+
+        let watchtower_engine = Arc::new(watchtower::WatchtowerEngine::load_or_new(
+            data_dir.to_path_buf(),
+            watchtower::WatchtowerConfig {
+                initial_targets: config.watchtower_targets.clone(),
+                webhook: config.watchtower_webhook.clone(),
+                confirm_warn_blocks: config.watchtower_confirm_warn_blocks,
+                alert_cooldown_secs: watchtower::DEFAULT_ALERT_COOLDOWN_SECS,
+            },
+        ));
+        let _ = WATCHTOWER.set(Arc::clone(&watchtower_engine));
+        if watchtower_engine.has_targets() {
+            log_info!(
             "FluxNode Watchtower initialized with {} watched target(s) (confirm_warn_blocks={})",
             watchtower_engine.list_targets().len(),
             config.watchtower_confirm_warn_blocks
         );
-    }
-
-    if spawn_tui {
-        if let (Some(tui_init_tx), Some(mempool_flags_rx)) =
-            (tui_init_tx.as_ref(), mempool_flags_rx.take())
-        {
-            let _ = tui_init_tx.send(tui::TuiInit {
-                chainstate: Arc::clone(&chainstate),
-                store: Arc::clone(&store),
-                sync_metrics: Arc::clone(&sync_metrics),
-                header_metrics: Arc::clone(&header_metrics),
-                validation_metrics: Arc::clone(&validation_metrics),
-                connect_metrics: Arc::clone(&connect_metrics),
-                mempool: Arc::clone(&mempool),
-                mempool_policy: Arc::clone(&mempool_policy),
-                mempool_metrics: Arc::clone(&mempool_metrics),
-                fee_estimator: Arc::clone(&fee_estimator),
-                tx_confirm_target: config.tx_confirm_target,
-                mempool_flags_rx,
-                wallet: Arc::clone(&wallet),
-                tx_announce: tx_announce.clone(),
-                watchtower: Arc::clone(&watchtower_engine),
-            });
         }
-    }
+        (wallet, watchtower_engine)
+    };
 
+    #[cfg(feature = "operator")]
+    let mempool_flags_tx = tui_channels.map(|(tui_init_tx, flags_tx, mempool_flags_rx)| {
+        let _ = tui_init_tx.send(tui::TuiInit {
+            chainstate: Arc::clone(&chainstate),
+            store: Arc::clone(&store),
+            sync_metrics: Arc::clone(&sync_metrics),
+            header_metrics: Arc::clone(&header_metrics),
+            validation_metrics: Arc::clone(&validation_metrics),
+            connect_metrics: Arc::clone(&connect_metrics),
+            mempool: Arc::clone(&mempool),
+            mempool_policy: Arc::clone(&mempool_policy),
+            mempool_metrics: Arc::clone(&mempool_metrics),
+            fee_estimator: Arc::clone(&fee_estimator),
+            tx_confirm_target: config.tx_confirm_target,
+            mempool_flags_rx,
+            wallet: Arc::clone(&wallet),
+            tx_announce: tx_announce.clone(),
+            watchtower: Arc::clone(&watchtower_engine),
+        });
+        flags_tx
+    });
+
+    #[cfg(feature = "operator")]
+    proving::prepare(&config, fluxd_shielded::fetch_params)?;
     let params_start = Instant::now();
-    if config.fetch_params && !config.no_fetch_params {
-        if active_proxy.is_some() {
-            // In Tor/proxy privacy mode, never issue clearnet HTTPS downloads for shielded proving params.
-            // If proving params are already present and verified locally, proceed cleanly.
-            if let Err(ShieldedError::MissingParams(_)) =
-                load_proving_params(&config.params_dir, config.network)
-            {
-                return Err(format!(
-                    "Shielded proving parameters are missing in {}, and clearnet download (--fetch-params) is disabled in Tor/proxy privacy mode.\n\
-                     Pre-fetch params offline before starting with --tor/--proxy (e.g., copy sapling-spend.params, sapling-output.params, sprout-groth16.params into {}).",
-                    config.params_dir.display(),
-                    config.params_dir.display()
-                ));
-            }
-        } else {
-            log_info!("Startup: --fetch-params enabled; downloading shielded proving params");
-            fetch_params(&config.params_dir, config.network).map_err(|err| err.to_string())?;
-        }
-    }
     // Consensus proof verification always uses compiled-in embedded verifying keys.
     let shielded_params =
         load_params(&config.params_dir, config.network).map_err(|err| err.to_string())?;
@@ -3495,6 +3603,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         config.assume_valid_checkpoints,
         Some(Arc::clone(&validation_metrics)),
     );
+    #[cfg(feature = "operator")]
     if let Some(tx) = mempool_flags_tx.as_ref() {
         let _ = tx.send(flags.clone());
     }
@@ -3506,6 +3615,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
             params.as_ref(),
             &flags,
             write_lock.as_ref(),
+            (config.ibd_batch_mb as usize).saturating_mul(1024 * 1024),
         )?;
     }
 
@@ -3519,21 +3629,11 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         if config.reindex_addressindex {
             rebuild_addressindex(chainstate.as_ref(), write_lock.as_ref())?;
         }
+        if config.reindex_timestampindex {
+            secondary_indexes::rebuild_timestamps(chainstate.as_ref(), write_lock.as_ref())?;
+        }
         if config.reindex_blockfilterindex {
             rebuild_blockfilterindex(chainstate.as_ref(), write_lock.as_ref())?;
-        } else if chainstate_options.block_filter_index {
-            if let Ok(Some(best)) = chainstate.best_block() {
-                if chainstate
-                    .block_filter_header(&best.hash)
-                    .map_err(|err| err.to_string())?
-                    .is_none()
-                {
-                    log_warn!(
-                        "Compact block filter index (--blockfilterindex) is enabled, but tip height {} has no filter header; run once with --reindex-blockfilterindex to build historical filters",
-                        best.height
-                    );
-                }
-            }
         }
     }
 
@@ -3546,7 +3646,18 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         Some(&connect_metrics),
         &write_lock,
     )?;
+    let discarded = chainstate
+        .prepare_header_sync(&params.consensus)
+        .map_err(|e| e.to_string())?;
+    if discarded > 0 {
+        log_info!("Re-requesting {discarded} legacy headers with authenticated ancestry");
+    }
+    secondary_indexes::report_readiness(&chainstate)?;
+    if chainstate_options.block_filter_index {
+        peer_registry.track_filter_index(&chainstate);
+    }
 
+    #[cfg(feature = "operator")]
     {
         let chainstate = Arc::clone(&chainstate);
         let store = Arc::clone(&store);
@@ -3755,63 +3866,69 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         status_interval_secs,
     );
 
-    let electrum_ctx = Arc::new(electrum::ElectrumContext {
-        chainstate: Arc::clone(&chainstate),
-        mempool: Arc::clone(&mempool),
-        mempool_policy: Arc::clone(&mempool_policy),
-        mempool_metrics: Arc::clone(&mempool_metrics),
-        fee_estimator: Arc::clone(&fee_estimator),
-        mempool_flags: flags.clone(),
-        chain_params: Arc::clone(&params),
-        tx_announce: tx_announce.clone(),
-        block_announce: block_announce.clone(),
-        header_cp_cache: Arc::new(electrum::HeaderCheckpointCache::default()),
-        touched_cache: Arc::new(electrum::TouchedScripthashCache::default()),
-    });
+    #[cfg(feature = "operator")]
+    let _dashboard_files_guard = {
+        let electrum_ctx = Arc::new(electrum::ElectrumContext {
+            chainstate: Arc::clone(&chainstate),
+            mempool: Arc::clone(&mempool),
+            mempool_policy: Arc::clone(&mempool_policy),
+            mempool_metrics: Arc::clone(&mempool_metrics),
+            fee_estimator: Arc::clone(&fee_estimator),
+            mempool_flags: flags.clone(),
+            chain_params: Arc::clone(&params),
+            tx_announce: tx_announce.clone(),
+            block_announce: block_announce.clone(),
+            header_cp_cache: Arc::new(electrum::HeaderCheckpointCache::default()),
+            touched_cache: Arc::new(electrum::TouchedScripthashCache::default()),
+        });
 
-    let privacy_mode = config.tor || active_proxy.is_some();
-    for (flag, addr_opt) in [
-        ("--dashboard-addr", dashboard_addr),
-        ("--electrum-addr", config.electrum_addr),
-        ("--esplora-addr", config.esplora_addr),
-    ] {
-        if let Some(addr) = addr_opt {
-            if let Some(warn) = electrum::validate_tor_service_bind(
-                flag,
-                addr,
-                privacy_mode,
-                config.allow_non_loopback_in_tor,
-            )? {
-                log_warn!("{warn}");
+        let privacy_mode = config.tor || active_proxy.is_some();
+        for (flag, addr_opt) in [
+            ("--dashboard-addr", dashboard_addr),
+            ("--electrum-addr", config.electrum_addr),
+            ("--esplora-addr", config.esplora_addr),
+        ] {
+            if let Some(addr) = addr_opt {
+                if let Some(warn) = fluxd_p2p::service::validate_tor_service_bind(
+                    flag,
+                    addr,
+                    privacy_mode,
+                    config.allow_non_loopback_in_tor,
+                )? {
+                    log_warn!("{warn}");
+                }
             }
         }
-    }
-    if (config.electrum_addr.is_some()
-        || config.esplora_addr.is_some()
-        || (dashboard_addr.is_some() && config.esplora_enabled))
-        && (!chainstate.options().index_tx || !chainstate.options().index_address)
-    {
-        log_warn!(
-            "Electrum/Esplora server enabled without --txindex/--addressindex; enable --explorer (or --txindex --addressindex) for full transaction and scripthash queries"
-        );
-    }
-
-    let _dashboard_files_guard = if let Some(addr) = dashboard_addr {
-        let _ = DASHBOARD_ADDR.set(addr);
-        if config.esplora_enabled {
-            ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
-        }
-        let dash_addr_path = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
-        if let Err(err) =
-            wallet::write_private_file_atomic(&dash_addr_path, format!("{addr}\n").as_bytes())
+        if (config.electrum_addr.is_some()
+            || config.esplora_addr.is_some()
+            || (dashboard_addr.is_some() && config.esplora_enabled))
+            && (!chainstate.index_ready(SecondaryIndex::Tx)
+                || !chainstate.index_ready(SecondaryIndex::Address))
         {
-            log_warn!("failed to write {}: {err}", dash_addr_path.display());
+            log_warn!(
+            "Electrum/Esplora queries require complete txindex and addressindex. Enable both and rebuild missing history."
+        );
         }
-        let dash_token_path = data_dir.join(DASHBOARD_TOKEN_FILE_NAME);
-        let attach_token = Arc::new(generate_dashboard_attach_token());
-        let token_payload = zeroize::Zeroizing::new(format!("{}\n", attach_token.as_str()));
-        let serve_attach_token =
-            match wallet::write_private_file_atomic(&dash_token_path, token_payload.as_bytes()) {
+
+        let dashboard_files = if let Some(addr) = dashboard_addr {
+            let _ = DASHBOARD_ADDR.set(addr);
+            if config.esplora_enabled {
+                ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
+            }
+            let dash_addr_path = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
+            if let Err(err) = private_file::write_private_file_atomic(
+                &dash_addr_path,
+                format!("{addr}\n").as_bytes(),
+            ) {
+                log_warn!("failed to write {}: {err}", dash_addr_path.display());
+            }
+            let dash_token_path = data_dir.join(DASHBOARD_TOKEN_FILE_NAME);
+            let attach_token = Arc::new(generate_dashboard_attach_token());
+            let token_payload = zeroize::Zeroizing::new(format!("{}\n", attach_token.as_str()));
+            let serve_attach_token = match private_file::write_private_file_atomic(
+                &dash_token_path,
+                token_payload.as_bytes(),
+            ) {
                 Ok(()) => Some(Arc::clone(&attach_token)),
                 Err(err) => {
                     log_warn!(
@@ -3821,81 +3938,83 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                     None
                 }
             };
-        let chainstate = Arc::clone(&chainstate);
-        let store = Arc::clone(&store);
-        let sync_metrics = Arc::clone(&sync_metrics);
-        let header_metrics = Arc::clone(&header_metrics);
-        let validation_metrics = Arc::clone(&validation_metrics);
-        let connect_metrics = Arc::clone(&connect_metrics);
-        let mempool = Arc::clone(&mempool);
-        let mempool_metrics = Arc::clone(&mempool_metrics);
-        let net_totals = Arc::clone(&net_totals);
-        let peer_registry = Arc::clone(&peer_registry);
-        let esplora_ctx = Arc::clone(&electrum_ctx);
-        let esplora_enabled = config.esplora_enabled;
-        let dash_shutdown = shutdown_rx.clone();
-        thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("dashboard runtime");
-            runtime.block_on(async move {
-                if let Err(err) = dashboard::serve_dashboard(
-                    addr,
-                    chainstate,
-                    store,
-                    sync_metrics,
-                    header_metrics,
-                    validation_metrics,
-                    connect_metrics,
-                    mempool,
-                    mempool_metrics,
-                    net_totals,
-                    peer_registry,
-                    network,
-                    backend,
-                    start_time,
-                    esplora_ctx,
-                    esplora_enabled,
-                    serve_attach_token,
-                    dash_shutdown,
-                )
-                .await
-                {
+            let chainstate = Arc::clone(&chainstate);
+            let store = Arc::clone(&store);
+            let sync_metrics = Arc::clone(&sync_metrics);
+            let header_metrics = Arc::clone(&header_metrics);
+            let validation_metrics = Arc::clone(&validation_metrics);
+            let connect_metrics = Arc::clone(&connect_metrics);
+            let mempool = Arc::clone(&mempool);
+            let mempool_metrics = Arc::clone(&mempool_metrics);
+            let net_totals = Arc::clone(&net_totals);
+            let peer_registry = Arc::clone(&peer_registry);
+            let esplora_ctx = Arc::clone(&electrum_ctx);
+            let esplora_enabled = config.esplora_enabled;
+            let dash_shutdown = shutdown_rx.clone();
+            thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("dashboard runtime");
+                runtime.block_on(async move {
+                    if let Err(err) = dashboard::serve_dashboard(
+                        addr,
+                        chainstate,
+                        store,
+                        sync_metrics,
+                        header_metrics,
+                        validation_metrics,
+                        connect_metrics,
+                        mempool,
+                        mempool_metrics,
+                        net_totals,
+                        peer_registry,
+                        network,
+                        backend,
+                        start_time,
+                        esplora_ctx,
+                        esplora_enabled,
+                        serve_attach_token,
+                        dash_shutdown,
+                    )
+                    .await
+                    {
+                        log_error!("{err}");
+                    }
+                });
+            });
+            Some(DashboardFilesGuard {
+                addr_path: dash_addr_path,
+                token_path: dash_token_path,
+            })
+        } else {
+            None
+        };
+
+        if let Some(addr) = config.electrum_addr {
+            let _ = ELECTRUM_ADDR.set(addr);
+            let ctx = Arc::clone(&electrum_ctx);
+            let electrum_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                if let Err(err) = electrum::serve_electrum(addr, ctx, electrum_shutdown).await {
                     log_error!("{err}");
                 }
             });
-        });
-        Some(DashboardFilesGuard {
-            addr_path: dash_addr_path,
-            token_path: dash_token_path,
-        })
-    } else {
-        None
+        }
+
+        if let Some(addr) = config.esplora_addr {
+            let _ = ESPLORA_ADDR.set(addr);
+            ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
+            let ctx = Arc::clone(&electrum_ctx);
+            let esplora_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                if let Err(err) = electrum::serve_esplora(addr, ctx, esplora_shutdown).await {
+                    log_error!("{err}");
+                }
+            });
+        }
+        dashboard_files
     };
-
-    if let Some(addr) = config.electrum_addr {
-        let _ = ELECTRUM_ADDR.set(addr);
-        let ctx = Arc::clone(&electrum_ctx);
-        let electrum_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            if let Err(err) = electrum::serve_electrum(addr, ctx, electrum_shutdown).await {
-                log_error!("{err}");
-            }
-        });
-    }
-
-    if let Some(addr) = config.esplora_addr {
-        let _ = ESPLORA_ADDR.set(addr);
-        ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
-        let ctx = Arc::clone(&electrum_ctx);
-        let esplora_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            if let Err(err) = electrum::serve_esplora(addr, ctx, esplora_shutdown).await {
-                log_error!("{err}");
-            }
-        });
-    }
 
     let mut tor_hidden_service_handle: Option<tokio::task::JoinHandle<()>> = None;
     if config.tor_listen && active_proxy.is_some() {
@@ -4140,6 +4259,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     let mut peer_connect_shutdown = shutdown_rx.clone();
     let (mut block_peer, mut block_peers) = loop {
         if *peer_connect_shutdown.borrow() {
+            sync_on_shutdown(chainstate.as_ref(), &write_lock)?;
             if assumeutxo_mismatch.load(AtomicOrdering::Acquire) {
                 return Err(
                     "AssumeUTXO background verification detected a state mismatch and triggered fail-closed shutdown. \
@@ -4267,6 +4387,16 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         header_peers
     );
     let header_notify = Arc::new(Notify::new());
+    let block_notify = Arc::new(Notify::new());
+    let _ = BLOCK_NOTIFY.set(Arc::clone(&block_notify));
+    chainstate.on_header_rewind({
+        let blocks = Arc::clone(&block_notify);
+        let headers = Arc::clone(&header_notify);
+        move || {
+            blocks.notify_waiters();
+            headers.notify_waiters();
+        }
+    });
     let header_supervisor_chainstate = Arc::clone(&chainstate);
     let header_supervisor_params = Arc::clone(&params);
     let header_supervisor_seeds = Arc::clone(&seed_addrs);
@@ -4321,8 +4451,9 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         let relay_tx_announce = tx_announce.clone();
         let relay_block_announce = block_announce.clone();
         let relay_target = config.tx_peers;
+        let mut relay_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            if let Err(err) = tx_relay::tx_relay_loop(
+            let relay = tx_relay::tx_relay_loop(
                 relay_chainstate,
                 relay_params,
                 relay_addr_book,
@@ -4336,33 +4467,27 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                 relay_tx_announce,
                 relay_block_announce,
                 relay_target,
-            )
-            .await
-            {
-                log_warn!("tx relay stopped: {err}");
+            );
+            tokio::select! {
+                biased;
+                _ = relay_shutdown.wait_for(|stop| *stop) => {}
+                result = relay => {
+                    if let Err(err) = result {
+                        log_warn!("tx relay stopped: {err}");
+                    }
+                }
             }
         });
     }
 
-    let block_notify = Arc::new(Notify::new());
-    let _ = BLOCK_NOTIFY.set(Arc::clone(&block_notify));
-
-    let wt_engine = Arc::clone(&watchtower_engine);
-    let wt_chainstate = Arc::clone(&chainstate);
-    let wt_params = Arc::clone(&params);
-    let wt_block_notify = Arc::clone(&block_notify);
-    let wt_shutdown = shutdown_rx.clone();
-    let mut watchtower_handle: Option<tokio::task::JoinHandle<()>> =
-        Some(tokio::spawn(async move {
-            watchtower::watchtower_loop(
-                wt_engine,
-                wt_chainstate,
-                wt_params,
-                wt_block_notify,
-                wt_shutdown,
-            )
-            .await;
-        }));
+    #[cfg(feature = "operator")]
+    let watchtower_handle = tokio::spawn(watchtower::watchtower_loop(
+        watchtower_engine,
+        Arc::clone(&chainstate),
+        Arc::clone(&params),
+        Arc::clone(&block_notify),
+        shutdown_rx.clone(),
+    ));
 
     let mut active_fluxnode_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut pon_minter_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -4416,7 +4541,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
             let pm_flags = flags.clone();
             let pm_block_announce = block_announce.clone();
             let pm_block_notify = Arc::clone(&block_notify);
-            let pm_slot_state_path = Some(data_dir.join(pon_minter::PON_LAST_SLOT_FILE_NAME));
+            let pm_slot_state_path = data_dir.join(pon_minter::PON_LAST_SLOT_FILE_NAME);
             let pm_shutdown = shutdown_rx.clone();
             pon_minter_handle = Some(tokio::spawn(async move {
                 pon_minter::pon_minter_loop(
@@ -4450,6 +4575,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         block_peers_target,
         Arc::clone(&chainstate),
         Arc::clone(&mempool),
+        mempool_policy,
         Arc::clone(&fee_estimator),
         Arc::clone(&sync_metrics),
         Arc::clone(&params),
@@ -4503,18 +4629,12 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         if let Some(handle) = assumeutxo_bg_handle.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
-        if let Some(handle) = watchtower_handle.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        }
+        #[cfg(feature = "operator")]
+        let _ = tokio::time::timeout(Duration::from_secs(2), watchtower_handle).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    {
-        let _guard = write_lock.lock();
-        if let Err(err) = chainstate.sync() {
-            log_warn!("failed to sync chainstate on shutdown: {err}");
-        }
-    }
+    sync_on_shutdown(chainstate.as_ref(), &write_lock)?;
 
     if assumeutxo_mismatch.load(AtomicOrdering::Acquire) {
         return Err(
@@ -4528,738 +4648,16 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     Ok(())
 }
 
-fn scan_supply<S: KeyValueStore>(
+fn sync_on_shutdown<S: KeyValueStore>(
     chainstate: &ChainState<S>,
-    params: &ChainParams,
+    write_lock: &Mutex<()>,
 ) -> Result<(), String> {
-    let best = chainstate.best_block().map_err(|err| err.to_string())?;
-    let Some(best) = best else {
-        println!("No blocks found in the local database.");
-        return Ok(());
-    };
-    if best.height < 0 {
-        println!("No blocks found in the local database.");
-        return Ok(());
-    }
-
-    let mut total_coinbase: i128 = 0;
-    let mut total_expected: i128 = 0;
-    let mut last_progress = Instant::now();
-
-    for height in 0..=best.height {
-        let hash = chainstate
-            .height_hash(height)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing height index for height {height}"))?;
-        let location = chainstate
-            .block_location(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing block location for height {height}"))?;
-        let bytes = chainstate
-            .read_block(location)
-            .map_err(|err| err.to_string())?;
-        let block = Block::consensus_decode(&bytes).map_err(|err| err.to_string())?;
-        let coinbase = block
-            .transactions
-            .first()
-            .ok_or_else(|| format!("missing coinbase at height {height}"))?;
-        let coinbase_value = tx_value_out_for_supply(coinbase)?;
-        total_coinbase += coinbase_value as i128;
-
-        let expected = block_subsidy(height, &params.consensus) as i128
-            + exchange_fund_amount(height, &params.funding) as i128
-            + foundation_fund_amount(height, &params.funding) as i128
-            + swap_pool_amount(height as i64, &params.swap_pool) as i128;
-        total_expected += expected;
-
-        if height > 0 && height % 100_000 == 0 {
-            println!(
-                "Scanned height {} (elapsed {:?})",
-                height,
-                last_progress.elapsed()
-            );
-            last_progress = Instant::now();
-        }
-    }
-
-    let delta = total_coinbase - total_expected;
-    println!("Supply scan complete at height {}", best.height);
-    println!(
-        "Total coinbase out: {} ({})",
-        total_coinbase,
-        format_amount(total_coinbase)
-    );
-    println!(
-        "Expected subsidy+funds: {} ({})",
-        total_expected,
-        format_amount(total_expected)
-    );
-    println!(
-        "Coinbase minus expected: {} ({})",
-        delta,
-        format_amount(delta)
-    );
-    Ok(())
-}
-
-fn scan_fluxnodes<S: KeyValueStore>(chainstate: &ChainState<S>) -> Result<(), String> {
-    let records = chainstate
-        .fluxnode_records()
-        .map_err(|err| err.to_string())?;
-    if records.is_empty() {
-        println!("No fluxnode records found in the local database.");
-        return Ok(());
-    }
-
-    let mut total = 0usize;
-    let mut confirmed_total = 0usize;
-    let mut tier_total = [0usize; 3];
-    let mut tier_confirmed = [0usize; 3];
-    let mut collateral_value_zero = 0usize;
-
-    let mut min_start: Option<u32> = None;
-    let mut max_start: Option<u32> = None;
-    let mut min_confirmed: Option<u32> = None;
-    let mut max_confirmed: Option<u32> = None;
-    let mut min_last_confirmed: Option<u32> = None;
-    let mut max_last_confirmed: Option<u32> = None;
-    let mut min_last_paid: Option<u32> = None;
-    let mut max_last_paid: Option<u32> = None;
-
-    for record in &records {
-        total += 1;
-        if record.collateral_value == 0 {
-            collateral_value_zero += 1;
-        }
-        if (1..=3).contains(&record.tier) {
-            tier_total[(record.tier - 1) as usize] += 1;
-        }
-
-        min_start = Some(min_start.map_or(record.start_height, |v| v.min(record.start_height)));
-        max_start = Some(max_start.map_or(record.start_height, |v| v.max(record.start_height)));
-        min_last_confirmed = Some(
-            min_last_confirmed.map_or(record.last_confirmed_height, |v| {
-                v.min(record.last_confirmed_height)
-            }),
-        );
-        max_last_confirmed = Some(
-            max_last_confirmed.map_or(record.last_confirmed_height, |v| {
-                v.max(record.last_confirmed_height)
-            }),
-        );
-        min_last_paid =
-            Some(min_last_paid.map_or(record.last_paid_height, |v| v.min(record.last_paid_height)));
-        max_last_paid =
-            Some(max_last_paid.map_or(record.last_paid_height, |v| v.max(record.last_paid_height)));
-
-        if record.confirmed_height > 0 {
-            confirmed_total += 1;
-            if (1..=3).contains(&record.tier) {
-                tier_confirmed[(record.tier - 1) as usize] += 1;
-            }
-            min_confirmed = Some(
-                min_confirmed.map_or(record.confirmed_height, |v| v.min(record.confirmed_height)),
-            );
-            max_confirmed = Some(
-                max_confirmed.map_or(record.confirmed_height, |v| v.max(record.confirmed_height)),
-            );
-        }
-    }
-
-    println!("Fluxnode DB scan complete");
-    println!("Total records: {total}");
-    println!("Confirmed records: {confirmed_total}");
-    println!(
-        "Tier totals: cumulus={} nimbus={} stratus={}",
-        tier_total[0], tier_total[1], tier_total[2]
-    );
-    println!(
-        "Tier confirmed: cumulus={} nimbus={} stratus={}",
-        tier_confirmed[0], tier_confirmed[1], tier_confirmed[2]
-    );
-    println!("Records with collateral_value=0: {collateral_value_zero}");
-    if let (Some(min), Some(max)) = (min_start, max_start) {
-        println!("start_height range: {min}..{max}");
-    }
-    if let (Some(min), Some(max)) = (min_confirmed, max_confirmed) {
-        println!("confirmed_height range: {min}..{max}");
-    }
-    if let (Some(min), Some(max)) = (min_last_confirmed, max_last_confirmed) {
-        println!("last_confirmed_height range: {min}..{max}");
-    }
-    if let (Some(min), Some(max)) = (min_last_paid, max_last_paid) {
-        println!("last_paid_height range: {min}..{max}");
-    }
-    Ok(())
-}
-
-fn debug_find_fluxnode_payee_script<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    target_script: &[u8],
-) -> Result<(), String> {
-    let records = chainstate
-        .fluxnode_records()
-        .map_err(|err| err.to_string())?;
-    if records.is_empty() {
-        println!("No fluxnode records found in the local database.");
-        return Ok(());
-    }
-
-    let mut matches = 0usize;
-    for record in &records {
-        let utxo = chainstate
-            .utxo_entry(&record.collateral)
-            .map_err(|err| err.to_string())?;
-
-        let operator_pubkey = chainstate
-            .fluxnode_key(record.operator_pubkey)
-            .map_err(|err| err.to_string())?
-            .unwrap_or_default();
-
-        let mut candidate_scripts = Vec::new();
-        if let Some(key) = record.p2sh_script {
-            if let Some(redeem_script) = chainstate
-                .fluxnode_key(key)
-                .map_err(|err| err.to_string())?
-            {
-                let script_hash = fluxd_primitives::hash::hash160(&redeem_script);
-                let mut script = Vec::with_capacity(23);
-                script.extend_from_slice(&[0xa9, 0x14]);
-                script.extend_from_slice(&script_hash);
-                script.push(0x87);
-                candidate_scripts.push(("p2sh(redeem_script)", script));
-            }
-        }
-        if let Some(key) = record.collateral_pubkey {
-            if let Some(collateral_pubkey) = chainstate
-                .fluxnode_key(key)
-                .map_err(|err| err.to_string())?
-            {
-                let pubkey_hash = fluxd_primitives::hash::hash160(&collateral_pubkey);
-                let mut script = Vec::with_capacity(25);
-                script.extend_from_slice(&[0x76, 0xa9, 0x14]);
-                script.extend_from_slice(&pubkey_hash);
-                script.extend_from_slice(&[0x88, 0xac]);
-                candidate_scripts.push(("p2pkh(collateral_pubkey)", script));
-            }
-        }
-        if let Some(utxo) = utxo.as_ref() {
-            candidate_scripts.push(("collateral_utxo_script", utxo.script_pubkey.clone()));
-        }
-
-        let found = candidate_scripts
-            .iter()
-            .any(|(_, script)| script.as_slice() == target_script);
-        if !found {
-            continue;
-        }
-
-        matches += 1;
-        println!(
-            "Match {matches}: {}",
-            outpoint_to_string(&record.collateral)
-        );
-        println!(
-            "  tier={} confirmed_height={} last_confirmed_height={} last_paid_height={} collateral_value={}",
-            record.tier,
-            record.confirmed_height,
-            record.last_confirmed_height,
-            record.last_paid_height,
-            record.collateral_value,
-        );
-        println!(
-            "  operator_pubkey_hash160={}",
-            hex_encode(&fluxd_primitives::hash::hash160(&operator_pubkey))
-        );
-        if let Some(utxo) = utxo {
-            println!(
-                "  utxo: value={} script={}",
-                utxo.value,
-                hex_encode(&utxo.script_pubkey)
-            );
-        } else {
-            println!("  utxo: missing");
-        }
-        for (label, script) in candidate_scripts {
-            let is_match = script.as_slice() == target_script;
-            if is_match {
-                println!("  script[{label}]=MATCH {}", hex_encode(&script));
-            } else {
-                println!("  script[{label}]={}", hex_encode(&script));
-            }
-        }
-    }
-
-    if matches == 0 {
-        println!(
-            "No fluxnode records matched script {}",
-            hex_encode(target_script)
-        );
-    } else {
-        println!("Total matches: {matches}");
-    }
-
-    Ok(())
-}
-
-fn debug_print_expected_fluxnode_payouts<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    params: &ChainParams,
-    height: i32,
-) -> Result<(), String> {
-    let payouts = chainstate
-        .deterministic_fluxnode_payouts(height, params)
-        .map_err(|err| err.to_string())?;
-    if payouts.is_empty() {
-        println!("No deterministic fluxnode payouts at height {height}");
-        return Ok(());
-    }
-
-    let records = chainstate
-        .fluxnode_records()
-        .map_err(|err| err.to_string())?;
-    let mut record_by_outpoint = HashMap::new();
-    for record in records {
-        record_by_outpoint.insert(outpoint_to_string(&record.collateral), record);
-    }
-
-    let block_value = fluxd_consensus::block_subsidy(height, &params.consensus);
-    println!("Expected fluxnode payouts at height {height} (block_value={block_value})");
-    for (tier, outpoint, script_pubkey, amount) in payouts {
-        let key = outpoint_to_string(&outpoint);
-        println!(
-            "- tier={} outpoint={} amount={} script={}",
-            tier,
-            key,
-            amount,
-            hex_encode(&script_pubkey)
-        );
-        if let Some(record) = record_by_outpoint.get(&key) {
-            println!(
-                "  record: tier={} confirmed_height={} last_confirmed_height={} last_paid_height={} p2sh_script={} collateral_pubkey={}",
-                record.tier,
-                record.confirmed_height,
-                record.last_confirmed_height,
-                record.last_paid_height,
-                record.p2sh_script.is_some(),
-                record.collateral_pubkey.is_some()
-            );
-        } else {
-            println!("  record: missing");
-        }
-    }
-
-    Ok(())
-}
-
-fn debug_print_fluxnode_payee_candidates<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    params: &ChainParams,
-    tier: u8,
-    height: i32,
-    limit: usize,
-) -> Result<(), String> {
-    if !(1..=3).contains(&tier) {
-        return Err(format!("invalid tier {tier} (expected 1..=3)"));
-    }
-    if height <= 0 {
-        return Err(format!("invalid height {height} (expected > 0)"));
-    }
-    if limit == 0 {
-        return Err("limit must be > 0".to_string());
-    }
-
-    let pay_height = height.saturating_sub(1);
-    let pay_height_u32 =
-        u32::try_from(pay_height).map_err(|_| "height out of range".to_string())?;
-    let expiration = {
-        use fluxd_consensus::constants::{
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4,
-        };
-
-        let upgrades = &params.consensus.upgrades;
-        let count = if network_upgrade_active(pay_height, upgrades, UpgradeIndex::Pon) {
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4
-        } else if network_upgrade_active(pay_height, upgrades, UpgradeIndex::Halving) {
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3
-        } else if network_upgrade_active(pay_height, upgrades, UpgradeIndex::Flux) {
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2
-        } else {
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1
-        };
-        u32::try_from(count).unwrap_or_default()
-    };
-    let expire_height_for_last_confirmed = |last_confirmed_height: u32| -> u32 {
-        use fluxd_consensus::constants::{
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3,
-            FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4,
-        };
-
-        let expiration_for_height = |height: u32| -> u32 {
-            let height_i32 = i32::try_from(height).unwrap_or(i32::MAX);
-            let upgrades = &params.consensus.upgrades;
-            let count = if network_upgrade_active(height_i32, upgrades, UpgradeIndex::Pon) {
-                FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4
-            } else if network_upgrade_active(height_i32, upgrades, UpgradeIndex::Halving) {
-                FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V3
-            } else if network_upgrade_active(height_i32, upgrades, UpgradeIndex::Flux) {
-                FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V2
-            } else {
-                FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V1
-            };
-            u32::try_from(count).unwrap_or_default()
-        };
-
-        let mut expiration = expiration_for_height(last_confirmed_height);
-        let mut expire_height = last_confirmed_height
-            .saturating_add(expiration)
-            .saturating_add(1);
-        loop {
-            let next_expiration = expiration_for_height(expire_height);
-            if next_expiration == expiration {
-                break;
-            }
-            expiration = next_expiration;
-            expire_height = last_confirmed_height
-                .saturating_add(expiration)
-                .saturating_add(1);
-        }
-        expire_height
-    };
-
-    let mut candidates: Vec<FluxnodeRecord> = chainstate
-        .fluxnode_records()
-        .map_err(|err| err.to_string())?
-        .into_iter()
-        .filter(|record| record.tier == tier && record.confirmed_height > 0)
-        .collect();
-
-    candidates.sort_by(|a, b| {
-        let a_has_last_paid = a.last_paid_height > 0;
-        let b_has_last_paid = b.last_paid_height > 0;
-        let a_comparator_height = if a_has_last_paid {
-            a.last_paid_height
-        } else {
-            a.confirmed_height
-        };
-        let b_comparator_height = if b_has_last_paid {
-            b.last_paid_height
-        } else {
-            b.confirmed_height
-        };
-        a_comparator_height
-            .cmp(&b_comparator_height)
-            .then_with(|| a_has_last_paid.cmp(&b_has_last_paid))
-            .then_with(|| a.collateral.hash.cmp(&b.collateral.hash))
-            .then_with(|| a.collateral.index.cmp(&b.collateral.index))
-    });
-
-    println!(
-        "Fluxnode payee candidates tier={tier} height={height} (pay_height={pay_height} expiration={expiration})",
-    );
-    println!("Candidates scanned: {}", candidates.len());
-
-    #[derive(Clone)]
-    struct EligibleCandidate {
-        idx: usize,
-        outpoint: OutPoint,
-        comparator_height: u32,
-        has_last_paid: bool,
-        confirmed_height: u32,
-        last_confirmed_height: u32,
-        last_paid_height: u32,
-        collateral_value: i64,
-        script: Vec<u8>,
-        utxo_value: i64,
-        utxo_script: Vec<u8>,
-        is_p2sh: bool,
-    }
-
-    let mut eligible: Vec<EligibleCandidate> = Vec::new();
-    for (idx, record) in candidates.iter().enumerate() {
-        let expired =
-            pay_height_u32 >= expire_height_for_last_confirmed(record.last_confirmed_height);
-        if expired {
-            continue;
-        }
-        let Some(utxo) = chainstate
-            .utxo_entry(&record.collateral)
-            .map_err(|err| err.to_string())?
-        else {
-            continue;
-        };
-        if !fluxd_consensus::fluxnode_collateral_matches_tier(
-            pay_height,
-            utxo.value,
-            tier,
-            &params.fluxnode,
-        ) {
-            continue;
-        }
-
-        let (script, is_p2sh) = if let Some(key) = record.p2sh_script {
-            let redeem_script = chainstate
-                .fluxnode_key(key)
-                .map_err(|err| err.to_string())?
-                .ok_or_else(|| "missing fluxnode redeem script".to_string())?;
-            let script_hash = fluxd_primitives::hash::hash160(&redeem_script);
-            let mut script = Vec::with_capacity(23);
-            script.extend_from_slice(&[0xa9, 0x14]);
-            script.extend_from_slice(&script_hash);
-            script.push(0x87);
-            (script, true)
-        } else {
-            let collateral_key = record
-                .collateral_pubkey
-                .ok_or_else(|| "missing fluxnode collateral pubkey key".to_string())?;
-            let pubkey_bytes = chainstate
-                .fluxnode_key(collateral_key)
-                .map_err(|err| err.to_string())?
-                .ok_or_else(|| "missing fluxnode collateral pubkey bytes".to_string())?;
-            let is_p2sh_signing_key = params.fluxnode.p2sh_public_keys.iter().any(|key| {
-                parse_hex_bytes(key.key)
-                    .as_ref()
-                    .is_some_and(|expected| expected.as_slice() == pubkey_bytes.as_slice())
-            });
-            if is_p2sh_signing_key {
-                (utxo.script_pubkey.clone(), true)
-            } else {
-                let pubkey_hash = fluxd_primitives::hash::hash160(&pubkey_bytes);
-                let mut script = Vec::with_capacity(25);
-                script.extend_from_slice(&[0x76, 0xa9, 0x14]);
-                script.extend_from_slice(&pubkey_hash);
-                script.extend_from_slice(&[0x88, 0xac]);
-                (script, false)
-            }
-        };
-
-        let has_last_paid = record.last_paid_height > 0;
-        let comparator_height = if has_last_paid {
-            record.last_paid_height
-        } else {
-            record.confirmed_height
-        };
-        eligible.push(EligibleCandidate {
-            idx,
-            outpoint: record.collateral.clone(),
-            comparator_height,
-            has_last_paid,
-            confirmed_height: record.confirmed_height,
-            last_confirmed_height: record.last_confirmed_height,
-            last_paid_height: record.last_paid_height,
-            collateral_value: record.collateral_value,
-            script,
-            utxo_value: utxo.value,
-            utxo_script: utxo.script_pubkey.clone(),
-            is_p2sh,
-        });
-        if eligible.len() >= 10 {
-            break;
-        }
-    }
-
-    for (idx, record) in candidates.iter().enumerate().take(limit) {
-        let has_last_paid = record.last_paid_height > 0;
-        let comparator_height = if has_last_paid {
-            record.last_paid_height
-        } else {
-            record.confirmed_height
-        };
-        let outpoint_str = outpoint_to_string(&record.collateral);
-
-        let expired =
-            pay_height_u32 >= expire_height_for_last_confirmed(record.last_confirmed_height);
-        let utxo = chainstate
-            .utxo_entry(&record.collateral)
-            .map_err(|err| err.to_string())?;
-        let collateral_matches = utxo.as_ref().is_some_and(|utxo| {
-            fluxd_consensus::fluxnode_collateral_matches_tier(
-                pay_height,
-                utxo.value,
-                tier,
-                &params.fluxnode,
-            )
-        });
-
-        let mut status = Vec::new();
-        if eligible.first().map(|entry| entry.idx) == Some(idx) {
-            status.push("WINNER");
-        }
-        if expired {
-            status.push("expired");
-        }
-        if utxo.is_none() {
-            status.push("missing_utxo");
-        }
-        if !collateral_matches {
-            status.push("collateral_mismatch");
-        }
-        let status = if status.is_empty() {
-            "ok".to_string()
-        } else {
-            status.join(",")
-        };
-
-        println!(
-            "#{idx:>5} outpoint={outpoint_str} comparator_height={comparator_height} has_last_paid={has_last_paid} confirmed_height={} last_confirmed_height={} last_paid_height={} collateral_value={} [{status}]",
-            record.confirmed_height,
-            record.last_confirmed_height,
-            record.last_paid_height,
-            record.collateral_value,
-        );
-
-        if let Some(utxo) = utxo {
-            println!(
-                "      utxo: value={} script={}",
-                utxo.value,
-                hex_encode(&utxo.script_pubkey)
-            );
-        } else {
-            println!("      utxo: missing");
-        }
-    }
-
-    if eligible.is_empty() {
-        println!("Selected payee: none (no eligible candidates)");
-        return Ok(());
-    }
-    println!("Eligible candidates (first {}):", eligible.len());
-    for entry in &eligible {
-        println!(
-            "- idx={} outpoint={} comparator_height={} has_last_paid={} confirmed_height={} last_confirmed_height={} last_paid_height={} collateral_value={} script={} utxo_value={} utxo_script={} p2sh={}",
-            entry.idx,
-            outpoint_to_string(&entry.outpoint),
-            entry.comparator_height,
-            entry.has_last_paid,
-            entry.confirmed_height,
-            entry.last_confirmed_height,
-            entry.last_paid_height,
-            entry.collateral_value,
-            hex_encode(&entry.script),
-            entry.utxo_value,
-            hex_encode(&entry.utxo_script),
-            entry.is_p2sh,
-        );
-    }
-
-    Ok(())
-}
-
-fn scan_flatfiles<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    blocks_path: &std::path::Path,
-) -> Result<(), String> {
-    let best = chainstate.best_block().map_err(|err| err.to_string())?;
-    let Some(best) = best else {
-        println!("No blocks found in the local database.");
-        return Ok(());
-    };
-    if best.height < 0 {
-        println!("No blocks found in the local database.");
-        return Ok(());
-    }
-
-    let mut last_progress = Instant::now();
-    for height in 0..=best.height {
-        let hash = chainstate
-            .height_hash(height)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing height index for height {height}"))?;
-        let location = chainstate
-            .block_location(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing block location for height {height}"))?;
-        match read_flatfile_len(blocks_path, location.file_id, location.offset) {
-            Ok(stored_len) => {
-                if stored_len != location.len {
-                    return Err(format!(
-                        "flatfile length mismatch at height {height} hash {}: expected {} got {} (file data{:05}.dat offset {})",
-                        hash256_to_hex(&hash),
-                        location.len,
-                        stored_len,
-                        location.file_id,
-                        location.offset
-                    ));
-                }
-            }
-            Err(err) => {
-                return Err(format!(
-                    "flatfile read failed at height {height} hash {} (file data{:05}.dat offset {}): {err}",
-                    hash256_to_hex(&hash),
-                    location.file_id,
-                    location.offset
-                ));
-            }
-        }
-
-        if height > 0 && height % 100_000 == 0 {
-            println!(
-                "Scanned height {} (elapsed {:?})",
-                height,
-                last_progress.elapsed()
-            );
-            last_progress = Instant::now();
-        }
-    }
-
-    println!("Flatfile scan complete at height {}", best.height);
-    Ok(())
-}
-
-fn read_flatfile_len(
-    blocks_path: &std::path::Path,
-    file_id: u32,
-    offset: u64,
-) -> Result<u32, String> {
-    let path = blocks_path.join(format!("data{file_id:05}.dat"));
-    let mut file = File::open(&path).map_err(|err| err.to_string())?;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|err| err.to_string())?;
-    let mut len_bytes = [0u8; 4];
-    file.read_exact(&mut len_bytes)
-        .map_err(|err| err.to_string())?;
-    Ok(u32::from_le_bytes(len_bytes))
-}
-
-fn tx_value_out_for_supply(tx: &Transaction) -> Result<i64, String> {
-    let mut total = 0i64;
-    for output in &tx.vout {
-        if output.value < 0 || output.value > MAX_MONEY {
-            return Err("coinbase output value out of range".to_string());
-        }
-        total = total
-            .checked_add(output.value)
-            .ok_or_else(|| "coinbase output value out of range".to_string())?;
-        if !money_range(total) {
-            return Err("coinbase output value out of range".to_string());
-        }
-    }
-
-    if tx.value_balance <= 0 {
-        let balance = -tx.value_balance;
-        total = total
-            .checked_add(balance)
-            .ok_or_else(|| "coinbase output value out of range".to_string())?;
-        if !money_range(balance) || !money_range(total) {
-            return Err("coinbase output value out of range".to_string());
-        }
-    }
-
-    for joinsplit in &tx.join_splits {
-        total = total
-            .checked_add(joinsplit.vpub_old)
-            .ok_or_else(|| "coinbase output value out of range".to_string())?;
-        if !money_range(joinsplit.vpub_old) || !money_range(total) {
-            return Err("coinbase output value out of range".to_string());
-        }
-    }
-
-    Ok(total)
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "chainstate write lock poisoned on shutdown".to_string())?;
+    chainstate
+        .sync()
+        .map_err(|err| format!("failed to sync chainstate on shutdown: {err}"))
 }
 
 fn format_amount(amount: i128) -> String {
@@ -5271,15 +4669,17 @@ fn format_amount(amount: i128) -> String {
 }
 
 // Reindexing a snapshot's partial block history would discard the imported base.
+
 fn mark_snapshot_pruned(data_dir: &Path, height: i32) -> Result<(), String> {
     let marker = data_dir.join("blocks").join(".pruned");
     if marker.is_file() {
         return Ok(());
     }
-    wallet::write_private_file_atomic(&marker, format!("snapshot_height={height}\n").as_bytes())
-        .map_err(|err| {
-            format!("snapshot is active but the reindex guard could not be saved: {err}")
-        })
+    private_file::write_private_file_atomic(
+        &marker,
+        format!("snapshot_height={height}\n").as_bytes(),
+    )
+    .map_err(|err| format!("snapshot is active but the reindex guard could not be saved: {err}"))
 }
 
 fn validate_reindex_allowed(
@@ -5375,6 +4775,11 @@ fn open_store(
                 fsync_ms: config.db_fsync_ms,
                 reset_columns,
             };
+            if options.fsync_ms != Some(0) {
+                log_warn!(
+                    "The --db-fsync-ms override buffers database writes. A power failure may lose recent batches. Omit this option for durable publication of every batch."
+                );
+            }
             let total_memtable_budget = options.total_memtable_budget_bytes();
             if let Some(write_buffer) = options.write_buffer_bytes {
                 if write_buffer < total_memtable_budget {
@@ -5442,13 +4847,22 @@ fn ensure_db_schema_version(store: &Store, node_mode: NodeMode) -> Result<u32, S
         }
     };
 
-    if version != DB_SCHEMA_VERSION {
+    if !matches!(version, LEGACY_DB_SCHEMA_VERSION | DB_SCHEMA_VERSION) {
         return Err(format!(
             "database schema version mismatch (found {version}, expected {DB_SCHEMA_VERSION}); {rebuild_hint}",
         ));
     }
 
     Ok(version)
+}
+
+fn upgrade_db_schema(store: &Store) -> Result<(), String> {
+    // Fence downgrade before any new-format writes. If interrupted, every
+    // row remains readable and the idempotent genesis cleanup runs again.
+    set_meta_u32(store, DB_SCHEMA_VERSION_KEY, DB_SCHEMA_VERSION)?;
+    store.sync().map_err(|e| e.to_string())?;
+    log_info!("Upgraded the database to schema v{DB_SCHEMA_VERSION}. Restore a pre-upgrade backup before downgrading.");
+    Ok(())
 }
 
 const SCAN_EARLY_EXIT_SENTINEL: &str = "__fluxd_scan_early_exit__";
@@ -5547,45 +4961,29 @@ fn ensure_index_schema_version(
     }
 }
 
-fn ensure_secondary_index_versions(store: &Store) -> Result<(), String> {
-    let _ = ensure_index_schema_version(
-        store,
-        "txindex",
-        TXINDEX_VERSION_KEY,
-        TXINDEX_VERSION,
-        "--reindex-txindex",
-        &[fluxd_storage::Column::TxIndex],
-    )?;
-    let _ = ensure_index_schema_version(
-        store,
-        "spentindex",
-        SPENTINDEX_VERSION_KEY,
-        SPENTINDEX_VERSION,
-        "--reindex-spentindex",
-        &[fluxd_storage::Column::SpentIndex],
-    )?;
-    let _ = ensure_index_schema_version(
-        store,
-        "addressindex",
-        ADDRESSINDEX_VERSION_KEY,
-        ADDRESSINDEX_VERSION,
-        "--reindex-addressindex",
-        &[
-            fluxd_storage::Column::AddressOutpoint,
-            fluxd_storage::Column::AddressDelta,
-        ],
-    )?;
-    let _ = ensure_index_schema_version(
-        store,
-        "blockfilterindex",
-        BLOCKFILTERINDEX_VERSION_KEY,
-        BLOCKFILTERINDEX_VERSION,
-        "--reindex-blockfilterindex",
-        &[
-            fluxd_storage::Column::BlockFilter,
-            fluxd_storage::Column::BlockFilterHeader,
-        ],
-    )?;
+fn ensure_secondary_index_versions(
+    store: &Store,
+    options: ChainStateOptions,
+) -> Result<(), String> {
+    for index in SecondaryIndex::ALL {
+        // Unknown keyspace versions are harmless while the index is disabled.
+        if !index.enabled(options)
+            && store
+                .get(fluxd_storage::Column::Meta, index.version_key())
+                .map_err(|err| err.to_string())?
+                .is_some()
+        {
+            continue;
+        }
+        ensure_index_schema_version(
+            store,
+            index.name(),
+            index.version_key(),
+            index.version(),
+            &format!("--reindex-{}", index.name()),
+            index.columns(),
+        )?;
+    }
     Ok(())
 }
 
@@ -5797,7 +5195,7 @@ fn save_mempool_file(path: &Path, entries: &[(Hash256, Vec<u8>)]) -> Result<usiz
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    wallet::write_private_file_atomic(path, bytes).map_err(|err| err.to_string())
+    private_file::write_private_file_atomic(path, bytes).map_err(|err| err.to_string())
 }
 
 const MAX_MEMPOOL_RELOAD_PASSES: usize = 64;
@@ -6022,7 +5420,7 @@ fn persist_mempool_loop(
                 }
             };
             let revision = guard.revision();
-            if revision == last_revision {
+            if revision == last_revision || guard.is_reconciling() {
                 continue;
             }
             let snapshot = guard.snapshot_topological();
@@ -6586,10 +5984,10 @@ async fn connect_and_handshake(
         (true, TransportPreference::V2WithV1Fallback) => 30,
         (true, _) => 20,
         (false, TransportPreference::V2WithV1Fallback) => {
-            DEFAULT_CONNECT_TIMEOUT_SECS + bip324_transport::V2_PROBE_TIMEOUT_SECS + 2
+            DEFAULT_CONNECT_TIMEOUT_SECS + flux_v2_transport::V2_PROBE_TIMEOUT_SECS + 2
         }
         (false, TransportPreference::V2Only) => {
-            DEFAULT_CONNECT_TIMEOUT_SECS + bip324_transport::V2_STRICT_HANDSHAKE_TIMEOUT_SECS
+            DEFAULT_CONNECT_TIMEOUT_SECS + flux_v2_transport::V2_STRICT_HANDSHAKE_TIMEOUT_SECS
         }
         (false, TransportPreference::V1Only) => DEFAULT_CONNECT_TIMEOUT_SECS,
     });
@@ -7068,7 +6466,7 @@ async fn collect_getaddr_responses(
         }
     }
     for &(discovered_addr, services) in &new_addrs {
-        if (services & NODE_P2P_V2) != 0 {
+        if (services & NODE_FLUX_V2) != 0 {
             peer.note_peer_v2_capable(discovered_addr);
         }
     }
@@ -7177,12 +6575,13 @@ fn remove_undo_flatfiles(blocks_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn reindex_blocks_from_flatfiles<S: KeyValueStore>(
+fn reindex_blocks_from_flatfiles<S: KeyValueStore + IbdBatchControl>(
     chainstate: &ChainState<S>,
     blocks_path: &Path,
     params: &ChainParams,
     flags: &ValidationFlags,
     write_lock: &Mutex<()>,
+    flush_threshold: usize,
 ) -> Result<(), String> {
     if chainstate
         .best_block()
@@ -7192,6 +6591,8 @@ fn reindex_blocks_from_flatfiles<S: KeyValueStore>(
         return Err("reindex expected empty chainstate (db not wiped?)".to_string());
     }
 
+    let mut guard =
+        IbdBatchGuard::enter(chainstate, write_lock, flush_threshold > 0, flush_threshold)?;
     log_info!(
         "Reindexing from flatfiles under {} (no network)",
         blocks_path.display()
@@ -7331,6 +6732,8 @@ fn reindex_blocks_from_flatfiles<S: KeyValueStore>(
                 .commit_batch(batch)
                 .map_err(|err| err.to_string())?;
 
+            drop(_guard);
+            guard.maybe_flush_threshold()?;
             connected_blocks = connected_blocks.saturating_add(1);
             if connected_blocks > 0 && connected_blocks.is_multiple_of(100_000) {
                 let tip = chainstate
@@ -7349,6 +6752,7 @@ fn reindex_blocks_from_flatfiles<S: KeyValueStore>(
         }
     }
 
+    guard.flush_and_disable()?;
     match chainstate.best_block().map_err(|err| err.to_string())? {
         Some(tip) => log_info!(
             "Reindex complete at height {} ({})",
@@ -7365,7 +6769,10 @@ fn rebuild_txindex<S: KeyValueStore>(
     chainstate: &ChainState<S>,
     write_lock: &Mutex<()>,
 ) -> Result<(), String> {
-    let Some(best) = chainstate.best_block().map_err(|err| err.to_string())? else {
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    let Some(best) = secondary_indexes::begin(chainstate, SecondaryIndex::Tx)? else {
         log_info!("Tx index rebuild requested but no blocks are present");
         return Ok(());
     };
@@ -7373,22 +6780,12 @@ fn rebuild_txindex<S: KeyValueStore>(
     log_info!("Rebuilding tx index up to height {}", best.height);
     let mut last_progress = Instant::now();
 
+    let mut previous = [0; 32];
+    let mut batch = WriteBatch::new();
     for height in 0..=best.height {
-        let hash = chainstate
-            .height_hash(height)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing height index for height {height}"))?;
-        let block_location = chainstate
-            .block_location(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing block index entry for height {height}"))?;
-        let bytes = chainstate
-            .read_block(block_location)
-            .map_err(|err| err.to_string())?;
-        let block =
-            Block::consensus_decode(&bytes).map_err(|_| "invalid block encoding".to_string())?;
+        let (block_location, block) =
+            secondary_indexes::read_block(chainstate, height, &mut previous)?;
 
-        let mut batch = WriteBatch::new();
         batch.reserve(block.transactions.len());
         for (tx_index, tx) in block.transactions.iter().enumerate() {
             let txid = tx.txid().map_err(|err| err.to_string())?;
@@ -7399,12 +6796,7 @@ fn rebuild_txindex<S: KeyValueStore>(
             batch.put(fluxd_storage::Column::TxIndex, txid, location.encode());
         }
 
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| "write lock poisoned".to_string())?;
-        chainstate
-            .commit_batch(batch)
-            .map_err(|err| err.to_string())?;
+        secondary_indexes::flush_rebuild_batch(chainstate, &mut batch, height, best.height)?;
 
         if height > 0 && height % 100_000 == 0 {
             log_info!(
@@ -7416,17 +6808,8 @@ fn rebuild_txindex<S: KeyValueStore>(
         }
     }
 
-    let mut version_batch = WriteBatch::new();
-    version_batch.put(
-        fluxd_storage::Column::Meta,
-        TXINDEX_VERSION_KEY,
-        TXINDEX_VERSION.to_le_bytes(),
-    );
-    let _guard = write_lock
-        .lock()
-        .map_err(|_| "write lock poisoned".to_string())?;
     chainstate
-        .commit_batch(version_batch)
+        .publish_rebuilt_index(SecondaryIndex::Tx, &best)
         .map_err(|err| err.to_string())?;
 
     log_info!("Tx index rebuild complete at height {}", best.height);
@@ -7439,7 +6822,10 @@ fn rebuild_spentindex<S: KeyValueStore>(
 ) -> Result<(), String> {
     const TX_CACHE_CAPACITY: usize = 50_000;
 
-    let Some(best) = chainstate.best_block().map_err(|err| err.to_string())? else {
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    let Some(best) = secondary_indexes::begin(chainstate, SecondaryIndex::Spent)? else {
         log_info!("Spent index rebuild requested but no blocks are present");
         return Ok(());
     };
@@ -7448,22 +6834,11 @@ fn rebuild_spentindex<S: KeyValueStore>(
     let mut last_progress = Instant::now();
     let mut tx_cache = TxOutCache::new(TX_CACHE_CAPACITY);
 
+    let mut previous = [0; 32];
+    let mut batch = WriteBatch::new();
     for height in 0..=best.height {
-        let hash = chainstate
-            .height_hash(height)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing height index for height {height}"))?;
-        let block_location = chainstate
-            .block_location(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing block index entry for height {height}"))?;
-        let bytes = chainstate
-            .read_block(block_location)
-            .map_err(|err| err.to_string())?;
-        let block =
-            Block::consensus_decode(&bytes).map_err(|_| "invalid block encoding".to_string())?;
+        let (_, block) = secondary_indexes::read_block(chainstate, height, &mut previous)?;
 
-        let mut batch = WriteBatch::new();
         let estimated_inputs = block
             .transactions
             .iter()
@@ -7521,6 +6896,9 @@ fn rebuild_spentindex<S: KeyValueStore>(
                 }
             }
 
+            if height == 0 && txid == fluxd_chainstate::state::GENESIS_COINBASE_TXID {
+                continue;
+            }
             let mut outputs = Vec::with_capacity(tx.vout.len());
             for (out_index, output) in tx.vout.iter().enumerate() {
                 let script_hash =
@@ -7544,12 +6922,7 @@ fn rebuild_spentindex<S: KeyValueStore>(
             tx_cache.insert(txid, outputs);
         }
 
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| "write lock poisoned".to_string())?;
-        chainstate
-            .commit_batch(batch)
-            .map_err(|err| err.to_string())?;
+        secondary_indexes::flush_rebuild_batch(chainstate, &mut batch, height, best.height)?;
 
         if height > 0 && height % 100_000 == 0 {
             log_info!(
@@ -7561,17 +6934,8 @@ fn rebuild_spentindex<S: KeyValueStore>(
         }
     }
 
-    let mut version_batch = WriteBatch::new();
-    version_batch.put(
-        fluxd_storage::Column::Meta,
-        SPENTINDEX_VERSION_KEY,
-        SPENTINDEX_VERSION.to_le_bytes(),
-    );
-    let _guard = write_lock
-        .lock()
-        .map_err(|_| "write lock poisoned".to_string())?;
     chainstate
-        .commit_batch(version_batch)
+        .publish_rebuilt_index(SecondaryIndex::Spent, &best)
         .map_err(|err| err.to_string())?;
 
     log_info!("Spent index rebuild complete at height {}", best.height);
@@ -7673,7 +7037,10 @@ fn rebuild_addressindex<S: KeyValueStore>(
 ) -> Result<(), String> {
     const TX_CACHE_CAPACITY: usize = 50_000;
 
-    let Some(best) = chainstate.best_block().map_err(|err| err.to_string())? else {
+    let _guard = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    let Some(best) = secondary_indexes::begin(chainstate, SecondaryIndex::Address)? else {
         log_info!("Address index rebuild requested but no blocks are present");
         return Ok(());
     };
@@ -7688,20 +7055,10 @@ fn rebuild_addressindex<S: KeyValueStore>(
         out: CachedTxOut,
     }
 
+    let mut previous = [0; 32];
+    let mut batch = WriteBatch::new();
     for height in 0..=best.height {
-        let hash = chainstate
-            .height_hash(height)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing height index for height {height}"))?;
-        let block_location = chainstate
-            .block_location(&hash)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| format!("missing block index entry for height {height}"))?;
-        let bytes = chainstate
-            .read_block(block_location)
-            .map_err(|err| err.to_string())?;
-        let block =
-            Block::consensus_decode(&bytes).map_err(|_| "invalid block encoding".to_string())?;
+        let (_, block) = secondary_indexes::read_block(chainstate, height, &mut previous)?;
 
         let estimated_inputs = block
             .transactions
@@ -7715,7 +7072,6 @@ fn rebuild_addressindex<S: KeyValueStore>(
             .map(|tx| tx.vout.len())
             .sum::<usize>();
 
-        let mut batch = WriteBatch::new();
         batch.reserve(
             estimated_inputs
                 .saturating_mul(2)
@@ -7784,6 +7140,9 @@ fn rebuild_addressindex<S: KeyValueStore>(
                 }
             }
 
+            if height == 0 && txid == fluxd_chainstate::state::GENESIS_COINBASE_TXID {
+                continue;
+            }
             let mut outputs = Vec::with_capacity(tx.vout.len());
             for (out_index, output) in tx.vout.iter().enumerate() {
                 let script_hash =
@@ -7837,12 +7196,7 @@ fn rebuild_addressindex<S: KeyValueStore>(
             batch.put(fluxd_storage::Column::AddressOutpoint, key, []);
         }
 
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| "write lock poisoned".to_string())?;
-        chainstate
-            .commit_batch(batch)
-            .map_err(|err| err.to_string())?;
+        secondary_indexes::flush_rebuild_batch(chainstate, &mut batch, height, best.height)?;
 
         if height > 0 && height % 100_000 == 0 {
             log_info!(
@@ -7854,17 +7208,8 @@ fn rebuild_addressindex<S: KeyValueStore>(
         }
     }
 
-    let mut version_batch = WriteBatch::new();
-    version_batch.put(
-        fluxd_storage::Column::Meta,
-        ADDRESSINDEX_VERSION_KEY,
-        ADDRESSINDEX_VERSION.to_le_bytes(),
-    );
-    let _guard = write_lock
-        .lock()
-        .map_err(|_| "write lock poisoned".to_string())?;
     chainstate
-        .commit_batch(version_batch)
+        .publish_rebuilt_index(SecondaryIndex::Address, &best)
         .map_err(|err| err.to_string())?;
 
     log_info!("Address index rebuild complete at height {}", best.height);
@@ -7899,16 +7244,6 @@ fn rebuild_blockfilterindex<S: KeyValueStore>(
                 last_progress = Instant::now();
             }
         })
-        .map_err(|err| err.to_string())?;
-
-    let mut version_batch = WriteBatch::new();
-    version_batch.put(
-        fluxd_storage::Column::Meta,
-        BLOCKFILTERINDEX_VERSION_KEY,
-        BLOCKFILTERINDEX_VERSION.to_le_bytes(),
-    );
-    chainstate
-        .commit_batch(version_batch)
         .map_err(|err| err.to_string())?;
 
     log_info!(
@@ -7984,6 +7319,23 @@ fn resolve_prevout_txout<S: KeyValueStore>(
         })?;
     tx_cache.insert(txid, outputs);
     Ok(out)
+}
+
+fn chainstate_options_for(config: &Config) -> ChainStateOptions {
+    match config.node_mode {
+        NodeMode::Full => ChainStateOptions {
+            index_tx: config.index_tx
+                || config.reindex_txindex
+                || config.reindex_addressindex
+                || config.reindex_spentindex,
+            index_spent: config.index_spent || config.reindex_spentindex,
+            index_address: config.index_address || config.reindex_addressindex,
+            index_timestamp: config.index_timestamp || config.reindex_timestampindex,
+            block_filter_index: config.block_filter_index || config.reindex_blockfilterindex,
+            ..ChainStateOptions::standard()
+        },
+        NodeMode::Lite => ChainStateOptions::lite(),
+    }
 }
 
 fn ensure_genesis<S: KeyValueStore>(
@@ -8287,6 +7639,13 @@ impl HeaderBatch {
     }
 }
 
+// Keep the cursor generation with queued work across channel backpressure.
+// A header can arrive after its branch was rejected and the peer rotated.
+struct DownloadedHeaders {
+    generation: u64,
+    headers: HeaderBatch,
+}
+
 const MAX_HEADER_PIPELINE_RESTARTS: usize = 5;
 const HEADER_PIPELINE_RESTART_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -8298,9 +7657,9 @@ async fn supervise_paired_tasks<F1, Fut1, F2, Fut2>(
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
-    F1: FnMut(mpsc::Receiver<HeaderBatch>) -> Fut1,
+    F1: FnMut(mpsc::Receiver<DownloadedHeaders>) -> Fut1,
     Fut1: std::future::Future<Output = Result<(), String>> + Send + 'static,
-    F2: FnMut(mpsc::Sender<HeaderBatch>) -> Fut2,
+    F2: FnMut(mpsc::Sender<DownloadedHeaders>) -> Fut2,
     Fut2: std::future::Future<Output = Result<(), String>> + Send + 'static,
 {
     let mut restarts = 0usize;
@@ -8450,7 +7809,7 @@ async fn header_sync_loop<S: KeyValueStore + Send + Sync + 'static>(
     addr_book: Arc<AddrBook>,
     allow_addr_book: bool,
     peer_book: Arc<HeaderPeerBook>,
-    header_tx: mpsc::Sender<HeaderBatch>,
+    header_tx: mpsc::Sender<DownloadedHeaders>,
     header_lead: i32,
     header_peers: usize,
     header_cursor: Arc<Mutex<HeaderCursor>>,
@@ -8491,7 +7850,7 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
     addr_book: Arc<AddrBook>,
     allow_addr_book: bool,
     peer_book: Arc<HeaderPeerBook>,
-    header_tx: mpsc::Sender<HeaderBatch>,
+    header_tx: mpsc::Sender<DownloadedHeaders>,
     header_lead: i32,
     header_peers: usize,
     header_cursor: Arc<Mutex<HeaderCursor>>,
@@ -8562,13 +7921,10 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
         let mut timeout_failures = 0usize;
         let mut consecutive_empty_while_behind = 0usize;
         let mut probing = true;
+        let mut pruned_height = None;
         let mut at_tip_push_mode = false;
         let mut consecutive_unsolicited_pushes = 0usize;
         let mut await_existing_getheaders = false;
-        let mut last_rewind_gen = header_cursor
-            .lock()
-            .map(|c| c.rewind_generation)
-            .unwrap_or(0);
 
         loop {
             if peer_ctx.registry.take_disconnect_request(peer_addr) {
@@ -8585,17 +7941,8 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 );
                 break;
             }
-            let current_rewind_gen = header_cursor
-                .lock()
-                .map(|c| c.rewind_generation)
-                .unwrap_or(last_rewind_gen);
-            if current_rewind_gen != last_rewind_gen {
-                last_rewind_gen = current_rewind_gen;
-                download_state.reset(chainstate.as_ref(), &params)?;
-                log_info!(
-                    "Header tip rewound (gen {}); resetting download state and rotating header peer {peer_addr}",
-                    current_rewind_gen
-                );
+            if download_state.reset_if_rewound(chainstate.as_ref(), &params)? {
+                log_info!("Header tip rewound, resetting download state and rotating header peer {peer_addr}");
                 break;
             }
             let remote_height = peer.remote_height();
@@ -8611,6 +7958,17 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 .map_err(|err| err.to_string())?
                 .map(|tip| tip.height)
                 .unwrap_or(-1);
+            if download_state.reset_if_rewound(chainstate.as_ref(), &params)? {
+                break;
+            }
+            // A peer can be idle for a long time after the last queued
+            // interval lands. Prune before waiting for more headers.
+            if !download_state.has_provisional_compact()
+                && pruned_height != Some(committed_header_height)
+            {
+                download_state.prune_committed(committed_header_height);
+                pruned_height = Some(committed_header_height);
+            }
             let fetch_gap = download_state.tip_height.saturating_sub(best_block_height);
             let behind = if remote_height > 0 {
                 remote_height > download_state.tip_height
@@ -8633,11 +7991,9 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     break;
                 }
             }
-            let pon_active = fluxd_consensus::upgrades::network_upgrade_active(
-                download_state.tip_height,
-                &params.consensus.upgrades,
-                fluxd_consensus::upgrades::UpgradeIndex::Pon,
-            );
+            let pon_active = params
+                .consensus
+                .pon_blocks_active(download_state.tip_height);
             let effective_header_lead = if header_lead > 0 {
                 header_lead
             } else if pon_active && download_state.tip_height >= latest_checkpoint {
@@ -8649,7 +8005,10 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                 || fetch_gap < effective_header_lead
                 || download_state.has_provisional_compact();
             if !should_fetch_headers {
-                tokio::time::sleep(idle_sleep).await;
+                sync_pacing::wait_for_room(BLOCK_NOTIFY.get().map(Arc::as_ref), idle_sleep, || {
+                    download_state.has_room(chainstate.as_ref(), effective_header_lead)
+                })
+                .await?;
                 continue;
             }
 
@@ -8722,6 +8081,9 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                     )
                     .await
                 };
+            if download_state.reset_if_rewound(chainstate.as_ref(), &params)? {
+                break;
+            }
             match headers_result {
                 Ok(Ok(headers)) => {
                     header_metrics.record_request(1, request_start.elapsed());
@@ -8766,8 +8128,10 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             addr_book.record_failure(peer_addr);
                             break;
                         } else if peer_supports_cmpheaders {
-                            // Caught up at tip on a sendheaders-capable peer: switch immediately
-                            // to passive push reception instead of sleeping and polling.
+                            // An empty first reply is a completed probe at a
+                            // shared tip. Otherwise the probing guard bypasses
+                            // passive push reception and polls without delay.
+                            probing = false;
                             at_tip_push_mode = true;
                         } else {
                             tokio::time::sleep(idle_sleep).await;
@@ -8921,6 +8285,9 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             )
                         }
                     });
+                    if download_state.reset_if_rewound(chainstate.as_ref(), &params)? {
+                        break;
+                    }
                     let validated = match val_res {
                         Ok(validated) => validated,
                         Err(err) => {
@@ -8977,12 +8344,43 @@ async fn header_peer_loop<S: KeyValueStore + Send + Sync + 'static>(
                             }
                         }
                     };
+                    if let Some(HeaderBatch::Compact(ready)) = &batch_to_send {
+                        // Provisional intervals never span source connections. Verify
+                        // while the source is known. The writer independently verifies
+                        // every interval again against its own committed prefix.
+                        if let Some(first) = ready
+                            .first()
+                            .and_then(|h| download_state.pending.get(&h.block_hash()))
+                        {
+                            if let Err(err) = run_blocking_inline(|| {
+                                chainstate.check_compact_source(
+                                    ready,
+                                    first.height,
+                                    &params.consensus,
+                                )
+                            }) {
+                                log_warn!(
+                                    "Rejected compact header interval from {peer_addr}: {err}"
+                                );
+                                if matches!(err, ChainStateError::CompactSegmentMismatch) {
+                                    peer_book
+                                        .record_bad_chain(peer_addr, HEADER_BAD_CHAIN_BAN_SECS);
+                                    addr_book.record_failure(peer_addr);
+                                }
+                                download_state.reset(chainstate.as_ref(), &params)?;
+                                break;
+                            }
+                        }
+                    }
                     if let Some(batch) = batch_to_send {
-                        if header_tx.send(batch).await.is_err() {
+                        let downloaded = DownloadedHeaders {
+                            generation: download_state.rewind_generation,
+                            headers: batch,
+                        };
+                        if header_tx.send(downloaded).await.is_err() {
                             return Ok(());
                         }
                     }
-                    download_state.prune_committed(committed_header_height);
                     // If we are still far below the latest checkpoint and stuck on a legacy
                     // <170021 peer (160 full headers/RTT + Equihash PoW), switch as soon as a
                     // v9.1.0+ `cmpheaders` peer (2,000 compact headers/RTT, 0 PoW) is known.
@@ -9377,7 +8775,6 @@ fn init_header_cursor<S: KeyValueStore>(
         tip_hash,
         tip_height,
         generation: 0,
-        rewind_generation: 0,
         stalled_roots: HashMap::new(),
     })
 }
@@ -9473,7 +8870,6 @@ fn cap_header_gap<S: KeyValueStore>(
         cursor.tip_hash = Some(target_hash);
         cursor.tip_height = Some(target_height);
         cursor.generation = cursor.generation.saturating_add(1);
-        cursor.rewind_generation = cursor.rewind_generation.saturating_add(1);
     }
     log_info!(
         "Capped header lead at height {} (gap {})",
@@ -9663,7 +9059,7 @@ fn prevalidate_pow_headers<S: KeyValueStore>(
 
 #[allow(clippy::too_many_arguments)]
 async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
-    mut header_rx: mpsc::Receiver<HeaderBatch>,
+    mut header_rx: mpsc::Receiver<DownloadedHeaders>,
     chainstate: Arc<ChainState<S>>,
     params: Arc<ChainParams>,
     write_lock: Arc<Mutex<()>>,
@@ -9676,36 +9072,47 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
     const MAX_PENDING_HEADER_BATCHES: usize = 64;
     const MAX_COALESCED_HEADER_BATCHES: usize = 8;
     let mut pending: HashMap<Hash256, HeaderBatch> = HashMap::new();
-    let mut lookahead: VecDeque<HeaderBatch> = VecDeque::new();
+    let mut lookahead: Option<DownloadedHeaders> = None;
+    let mut pending_generation = chainstate.header_rewind_generation();
     loop {
-        let mut headers = match lookahead.pop_front() {
+        let DownloadedHeaders {
+            generation,
+            mut headers,
+        } = match lookahead.take() {
             Some(batch) => batch,
             None => match header_rx.recv().await {
                 Some(batch) => batch,
                 None => break,
             },
         };
-        if headers.is_empty() {
+        if generation != chainstate.header_rewind_generation() || headers.is_empty() {
             continue;
+        }
+        if generation != pending_generation {
+            pending.clear();
+            pending_generation = generation;
         }
         // Coalesce contiguous queued header batches (up to 8x = 16,000 compact headers or
         // 1,280 full headers) into a single WriteBatch and parallel PoW sweep.
         let mut coalesced = 1usize;
         while coalesced < MAX_COALESCED_HEADER_BATCHES {
-            let next = match lookahead.pop_front() {
-                Some(batch) => batch,
-                None => match header_rx.try_recv() {
-                    Ok(batch) => batch,
-                    Err(_) => break,
-                },
+            let Ok(next) = header_rx.try_recv() else {
+                break;
             };
-            if next.is_empty() {
+            if next.generation != generation {
+                lookahead = Some(next);
+                break;
+            }
+            if next.headers.is_empty() {
                 continue;
             }
-            match headers.try_extend(next) {
+            match headers.try_extend(next.headers) {
                 Ok(()) => coalesced = coalesced.saturating_add(1),
                 Err(non_contiguous) => {
-                    lookahead.push_front(non_contiguous);
+                    lookahead = Some(DownloadedHeaders {
+                        generation,
+                        headers: non_contiguous,
+                    });
                     break;
                 }
             }
@@ -9716,36 +9123,37 @@ async fn header_commit_loop<S: KeyValueStore + Send + Sync + 'static>(
                 params.as_ref(),
                 &write_lock,
                 &mut pending,
+                generation,
                 MAX_PENDING_HEADER_BATCHES,
                 header_lead,
                 header_verify_workers,
                 &header_metrics,
                 headers,
+            )?;
+            drain_ready_header_batches(
+                chainstate.as_ref(),
+                params.as_ref(),
+                &write_lock,
+                &mut pending,
+                generation,
+                header_lead,
+                header_verify_workers,
+                &header_metrics,
             )
         });
         if let Err(err) = commit_res {
             if err.contains("write lock poisoned") {
                 return Err(err);
             }
-            log_warn!("header commit rejected peer batch (continuing): {err}");
-            continue;
-        }
-        let drain_res = run_blocking_inline(|| {
-            drain_ready_header_batches(
-                chainstate.as_ref(),
-                params.as_ref(),
-                &write_lock,
-                &mut pending,
-                header_lead,
-                header_verify_workers,
-                &header_metrics,
-            )
-        });
-        if let Err(err) = drain_res {
-            if err.contains("write lock poisoned") {
-                return Err(err);
+            // Keep lookahead. A reply from this generation will fail the
+            // check at the top of the loop, a newer one remains usable.
+            if chainstate.reject_header_download(generation) {
+                log_warn!("header commit rejected peer batch (continuing): {err}");
+                pending.clear();
             }
-            log_warn!("header drain rejected peer batch (continuing): {err}");
+            refresh_header_cursor(chainstate.as_ref(), &header_cursor)?;
+            header_notify.notify_waiters();
+            continue;
         }
         if let Err(err) = refresh_header_cursor(chainstate.as_ref(), &header_cursor) {
             log_warn!("header cursor refresh failed (continuing): {err}");
@@ -9761,6 +9169,7 @@ fn queue_or_commit_headers<S: KeyValueStore>(
     params: &ChainParams,
     write_lock: &Mutex<()>,
     pending: &mut HashMap<Hash256, HeaderBatch>,
+    generation: u64,
     max_pending_batches: usize,
     header_lead: i32,
     header_verify_workers: usize,
@@ -9804,6 +9213,9 @@ fn queue_or_commit_headers<S: KeyValueStore>(
     let _guard = write_lock
         .lock()
         .map_err(|_| "write lock poisoned".to_string())?;
+    if generation != chainstate.header_rewind_generation() {
+        return Ok(());
+    }
     commit_headers_batch(
         chainstate,
         params,
@@ -9824,6 +9236,7 @@ fn drain_ready_header_batches<S: KeyValueStore>(
     params: &ChainParams,
     write_lock: &Mutex<()>,
     pending: &mut HashMap<Hash256, HeaderBatch>,
+    generation: u64,
     header_lead: i32,
     header_verify_workers: usize,
     header_metrics: &HeaderMetrics,
@@ -9861,6 +9274,9 @@ fn drain_ready_header_batches<S: KeyValueStore>(
                 let _guard = write_lock
                     .lock()
                     .map_err(|_| "write lock poisoned".to_string())?;
+                if generation != chainstate.header_rewind_generation() {
+                    return Ok(());
+                }
                 commit_headers_batch(
                     chainstate,
                     params,
@@ -9964,16 +9380,23 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
     stalled_root: Hash256,
     gap: i32,
 ) -> Result<bool, String> {
+    let writer = write_lock
+        .lock()
+        .map_err(|_| "write lock poisoned".to_string())?;
+    if chainstate
+        .reorg_fallback()
+        .map_err(|err| err.to_string())?
+        .is_some()
+    {
+        // Activation owns both tips while a fork trial is pending.
+        return Ok(false);
+    }
     let Some(best_header) = chainstate.best_header().map_err(|err| err.to_string())? else {
         return Ok(false);
     };
     let best_block = chainstate.best_block().map_err(|err| err.to_string())?;
     let latest_checkpoint = ChainState::<S>::latest_checkpoint_height(&params.consensus);
-    let pon_active_at_header = network_upgrade_active(
-        best_header.height,
-        &params.consensus.upgrades,
-        UpgradeIndex::Pon,
-    );
+    let pon_active_at_header = params.consensus.pon_blocks_active(best_header.height);
     let best_header_descends_from_best_block = match best_block.as_ref() {
         Some(bb) => {
             best_header.height >= bb.height
@@ -10037,12 +9460,8 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
 
     let mut purged_compact = 0usize;
     let rewind_res: Result<(), String> = {
-        let _guard = write_lock
-            .lock()
-            .map_err(|_| "write lock poisoned".to_string())?;
-        if should_mark_failed {
+        if should_mark_failed && best_block.is_some() {
             let mut fail_batch = WriteBatch::new();
-            let mut marked = false;
             if !is_hardcoded_cp(&stalled_root)
                 && chainstate
                     .header_entry(&stalled_root)
@@ -10052,21 +9471,14 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
                 chainstate
                     .mark_header_failed(&mut fail_batch, &stalled_root)
                     .map_err(|err| err.to_string())?;
-                marked = true;
             }
             if best_header.hash != stalled_root && !is_hardcoded_cp(&best_header.hash) {
                 chainstate
                     .mark_header_failed(&mut fail_batch, &best_header.hash)
                     .map_err(|err| err.to_string())?;
-                marked = true;
-            }
-            if marked {
-                chainstate
-                    .commit_batch(fail_batch)
-                    .map_err(|err| err.to_string())?;
             }
             chainstate
-                .set_best_header(&rewind_hash)
+                .commit_reorg_header(fail_batch, &rewind_hash)
                 .map_err(|err| err.to_string())
         } else if should_purge_blockless_compact {
             purged_compact = chainstate
@@ -10080,6 +9492,7 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
         }
     };
 
+    drop(writer);
     if let Err(err) = rewind_res {
         log_warn!("failed to rewind stalled header tip: {err}");
         return Ok(false);
@@ -10089,7 +9502,6 @@ fn recover_stalled_header_tip<S: KeyValueStore>(
         cursor.tip_hash = Some(rewind_hash);
         cursor.tip_height = Some(rewind_height);
         cursor.generation = cursor.generation.saturating_add(1);
-        cursor.rewind_generation = cursor.rewind_generation.saturating_add(1);
         cursor.record_stalled_root(stalled_root);
     }
     header_notify.notify_waiters();
@@ -10113,6 +9525,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
     block_peers_target: usize,
     chainstate: Arc<ChainState<S>>,
     mempool: Arc<Mutex<mempool::Mempool>>,
+    policy: Arc<mempool::MempoolPolicy>,
     fee_estimator: Arc<Mutex<fee_estimator::FeeEstimator>>,
     metrics: Arc<SyncMetrics>,
     params: Arc<ChainParams>,
@@ -10162,23 +9575,13 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         }
     }
     let mut ibd_memory_dirty = !trimmed_at_startup;
-    if chainstate.has_unconnected_blocks() {
-        if let Err(err) = connect_stored_unconnected_blocks(
-            chainstate.as_ref(),
-            write_lock.as_ref(),
-            mempool.as_ref(),
-            fee_estimator.as_ref(),
-            params.as_ref(),
-            flags,
-        ) {
-            log_warn!("startup unconnected block drain failed: {err}");
-        }
-    }
+    let mut quiet_tip = sync_pacing::QuietTip::default();
+    let recovery = Arc::new(reorg::Settings {
+        policy,
+        shutdown: shutdown.clone(),
+    });
     loop {
         if *shutdown.borrow() {
-            if let Some(in_flight) = in_flight_connect.take() {
-                let _ = in_flight.handle.await;
-            }
             log_info!("Shutdown requested; stopping sync loop.");
             break;
         }
@@ -10200,51 +9603,14 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             }
         }
         if in_flight_connect.is_none() {
-            cap_header_gap(
-                chainstate.as_ref(),
-                header_lead,
-                write_lock.as_ref(),
-                &header_cursor,
-            )?;
-            let pre_reorg_tip = chainstate.best_block().map_err(|err| err.to_string())?;
-            if let Some((ancestor_hash, ancestor_height)) = reorg_to_best_header_info(
-                chainstate.as_ref(),
-                write_lock.as_ref(),
-                &params.consensus,
-            )? {
-                connect_stored_unconnected_blocks(
+            run_blocking_inline(|| {
+                cap_header_gap(
                     chainstate.as_ref(),
+                    header_lead,
                     write_lock.as_ref(),
-                    mempool.as_ref(),
-                    fee_estimator.as_ref(),
-                    params.as_ref(),
-                    flags,
-                )?;
-                if let (Some(old_tip), Ok(Some(new_tip))) = (pre_reorg_tip, chainstate.best_block())
-                {
-                    if new_tip.hash != old_tip.hash {
-                        if let Some(zmq) = zmq_publisher() {
-                            zmq.notify_chain_reorg(
-                                &old_tip.hash,
-                                old_tip.height,
-                                &new_tip.hash,
-                                new_tip.height,
-                                &ancestor_hash,
-                                ancestor_height,
-                            );
-                        }
-                    }
-                }
-            } else if chainstate.has_unconnected_blocks() {
-                connect_stored_unconnected_blocks(
-                    chainstate.as_ref(),
-                    write_lock.as_ref(),
-                    mempool.as_ref(),
-                    fee_estimator.as_ref(),
-                    params.as_ref(),
-                    flags,
-                )?;
-            }
+                    &header_cursor,
+                )
+            })?;
         }
         let best_block_height = chainstate
             .best_block()
@@ -10257,6 +9623,11 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             consecutive_stalls = 0;
         }
         let (gap, best_header_height) = header_gap(chainstate.as_ref())?;
+        let should_trim = quiet_tip.ready(
+            best_block_height,
+            gap != 0 || in_flight_connect.is_some(),
+            Instant::now(),
+        );
         if gap > 100 {
             if !ibd_memory_dirty {
                 chainstate.restore_ibd_cache_capacities();
@@ -10267,7 +9638,16 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
             // not trip the block-download stall timer the instant the next header arrives.
             last_progress_at = Instant::now();
             consecutive_stalls = 0;
-            if ibd_memory_dirty && in_flight_connect.is_none() {
+            // Pace asynchronous rotations across quiet polls, including
+            // after journal recovery. Catch-up keeps the original budgets.
+            if should_trim && !*shutdown.borrow() {
+                let rotated = run_blocking_inline(|| chainstate.store().trim_idle_memtables())
+                    .map_err(|err| err.to_string())?;
+                if rotated > 0 && !ibd_memory_dirty {
+                    trim_process_memory();
+                }
+            }
+            if ibd_memory_dirty && should_trim {
                 ibd_memory_dirty = false;
                 let rss_before = stats::process_rss_bytes();
                 let (utxos, headers, fn_keys) = chainstate.trim_caches_post_ibd();
@@ -10364,25 +9744,50 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         );
         // Walk forward past in-flight and already-buffered competing-fork blocks so deep
         // forks cannot stall when more than `max_fetch` blocks are buffered on disk.
-        let missing = collect_missing_blocks_filtered(chainstate.as_ref(), max_fetch, |hash| {
-            let in_flight_has = in_flight_connect
-                .as_ref()
-                .is_some_and(|job| job.hashes.contains(hash));
-            !in_flight_has && !chainstate.has_unconnected_block(hash).unwrap_or(false)
-        })?;
+        let missing = if let Some(job) = &in_flight_connect {
+            collect_missing_blocks_filtered(chainstate.as_ref(), max_fetch, false, |hash, _| {
+                Ok(!job.hashes.contains(hash)
+                    && !chainstate
+                        .has_unconnected_block(hash)
+                        .map_err(|err| err.to_string())?)
+            })?
+            .ok_or("unexpected deferred download scan")?
+        } else if let Some(missing) =
+            collect_missing_blocks_filtered(chainstate.as_ref(), max_fetch, true, |_, _| Ok(true))?
+        {
+            missing
+        } else {
+            let missing = reorg::recover(
+                &chainstate,
+                &write_lock,
+                &mempool,
+                &fee_estimator,
+                &params,
+                flags,
+                &recovery,
+                max_fetch,
+            )
+            .await?;
+            if *shutdown.borrow() {
+                break;
+            }
+            missing
+        };
         if !missing.is_empty() {
             if gap > 0 && last_progress_at.elapsed() > Duration::from_secs(BLOCK_STALL_SECS) {
                 consecutive_stalls = consecutive_stalls.saturating_add(1);
                 if consecutive_stalls >= 2
-                    && recover_stalled_header_tip(
-                        chainstate.as_ref(),
-                        params.as_ref(),
-                        write_lock.as_ref(),
-                        &header_cursor,
-                        header_notify.as_ref(),
-                        missing[0],
-                        gap,
-                    )?
+                    && run_blocking_inline(|| {
+                        recover_stalled_header_tip(
+                            chainstate.as_ref(),
+                            params.as_ref(),
+                            write_lock.as_ref(),
+                            &header_cursor,
+                            header_notify.as_ref(),
+                            missing[0],
+                            gap,
+                        )
+                    })?
                 {
                     consecutive_stalls = 0;
                     last_progress_at = Instant::now();
@@ -10453,9 +9858,6 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 );
                 let compact_res = tokio::select! {
                     _ = shutdown.changed() => {
-                        if let Some(in_flight) = in_flight_connect.take() {
-                            let _ = in_flight.handle.await;
-                        }
                         log_info!("Shutdown requested; aborting compact block fetch.");
                         break;
                     }
@@ -10486,9 +9888,6 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                 );
                 tokio::select! {
                     _ = shutdown.changed() => {
-                        if let Some(in_flight) = in_flight_connect.take() {
-                            let _ = in_flight.handle.await;
-                        }
                         log_info!("Shutdown requested; aborting block fetch.");
                         break;
                     }
@@ -10527,7 +9926,7 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
                         Arc::clone(&verify_pool),
                         Arc::clone(&connect_metrics),
                         Arc::clone(&write_lock),
-                        Arc::clone(&header_cursor),
+                        Arc::clone(&recovery),
                         missing,
                         received,
                     );
@@ -10624,6 +10023,12 @@ async fn sync_chain<S: KeyValueStore + IbdBatchControl + 'static>(
         }
     }
 
+    if let Some(in_flight) = in_flight_connect {
+        in_flight
+            .handle
+            .await
+            .map_err(|err| format!("block connect task failed on shutdown: {err}"))??;
+    }
     Ok(())
 }
 
@@ -10691,6 +10096,7 @@ fn spawn_status_logger<S: KeyValueStore + Send + Sync + 'static>(
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         let mut last: Option<stats::StatsSnapshot> = None;
+        let mut last_minter_alert = Instant::now();
         loop {
             ticker.tick().await;
             match snapshot_stats(
@@ -10707,6 +10113,12 @@ fn spawn_status_logger<S: KeyValueStore + Send + Sync + 'static>(
                 Some(mempool_metrics.as_ref()),
             ) {
                 Ok(stats) => {
+                    if let Some(reason) = &stats.ponminter_halt_reason {
+                        if last_minter_alert.elapsed() >= Duration::from_secs(600) {
+                            log_error!("PONMinter remains halted ({reason}). Check the slot record and storage before restarting.");
+                            last_minter_alert = Instant::now();
+                        }
+                    }
                     let header_hash = short_hash(stats.best_header_hash.as_ref());
                     let block_hash = short_hash(stats.best_block_hash.as_ref());
                     let (headers_per_sec, blocks_per_sec) = rates_from_last(&stats, last.as_ref());
@@ -11002,38 +10414,46 @@ fn verify_shielded_block(
     Ok(())
 }
 
-fn collect_missing_blocks<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    max_count: usize,
-) -> Result<Vec<fluxd_consensus::Hash256>, String> {
-    collect_missing_blocks_filtered(chainstate, max_count, |_| true)
-}
-
 fn collect_missing_blocks_filtered<S: KeyValueStore, F>(
     chainstate: &ChainState<S>,
     max_count: usize,
+    defer_recovery: bool,
     mut include: F,
-) -> Result<Vec<fluxd_consensus::Hash256>, String>
+) -> Result<Option<Vec<fluxd_consensus::Hash256>>, String>
 where
-    F: FnMut(&fluxd_consensus::Hash256) -> bool,
+    F: FnMut(&fluxd_consensus::Hash256, bool) -> Result<bool, String>,
 {
+    // A cancelled trial can have no staged bodies and a rewound header
+    // equal to the temporary block tip. Recovery still owns that tip.
+    if defer_recovery
+        && chainstate
+            .reorg_fallback()
+            .map_err(|err| err.to_string())?
+            .is_some()
+    {
+        return Ok(None);
+    }
     if max_count == 0 {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     let best_header = match chainstate.best_header().map_err(|err| err.to_string())? {
         Some(tip) => tip,
-        None => return Ok(Vec::new()),
+        None => return Ok(Some(Vec::new())),
     };
 
     let best_block = match chainstate.best_block().map_err(|err| err.to_string())? {
         Some(tip) => tip,
-        None => return Ok(Vec::new()),
+        None => return Ok(Some(Vec::new())),
     };
 
     if best_header.hash == best_block.hash {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
+
+    // Only stored bodies on the selected path require activation. Retained
+    // bodies on an unrelated fork must not force every sync tick off the fast path.
+    let check_staged = defer_recovery && chainstate.has_unconnected_blocks();
 
     let (anchor_hash, anchor_height) = if header_descends_from(
         chainstate,
@@ -11043,6 +10463,9 @@ where
     )? {
         (best_block.hash, best_block.height)
     } else {
+        if defer_recovery {
+            return Ok(None);
+        }
         find_common_ancestor(
             chainstate,
             best_header.hash,
@@ -11054,7 +10477,7 @@ where
 
     let mut window_start = anchor_height.saturating_add(1);
     if window_start > best_header.height {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     const SCAN_WINDOW: i32 = 512;
@@ -11070,7 +10493,7 @@ where
             .map_err(|err| err.to_string())?
             .ok_or_else(|| "missing header entry while scanning for blocks".to_string())?;
 
-        let mut window_hashes: Vec<(Hash256, bool)> = Vec::new();
+        let mut window_hashes: Vec<(Hash256, bool, bool)> = Vec::new();
         let mut hash = end_hash;
         loop {
             if hash == prev_anchor_hash {
@@ -11080,7 +10503,17 @@ where
                 .header_entry(&hash)
                 .map_err(|err| err.to_string())?
                 .ok_or_else(|| "missing header entry while scanning for blocks".to_string())?;
-            window_hashes.push((hash, entry.is_failed()));
+            if defer_recovery
+                && (entry.has_block()
+                    || entry.is_failed()
+                    || (check_staged
+                        && chainstate
+                            .has_unconnected_block(&hash)
+                            .map_err(|e| e.to_string())?))
+            {
+                return Ok(None);
+            }
+            window_hashes.push((hash, entry.is_failed(), entry.has_block()));
             if entry.height <= window_start || entry.height <= 0 {
                 break;
             }
@@ -11089,12 +10522,12 @@ where
         window_hashes.reverse();
 
         let mut hit_failed = false;
-        for (h, is_failed) in window_hashes {
+        for (h, is_failed, has_block) in window_hashes {
             if is_failed {
                 hit_failed = true;
                 break;
             }
-            if include(&h) {
+            if include(&h, has_block)? {
                 missing.push(h);
                 if missing.len() >= max_count {
                     break;
@@ -11108,7 +10541,7 @@ where
         window_start = window_end.saturating_add(1);
     }
 
-    Ok(missing)
+    Ok(Some(missing))
 }
 
 fn build_locator<S: KeyValueStore>(
@@ -11208,336 +10641,6 @@ fn find_common_ancestor<S: KeyValueStore>(
         .map_err(|err| err.to_string())?
         .ok_or_else(|| "missing header entry while finding ancestor".to_string())?;
     Ok((ancestor, low))
-}
-
-fn reorg_to_best_header<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    write_lock: &Mutex<()>,
-    params: &fluxd_consensus::params::ConsensusParams,
-) -> Result<bool, String> {
-    let empty = HashSet::new();
-    Ok(reorg_to_best_header_with_available_info(chainstate, write_lock, params, &empty)?.is_some())
-}
-
-fn reorg_to_best_header_info<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    write_lock: &Mutex<()>,
-    params: &fluxd_consensus::params::ConsensusParams,
-) -> Result<Option<(Hash256, i32)>, String> {
-    let empty = HashSet::new();
-    reorg_to_best_header_with_available_info(chainstate, write_lock, params, &empty)
-}
-
-fn reorg_to_best_header_with_available_info<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    write_lock: &Mutex<()>,
-    params: &fluxd_consensus::params::ConsensusParams,
-    available: &HashSet<Hash256>,
-) -> Result<Option<(Hash256, i32)>, String> {
-    let _guard = write_lock
-        .lock()
-        .map_err(|_| "write lock poisoned".to_string())?;
-
-    let best_block = match chainstate.best_block().map_err(|err| err.to_string())? {
-        Some(tip) => tip,
-        None => return Ok(None),
-    };
-    let best_header = match chainstate.best_header().map_err(|err| err.to_string())? {
-        Some(tip) => tip,
-        None => return Ok(None),
-    };
-
-    if best_header.hash == best_block.hash {
-        return Ok(None);
-    }
-    if best_header.chainwork <= best_block.chainwork {
-        return Ok(None);
-    }
-    if header_descends_from(
-        chainstate,
-        best_header.hash,
-        best_block.hash,
-        best_block.height,
-    )? {
-        return Ok(None);
-    }
-
-    let (ancestor_hash, ancestor_height) = find_common_ancestor(
-        chainstate,
-        best_header.hash,
-        best_header.height,
-        best_block.hash,
-        best_block.height,
-    )?;
-
-    if chainstate
-        .snapshot_base()
-        .map_err(|err| err.to_string())?
-        .is_some_and(|(height, _)| ancestor_height < height)
-    {
-        log_warn!("Reorg requires history before the snapshot base. Full replay is required.");
-        return Ok(None);
-    }
-    let reorg_depth = (best_block.height as i64).saturating_sub(ancestor_height as i64);
-    if reorg_depth >= fluxd_consensus::constants::max_reorg_depth(best_block.height as i64) {
-        log_warn!(
-            "Refusing reorg deeper than max_reorg_depth (depth={} tip={} ancestor={})",
-            reorg_depth,
-            best_block.height,
-            ancestor_height
-        );
-        return Ok(None);
-    }
-
-    // Never unwind past a verified checkpoint on the active chain.
-    for checkpoint in params.checkpoints.iter().rev() {
-        if checkpoint.height <= best_block.height {
-            if let Ok(Some(hash_at_cp)) = chainstate.height_hash(checkpoint.height) {
-                if hash_at_cp == checkpoint.hash {
-                    if ancestor_height < checkpoint.height {
-                        log_warn!(
-                            "Refusing reorg past checkpoint height {} (ancestor={})",
-                            checkpoint.height,
-                            ancestor_height
-                        );
-                        return Ok(None);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    // Verify undo data is available for every active block that would be disconnected before mutating tip.
-    let mut active_walk = best_block.hash;
-    while active_walk != ancestor_hash {
-        if !chainstate
-            .has_block_undo(&active_walk)
-            .map_err(|err| err.to_string())?
-        {
-            log_warn!(
-                "Refusing reorg: missing undo data for active block {}",
-                hash256_to_hex(&active_walk)
-            );
-            return Ok(None);
-        }
-        let entry = chainstate
-            .header_entry(&active_walk)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| "missing header entry while checking undo availability".to_string())?;
-        active_walk = entry.prev_hash;
-    }
-
-    // Walk competing branch from best_header back to ancestor and require block data locally
-    // available (and non-failed) up to the first competing block whose work beats best_block.
-    let mut competing: Vec<(Hash256, fluxd_chainstate::index::HeaderEntry)> = Vec::new();
-    let mut fork_walk = best_header.hash;
-    while fork_walk != ancestor_hash {
-        let entry = chainstate
-            .header_entry(&fork_walk)
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| "missing header entry on competing branch".to_string())?;
-        if entry.is_failed() {
-            return Ok(None);
-        }
-        let prev = entry.prev_hash;
-        competing.push((fork_walk, entry));
-        fork_walk = prev;
-    }
-    competing.reverse();
-
-    let mut reached_higher_work = false;
-    for (hash, entry) in &competing {
-        let has_data = entry.has_block()
-            || available.contains(hash)
-            || chainstate
-                .unconnected_block_bytes(hash)
-                .map_err(|err| err.to_string())?
-                .is_some();
-        if !has_data {
-            return Ok(None);
-        }
-        if entry.chainwork > best_block.chainwork {
-            reached_higher_work = true;
-            break;
-        }
-    }
-    if !reached_higher_work {
-        return Ok(None);
-    }
-
-    let mut disconnected: usize = 0;
-    loop {
-        let tip = chainstate
-            .best_block()
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| "missing best block during reorg".to_string())?;
-        if tip.hash == ancestor_hash {
-            break;
-        }
-        let batch = chainstate
-            .disconnect_block(&tip.hash)
-            .map_err(|err| err.to_string())?;
-        chainstate
-            .commit_batch(batch)
-            .map_err(|err| err.to_string())?;
-        disconnected += 1;
-    }
-
-    if disconnected > 0 {
-        log_info!(
-            "Reorg: disconnected {} block(s) to height {} ({})",
-            disconnected,
-            ancestor_height,
-            hash256_to_hex(&ancestor_hash)
-        );
-        return Ok(Some((ancestor_hash, ancestor_height)));
-    }
-    Ok(None)
-}
-
-fn connect_stored_unconnected_blocks<S: KeyValueStore>(
-    chainstate: &ChainState<S>,
-    write_lock: &Mutex<()>,
-    mempool: &Mutex<mempool::Mempool>,
-    fee_estimator: &Mutex<fee_estimator::FeeEstimator>,
-    params: &ChainParams,
-    flags: &ValidationFlags,
-) -> Result<(), String> {
-    const MAX_CONNECT_PER_CALL: usize = 256;
-    let missing = collect_missing_blocks(chainstate, MAX_CONNECT_PER_CALL)?;
-    for hash in missing {
-        let Some(bytes) = chainstate
-            .unconnected_block_bytes(&hash)
-            .map_err(|err| err.to_string())?
-        else {
-            break;
-        };
-        let block = match Block::consensus_decode(&bytes) {
-            Ok(block) => block,
-            Err(_) => {
-                if let Ok(_guard) = write_lock.lock() {
-                    let mut del_batch = WriteBatch::new();
-                    chainstate.delete_unconnected_block(&mut del_batch, &hash);
-                    let _ = chainstate.commit_batch(del_batch);
-                }
-                break;
-            }
-        };
-        let Some(entry) = chainstate
-            .header_entry(&hash)
-            .map_err(|err| err.to_string())?
-        else {
-            break;
-        };
-        let txids = match fluxd_chainstate::validation::validate_block_with_txids(
-            &block,
-            entry.height,
-            &params.consensus,
-            flags,
-        ) {
-            Ok(txids) => txids,
-            Err(err) => {
-                let failure_class = ChainStateError::from(err).failure_class();
-                if failure_class == BlockFailureClass::LocalError {
-                    return Err(format!(
-                        "local error validating stored block at height {} ({})",
-                        entry.height,
-                        hash256_to_hex(&hash)
-                    ));
-                }
-                if let Ok(_guard) = write_lock.lock() {
-                    let mut clean_batch = WriteBatch::new();
-                    chainstate.delete_unconnected_block(&mut clean_batch, &hash);
-                    if failure_class == BlockFailureClass::ConsensusInvalid {
-                        let _ = chainstate.mark_header_failed(&mut clean_batch, &hash);
-                    }
-                    let _ = chainstate.commit_batch(clean_batch);
-                }
-                break;
-            }
-        };
-        let mut batch = match chainstate.connect_block(
-            &block,
-            entry.height,
-            params,
-            flags,
-            true,
-            Some(txids.as_slice()),
-            None,
-            Some(bytes.as_slice()),
-            None,
-        ) {
-            Ok(batch) => batch,
-            Err(err) => {
-                let failure_class = err.failure_class();
-                if failure_class == BlockFailureClass::LocalError {
-                    if matches!(
-                        err,
-                        ChainStateError::InvalidHeader(
-                            "block does not extend best block tip"
-                                | "block height does not match header index"
-                        )
-                    ) {
-                        break;
-                    }
-                    return Err(err.to_string());
-                }
-                if let Ok(_guard) = write_lock.lock() {
-                    let mut clean_batch = WriteBatch::new();
-                    chainstate.delete_unconnected_block(&mut clean_batch, &hash);
-                    if failure_class == BlockFailureClass::ConsensusInvalid {
-                        let _ = chainstate.mark_header_failed(&mut clean_batch, &hash);
-                    }
-                    let _ = chainstate.commit_batch(clean_batch);
-                }
-                break;
-            }
-        };
-        chainstate.delete_unconnected_block(&mut batch, &hash);
-        {
-            let _guard = write_lock
-                .lock()
-                .map_err(|_| "write lock poisoned".to_string())?;
-            let tip = chainstate.best_block().map_err(|err| err.to_string())?;
-            if let Some(tip) = tip {
-                if tip.hash != block.header.prev_block {
-                    break;
-                }
-            }
-            chainstate
-                .commit_batch(batch)
-                .map_err(|err| err.to_string())?;
-        }
-        let purge = purge_mempool_for_connected_block(mempool, entry.height, &block, &txids)?;
-        if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
-            let current_estimate = current_fee_estimate(chainstate);
-            if let Ok(mut estimator) = fee_estimator.lock() {
-                for txid in &purge.removed_txids {
-                    estimator.remove_transaction(txid);
-                }
-                estimator.process_block(
-                    u32::try_from(entry.height.max(0)).unwrap_or(0),
-                    purge.mined_entries.as_slice(),
-                    current_estimate,
-                );
-            }
-        }
-        if let Some(zmq) = zmq_publisher() {
-            zmq.notify_block_committed(&hash, entry.height, Some(bytes.as_slice()));
-            if zmq.has_topic(zmq::ZmqTopic::HashTx) || zmq.has_topic(zmq::ZmqTopic::RawTx) {
-                for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
-                    let raw = if zmq.has_topic(zmq::ZmqTopic::RawTx) {
-                        tx.consensus_encode().ok()
-                    } else {
-                        None
-                    };
-                    zmq.notify_tx(txid, raw.as_deref());
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 const MAX_UNSOLICITED_TIP_PUSHES: usize = 4;
@@ -11767,7 +10870,7 @@ fn spawn_connect_batch<S: KeyValueStore + IbdBatchControl + 'static>(
     verify_pool: Arc<VerifyPool>,
     connect_metrics: Arc<ConnectMetrics>,
     write_lock: Arc<Mutex<()>>,
-    header_cursor: Arc<Mutex<HeaderCursor>>,
+    recovery: Arc<reorg::Settings>,
     hashes: Vec<fluxd_consensus::Hash256>,
     mut received: HashMap<fluxd_consensus::Hash256, ReceivedBlock>,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
@@ -11784,7 +10887,7 @@ fn spawn_connect_batch<S: KeyValueStore + IbdBatchControl + 'static>(
             verify_pool.as_ref(),
             connect_metrics.as_ref(),
             write_lock.as_ref(),
-            &header_cursor,
+            &recovery,
             &mut pending,
             &mut received,
         )
@@ -12676,9 +11779,8 @@ fn emit_zmq_block_committed(
     }
 }
 
-/// RAII scope guard that enables write-back IBD overlay batching and defers per-block flatfile
-/// `fdatasync` calls across multi-block IBD batches, guaranteeing a durable flatfile+DB flush
-/// and restoration of per-block durability on every exit path (completion, reorg, or error).
+/// Deferred flatfile writes are allowed only inside the lifetime of a buffering
+/// overlay. Once a barrier fails, leave unpublished writes sealed until restart.
 struct IbdBatchGuard<'a, S: KeyValueStore + IbdBatchControl> {
     chainstate: &'a ChainState<S>,
     write_lock: &'a Mutex<()>,
@@ -12693,18 +11795,36 @@ impl<'a, S: KeyValueStore + IbdBatchControl> IbdBatchGuard<'a, S> {
         write_lock: &'a Mutex<()>,
         active: bool,
         flush_threshold: usize,
-    ) -> Self {
-        if active {
-            chainstate.set_flatfile_sync_on_append(false);
-            chainstate.store().enable_ibd_buffering();
-        }
-        Self {
+    ) -> Result<Self, String> {
+        let active = if active {
+            let store = chainstate.store();
+            let _guard = write_lock.lock().map_err(|_| {
+                store.halt_ibd("write lock poisoned on IBD entry");
+                "write lock poisoned on IBD entry".to_string()
+            })?;
+            let buffering = store.enable_ibd_buffering().map_err(|err| {
+                store.halt_ibd(&err.to_string());
+                err.to_string()
+            })?;
+            if buffering {
+                chainstate
+                    .try_set_flatfile_sync_on_append(false)
+                    .map_err(|err| {
+                        store.halt_ibd(&err.to_string());
+                        err.to_string()
+                    })?;
+            }
+            buffering
+        } else {
+            false
+        };
+        Ok(Self {
             chainstate,
             write_lock,
             active,
             flush_threshold,
             deferred_zmq: Vec::new(),
-        }
+        })
     }
 
     fn record_committed_block(
@@ -12755,66 +11875,64 @@ impl<'a, S: KeyValueStore + IbdBatchControl> IbdBatchGuard<'a, S> {
         if self.chainstate.store().ibd_dirty_bytes() < self.flush_threshold {
             return Ok(());
         }
-        {
-            let _guard = self
-                .write_lock
-                .lock()
-                .map_err(|_| "write lock poisoned".to_string())?;
-            self.chainstate.sync().map_err(|err| err.to_string())?;
-        }
-        self.drain_zmq();
-        Ok(())
+        self.flush(false)
     }
 
     fn flush_and_disable(&mut self) -> Result<(), String> {
         if !self.active {
             return Ok(());
         }
-        self.active = false;
-        let result = (|| -> Result<(), String> {
-            let _guard = self
-                .write_lock
-                .lock()
-                .map_err(|_| "write lock poisoned".to_string())?;
-            self.chainstate.sync().map_err(|err| err.to_string())?;
+        self.flush(true)?;
+        trim_process_memory();
+        Ok(())
+    }
+
+    fn flush(&mut self, finish: bool) -> Result<(), String> {
+        if let Err(err) = self.sync_locked(finish) {
+            // Drop must never retry an uncertain sync, including a failed
+            // threshold flush. A panic during sync still takes the abort path.
+            self.active = false;
+            self.chainstate.store().halt_ibd(&err);
+            self.deferred_zmq.clear();
+            return Err(format!("IBD durability failure: {err}"));
+        }
+        self.active = !finish;
+        self.drain_zmq();
+        Ok(())
+    }
+
+    fn sync_locked(&self, finish: bool) -> Result<(), String> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "write lock poisoned during IBD sync".to_string())?;
+        if finish {
+            // Restore synchronous appends before allowing any pass-through
+            // writes. Block preparation can append outside the writer lock.
+            self.chainstate
+                .try_set_flatfile_sync_on_append(true)
+                .map_err(|err| err.to_string())?;
+        }
+        self.chainstate.sync().map_err(|err| err.to_string())?;
+        if finish {
             self.chainstate
                 .store()
-                .disable_and_flush_ibd_buffer()
+                .disable_clean_ibd_buffer()
                 .map_err(|err| err.to_string())?;
-            Ok(())
-        })();
-        self.chainstate.set_flatfile_sync_on_append(true);
-        trim_process_memory();
-        if result.is_ok() {
-            self.drain_zmq();
-        } else {
-            self.deferred_zmq.clear();
         }
-        result
+        Ok(())
     }
 }
 
 impl<S: KeyValueStore + IbdBatchControl> Drop for IbdBatchGuard<'_, S> {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            let flushed_ok = if let Ok(_guard) = self.write_lock.lock() {
-                let sync_ok = self.chainstate.sync().is_ok();
-                let disable_ok = self
-                    .chainstate
-                    .store()
-                    .disable_and_flush_ibd_buffer()
-                    .is_ok();
-                sync_ok && disable_ok
-            } else {
-                false
-            };
-            self.chainstate.set_flatfile_sync_on_append(true);
-            if flushed_ok {
-                self.drain_zmq();
-            } else {
-                self.deferred_zmq.clear();
-            }
+        if !self.active {
+            return;
+        }
+        if thread::panicking() {
+            self.chainstate.store().halt_ibd("panic during IBD batch");
+        } else if let Err(err) = self.flush_and_disable() {
+            log_error!("Failed to close IBD batch on early return: {err}");
         }
     }
 }
@@ -12831,7 +11949,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
     verify_pool: &VerifyPool,
     connect_metrics: &ConnectMetrics,
     write_lock: &Mutex<()>,
-    _header_cursor: &Arc<Mutex<HeaderCursor>>,
+    recovery: &reorg::Settings,
     pending: &mut VecDeque<fluxd_consensus::Hash256>,
     received: &mut HashMap<fluxd_consensus::Hash256, ReceivedBlock>,
 ) -> Result<(), String> {
@@ -12839,6 +11957,26 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         return Ok(());
     }
 
+    let reject = |hash: &Hash256| {
+        let _writer = write_lock
+            .lock()
+            .map_err(|_| "write lock poisoned".to_string())?;
+        chainstate
+            .reject_indexed_block(hash)
+            .map_err(|err| err.to_string())
+    };
+    let recover = |hash, bytes: &[u8]| {
+        reorg::Activation {
+            chainstate,
+            write_lock,
+            mempool,
+            fee_estimator,
+            params,
+            flags,
+            policy: &recovery.policy,
+        }
+        .stage_and_run(hash, bytes, &|| recovery.cancelled())
+    };
     let (event_tx, event_rx) = unbounded::<PipelineEvent>();
 
     let mut pre_flags = flags.clone();
@@ -12847,30 +11985,36 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
     pre_flags.check_shielded = false;
     pre_flags.metrics = flags.metrics.clone();
     let pre_flags = Arc::new(pre_flags);
-    let shielded_enabled = flags.check_shielded && flags.shielded_params.is_some();
+    // Prevalidation delegates shielded work to the dedicated pool. Never allow
+    // missing verifying keys to turn that delegation into an unchecked success.
+    if flags.check_shielded && flags.shielded_params.is_none() {
+        return Err("shielded verification requires loaded parameters".into());
+    }
+    let shielded_enabled = flags.check_shielded;
     let shielded_params = flags.shielded_params.clone();
     let validation_metrics = flags.metrics.clone();
     let consensus = Arc::new(params.consensus.clone());
 
-    let mut batch_blocks: Vec<(Hash256, i32, ReceivedBlock)> = Vec::with_capacity(received.len());
+    let mut batch_blocks: Vec<(Hash256, i32, ReceivedBlock, bool)> =
+        Vec::with_capacity(received.len());
     for hash in pending.iter().copied() {
         let Some(received_block) = received.remove(&hash) else {
             break;
         };
-        let height = match chainstate
+        let (height, compact_pow) = match chainstate
             .header_entry(&hash)
             .map_err(|err| err.to_string())?
         {
-            Some(entry) => entry.height,
+            Some(entry) => (entry.height, entry.height > 0 && entry.is_compact_header()),
             None => {
                 if hash == params.consensus.hash_genesis_block {
-                    0
+                    (0, false)
                 } else {
                     return Err("missing header entry for block".to_string());
                 }
             }
         };
-        batch_blocks.push((hash, height, received_block));
+        batch_blocks.push((hash, height, received_block, compact_pow));
     }
     received.clear();
 
@@ -12883,31 +12027,26 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
             .windows(2)
             .all(|pair| pair[1].2.prev_block == pair[0].0)
         && {
-            let (tail_hash, tail_height, _) = batch_blocks.last().expect("non-empty batch");
+            let (tail_hash, tail_height, _, _) = batch_blocks.last().expect("non-empty batch");
             chainstate
                 .is_checkpoint_ancestor(tail_hash, *tail_height, &params.consensus)
                 .unwrap_or(false)
         };
 
+    let tx_schedule = verify_settings.tx_schedule(batch_blocks.len());
     let mut received_heights = HashMap::with_capacity(batch_blocks.len());
-    for (hash, height, received_block) in batch_blocks {
-        let skip_expensive_checks = if batch_all_checkpoint_ancestors {
-            true
-        } else {
-            flags.assume_valid_checkpoints
-                && chainstate
-                    .is_checkpoint_ancestor(&hash, height, &params.consensus)
-                    .unwrap_or(false)
-        };
+    for (hash, height, received_block, compact_pow) in batch_blocks {
         let bytes = Arc::new(received_block.bytes);
         let job = VerifyJob {
+            tx_schedule,
+            compact_pow,
             hash,
             height,
             bytes,
             pre_flags: Arc::clone(&pre_flags),
             consensus: Arc::clone(&consensus),
             benchmarking_public_keys: params.fluxnode.benchmarking_public_keys,
-            shielded_enabled: shielded_enabled && !skip_expensive_checks,
+            shielded_enabled,
             shielded_params: shielded_params.clone(),
             validation_metrics: validation_metrics.clone(),
             event_tx: event_tx.clone(),
@@ -12924,7 +12063,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         write_lock,
         use_ibd_batching,
         verify_settings.ibd_batch_bytes,
-    );
+    )?;
 
     let mut pending_verify = received_heights.len();
     let mut pending_shielded = 0usize;
@@ -12942,22 +12081,30 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
         connect_flags.assume_valid_checkpoints = false;
     }
 
+    let mut connections = chainstate.pending_blocks(params);
     while let Some(hash) = pending.front().copied() {
         if let Some(verified_block) = verified.remove(&hash) {
+            if chainstate
+                .reorg_fallback()
+                .map_err(|err| err.to_string())?
+                .is_some()
+            {
+                ibd_guard.flush_and_disable()?;
+                recover(hash, verified_block.bytes.as_slice())?;
+                return Ok(());
+            }
             let verify_start = Instant::now();
-            let batch = match chainstate.connect_block_with_preverified(
+            let prepared = match connections.prepare_preverified(
                 verified_block.block.as_ref(),
                 verified_block.height,
-                params,
                 &connect_flags,
-                true,
-                Some(verified_block.txids.as_slice()),
-                Some(&verified_block.preverified_fluxnode_sigs),
-                Some(connect_metrics),
-                Some(verified_block.bytes.as_slice()),
-                None,
+                verified_block.txids.as_slice(),
+                &verified_block.preverified_fluxnode_sigs,
+                verified_block.checked_solution.as_ref(),
+                connect_metrics,
+                verified_block.bytes.as_slice(),
             ) {
-                Ok(batch) => batch,
+                Ok(prepared) => prepared,
                 Err(fluxd_chainstate::state::ChainStateError::InvalidHeader(
                     "block does not extend best block tip",
                 ))
@@ -12966,56 +12113,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                 )) => {
                     // Flush any buffered IBD blocks cleanly before handling a competing fork.
                     ibd_guard.flush_and_disable()?;
-                    // Buffer pre-validated competing-fork block so reorg_to_best_header only
-                    // disconnects once enough competing blocks exist to beat active chainwork.
-                    {
-                        let _guard = write_lock
-                            .lock()
-                            .map_err(|_| "write lock poisoned".to_string())?;
-                        let mut store_batch = WriteBatch::new();
-                        chainstate.store_unconnected_block_bytes(
-                            &mut store_batch,
-                            &hash,
-                            verified_block.bytes.as_slice(),
-                        );
-                        chainstate
-                            .commit_batch(store_batch)
-                            .map_err(|err| err.to_string())?;
-                    }
-                    let available: HashSet<Hash256> = verified.keys().copied().collect();
-                    let pre_reorg_tip = chainstate.best_block().map_err(|err| err.to_string())?;
-                    if let Some((ancestor_hash, ancestor_height)) =
-                        reorg_to_best_header_with_available_info(
-                            chainstate,
-                            write_lock,
-                            &params.consensus,
-                            &available,
-                        )?
-                    {
-                        connect_stored_unconnected_blocks(
-                            chainstate,
-                            write_lock,
-                            mempool,
-                            fee_estimator,
-                            params,
-                            flags,
-                        )?;
-                        if let (Some(old_tip), Ok(Some(new_tip))) =
-                            (pre_reorg_tip, chainstate.best_block())
-                        {
-                            if new_tip.hash != old_tip.hash {
-                                if let Some(zmq) = zmq_publisher() {
-                                    zmq.notify_chain_reorg(
-                                        &old_tip.hash,
-                                        old_tip.height,
-                                        &new_tip.hash,
-                                        new_tip.height,
-                                        &ancestor_hash,
-                                        ancestor_height,
-                                    );
-                                }
-                            }
-                        }
+                    if recover(hash, verified_block.bytes.as_slice())?.disconnected {
                         return Ok(());
                     }
                     pending.pop_front();
@@ -13029,15 +12127,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     }
                     let non_poisoning = !failure_class.is_poisoning();
                     if failure_class == BlockFailureClass::ConsensusInvalid {
-                        if let Ok(_guard) = write_lock.lock() {
-                            let mut fail_batch = WriteBatch::new();
-                            if chainstate
-                                .mark_header_failed(&mut fail_batch, &hash)
-                                .is_ok()
-                            {
-                                let _ = chainstate.commit_batch(fail_batch);
-                            }
-                        }
+                        reject(&hash)?;
                     }
                     log_warn!(
                         "rejecting peer invalid block at height {} ({}, non_poisoning={}): {}",
@@ -13057,71 +12147,48 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
             metrics.record_verify(1, verify_start.elapsed());
 
             let commit_start = Instant::now();
-            let should_reorg = {
+            let purge = {
                 let _guard = write_lock
                     .lock()
                     .map_err(|_| "write lock poisoned".to_string())?;
-                let tip = chainstate.best_block().map_err(|err| err.to_string())?;
-                if let Some(tip) = tip {
-                    if tip.hash == hash {
-                        false
-                    } else if tip.hash != verified_block.block.header.prev_block {
-                        true
-                    } else {
-                        chainstate
-                            .commit_batch(batch)
-                            .map_err(|err| err.to_string())?;
-                        false
+                match chainstate.best_block().map_err(|err| err.to_string())? {
+                    // Another writer already took responsibility for this block.
+                    // Never repeat announcements or publish a provisional tip.
+                    Some(tip) if tip.hash == hash => {
+                        pending.pop_front();
+                        continue;
                     }
-                } else {
-                    true
+                    Some(tip)
+                        if tip.hash == verified_block.block.header.prev_block
+                            && chainstate
+                                .reorg_fallback()
+                                .map_err(|err| err.to_string())?
+                                .is_none() =>
+                    {
+                        prepared.commit().map_err(|err| err.to_string())?;
+                        metrics.record_commit(1, commit_start.elapsed());
+                        // Finish the purge before a competing writer can disconnect
+                        // and replay this block. Reuse the existing writer guard.
+                        Some(purge_mempool_for_connected_block(
+                            mempool,
+                            verified_block.height,
+                            verified_block.block.as_ref(),
+                            verified_block.txids.as_slice(),
+                        )?)
+                    }
+                    _ => None,
                 }
             };
-            if should_reorg {
+            let Some(purge) = purge else {
                 ibd_guard.flush_and_disable()?;
                 log_warn!(
                     "block commit tip moved at height {} ({}); attempting reorg",
                     verified_block.height,
                     hash256_to_hex(&hash)
                 );
-                let pre_reorg_tip = chainstate.best_block().map_err(|err| err.to_string())?;
-                if let Some((ancestor_hash, ancestor_height)) =
-                    reorg_to_best_header_info(chainstate, write_lock, &params.consensus)?
-                {
-                    connect_stored_unconnected_blocks(
-                        chainstate,
-                        write_lock,
-                        mempool,
-                        fee_estimator,
-                        params,
-                        flags,
-                    )?;
-                    if let (Some(old_tip), Ok(Some(new_tip))) =
-                        (pre_reorg_tip, chainstate.best_block())
-                    {
-                        if new_tip.hash != old_tip.hash {
-                            if let Some(zmq) = zmq_publisher() {
-                                zmq.notify_chain_reorg(
-                                    &old_tip.hash,
-                                    old_tip.height,
-                                    &new_tip.hash,
-                                    new_tip.height,
-                                    &ancestor_hash,
-                                    ancestor_height,
-                                );
-                            }
-                        }
-                    }
-                }
+                recover(hash, verified_block.bytes.as_slice())?;
                 return Ok(());
-            }
-            metrics.record_commit(1, commit_start.elapsed());
-            let purge = purge_mempool_for_connected_block(
-                mempool,
-                verified_block.height,
-                verified_block.block.as_ref(),
-                verified_block.txids.as_slice(),
-            )?;
+            };
             if !purge.removed_txids.is_empty() || !purge.mined_entries.is_empty() {
                 let current_estimate = current_fee_estimate(chainstate);
                 if let Ok(mut estimator) = fee_estimator.lock() {
@@ -13144,15 +12211,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
             );
             ibd_guard.maybe_flush_threshold()?;
             notify_new_block();
-            let header_height = chainstate
-                .best_header()
-                .ok()
-                .flatten()
-                .map(|h| h.height)
-                .unwrap_or(verified_block.height);
-            if header_height.saturating_sub(verified_block.height) <= 2 {
-                announce_new_block(hash);
-            }
+            announce_near_tip(chainstate, hash, verified_block.height);
 
             pending.pop_front();
             continue;
@@ -13195,15 +12254,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     }
                     let non_poisoning = !failure_class.is_poisoning();
                     if failure_class == BlockFailureClass::ConsensusInvalid {
-                        if let Ok(_guard) = write_lock.lock() {
-                            let mut fail_batch = WriteBatch::new();
-                            if chainstate
-                                .mark_header_failed(&mut fail_batch, &result.hash)
-                                .is_ok()
-                            {
-                                let _ = chainstate.commit_batch(fail_batch);
-                            }
-                        }
+                        reject(&result.hash)?;
                     }
                     log_warn!(
                         "rejecting peer invalid block during pre-validation at height {} ({}, non_poisoning={}): {}",
@@ -13233,6 +12284,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     bytes: result.bytes,
                     txids: result.txids,
                     preverified_fluxnode_sigs: result.preverified_fluxnode_sigs,
+                    checked_solution: result.checked_solution,
                 };
                 if result.needs_shielded {
                     if shielded_ready.remove(&result.hash) {
@@ -13252,15 +12304,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                         return Err(error);
                     }
                     if failure_class == BlockFailureClass::ConsensusInvalid {
-                        if let Ok(_guard) = write_lock.lock() {
-                            let mut fail_batch = WriteBatch::new();
-                            if chainstate
-                                .mark_header_failed(&mut fail_batch, &result.hash)
-                                .is_ok()
-                            {
-                                let _ = chainstate.commit_batch(fail_batch);
-                            }
-                        }
+                        reject(&result.hash)?;
                     }
                     log_warn!(
                         "rejecting peer invalid block (shielded verification failed for {}): {}",
@@ -13433,14 +12477,45 @@ fn path_owned_by_current_uid(_path: &Path) -> bool {
     true
 }
 
+// Avoid mutating process-wide environment variables during parallel unit tests.
+// Resolve both the pointer and the fallback data directory inside the same private root.
+#[cfg(test)]
+fn test_config_root() -> PathBuf {
+    thread_local! {
+        static ROOT: tempfile::TempDir = tempfile::tempdir().expect("temporary config root");
+    }
+    ROOT.with(|dir| dir.path().to_owned())
+}
+
+#[cfg(test)]
+fn config_home() -> Option<std::ffi::OsString> {
+    Some(test_config_root().into_os_string())
+}
+
+#[cfg(not(test))]
+fn config_home() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+}
+
+#[cfg(test)]
+fn xdg_config_home() -> Option<std::ffi::OsString> {
+    Some(test_config_root().join(".config").into_os_string())
+}
+
+#[cfg(not(test))]
+fn xdg_config_home() -> Option<std::ffi::OsString> {
+    std::env::var_os("XDG_CONFIG_HOME")
+}
+
+#[cfg(feature = "operator")]
 pub(crate) fn user_datadir_pointer_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+    if let Some(xdg) = xdg_config_home() {
         let xdg_path = PathBuf::from(&xdg);
         if !xdg.is_empty() && xdg_path.is_absolute() {
             return Some(xdg_path.join("fluxd-rust").join(DATADIR_POINTER_FILE_NAME));
         }
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    if let Some(home) = config_home() {
         if !home.is_empty() {
             return Some(
                 PathBuf::from(home)
@@ -13455,13 +12530,13 @@ pub(crate) fn user_datadir_pointer_path() -> Option<PathBuf> {
 
 fn default_datadir_pointer_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+    if let Some(xdg) = xdg_config_home() {
         let xdg_path = PathBuf::from(&xdg);
         if !xdg.is_empty() && xdg_path.is_absolute() {
             candidates.push(xdg_path.join("fluxd-rust").join(DATADIR_POINTER_FILE_NAME));
         }
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    if let Some(home) = config_home() {
         if !home.is_empty() {
             let home_path = PathBuf::from(home);
             candidates.push(
@@ -13533,10 +12608,10 @@ pub(crate) fn resolve_default_data_dir() -> PathBuf {
         }
     }
 
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    if let Some(home) = config_home() {
         if !home.is_empty() {
             let home_dir = PathBuf::from(home).join(".fluxd-rust");
-            if home_dir.exists() {
+            if cfg!(test) || home_dir.exists() {
                 return home_dir;
             }
             if let Some(root) = project_root_from_exe() {
@@ -13617,6 +12692,7 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
         };
         match key_lower.as_str() {
             "datadir" | "data-dir" => push_kv("--data-dir"),
+            "mineraddress" | "miner-address" => push_kv("--miner-address"),
             "conf" => push_kv("--conf"),
             "daemon" | "background" => {
                 if parse_cli_bool(arg, opt_val)? {
@@ -13782,6 +12858,11 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
                     out.push("--no-blockfilterindex".to_string());
                 }
             }
+            "reindex-timestampindex" => {
+                if parse_cli_bool(arg, opt_val)? {
+                    out.push("--reindex-timestampindex".to_string());
+                }
+            }
             "reindex-blockfilterindex" => {
                 if parse_cli_bool(arg, opt_val)? {
                     out.push("--reindex-blockfilterindex".to_string());
@@ -13851,8 +12932,15 @@ fn normalize_cli_args(raw: &[String]) -> Result<Vec<String>, String> {
             "watchconfirmwarnblocks" | "watch-confirm-warn-blocks" => {
                 push_kv("--watch-confirm-warn-blocks")
             }
+            // An operator build already starts RPC. A validator must report
+            // that it cannot honor an explicit request to start the server.
+            "server" => {
+                if parse_cli_bool(arg, opt_val)? && !cfg!(feature = "operator") {
+                    out.push("--server".to_string());
+                }
+            }
             // C++ `fluxd` compatibility no-op flags accepted in systemd / FluxOS scripts.
-            "server" | "printtoconsole" | "shrinkdebugfile" => {
+            "printtoconsole" | "shrinkdebugfile" => {
                 let _ = parse_cli_bool(arg, opt_val)?;
             }
             _ => {
@@ -13877,12 +12965,14 @@ where
     I: IntoIterator<Item = String>,
 {
     let raw_vec: Vec<String> = raw_args.into_iter().collect();
+    #[cfg(feature = "operator")]
     if raw_vec.first().map(String::as_str) == Some("cold") {
         if let Some(simple_cmd) = cli::try_parse_simple_command(&raw_vec)? {
             return Ok(CliAction::Simple(simple_cmd));
         }
     }
     let normalized_args = normalize_cli_args(&raw_vec)?;
+    #[cfg(feature = "operator")]
     if let Some(simple_cmd) = cli::try_parse_simple_command(&normalized_args)? {
         return Ok(CliAction::Simple(simple_cmd));
     }
@@ -13896,14 +12986,18 @@ where
     let mut params_dir: Option<PathBuf> = None;
     let mut fetch_params = false;
     let mut no_fetch_params = false;
+    #[cfg(feature = "operator")]
     let mut background = false;
+    #[cfg(feature = "operator")]
     let mut daemon_disabled = false;
+    #[cfg(feature = "operator")]
     let mut headless_set = false;
     let mut reindex = false;
     let mut resync = false;
     let mut reindex_txindex = false;
     let mut reindex_spentindex = false;
     let mut reindex_addressindex = false;
+    let mut reindex_timestampindex = false;
     let mut reindex_blockfilterindex = false;
     let mut index_tx = false;
     let mut index_tx_set = false;
@@ -13931,6 +13025,7 @@ where
     let mut debug_fluxnode_payout_height: Option<i32> = None;
     let mut debug_fluxnode_payee_candidates: Option<DebugFluxnodePayeeCandidates> = None;
     let mut check_script = true;
+    let mut regtest_pon = false;
     let mut assume_valid_checkpoints = true;
     let mut assume_valid_set = false;
     let mut log_level = logging::Level::Info;
@@ -14025,9 +13120,15 @@ where
     let mut fee_estimates_persist_interval_set = false;
     let mut status_interval_secs: u64 = 15;
     let mut status_interval_set = false;
-    let mut tui = default_tui && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut tui = cfg!(feature = "operator")
+        && default_tui
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    #[cfg(feature = "operator")]
     let mut tui_explicit = false;
+    #[cfg(feature = "operator")]
     let mut tui_privacy = false;
+    #[cfg(feature = "operator")]
     let mut tui_attach: Option<String> = None;
     let mut dashboard_addr: Option<SocketAddr> = None;
     let mut electrum_addr: Option<SocketAddr> = None;
@@ -14048,8 +13149,7 @@ where
     let mut db_memtable_set = false;
     let mut db_flush_workers_set = false;
     let mut db_compaction_workers_set = false;
-    let mut db_fsync_ms_set = false;
-    let mut db_fsync_ms: Option<u16> = None;
+    let mut db_fsync_ms = FjallOptions::default().fsync_ms;
     let mut utxo_cache_entries: usize = DEFAULT_UTXO_CACHE_ENTRIES;
     let mut utxo_cache_entries_set = false;
     let mut header_verify_workers: usize = 0;
@@ -14069,20 +13169,35 @@ where
     let mut active_fluxnode_enabled_set = false;
     let mut active_fluxnode_arcane_set = false;
     let mut active_fluxnode_pon_minter_set = false;
+    #[cfg(feature = "operator")]
     let mut ssp_relay_url = ssp::DEFAULT_SSP_RELAY_URL.to_string();
+    #[cfg(feature = "operator")]
     let mut ssp_relay_url_set = false;
+    #[cfg(feature = "operator")]
     let mut ssp_relay_server: Option<SocketAddr> = None;
+    #[cfg(feature = "operator")]
     let mut ssp_relay_server_set = false;
+    #[cfg(feature = "operator")]
     let mut fusion_api_url = fusion::DEFAULT_FUSION_API_URL.to_string();
+    #[cfg(feature = "operator")]
     let mut fusion_api_url_set = false;
+    #[cfg(feature = "operator")]
     let mut watchtower_targets: Vec<watchtower::WatchTarget> = Vec::new();
+    #[cfg(feature = "operator")]
     let mut watchtower_target_keys: HashSet<String> = HashSet::new();
+    #[cfg(feature = "operator")]
     let mut watchtower_webhook_url: Option<String> = None;
+    #[cfg(feature = "operator")]
     let mut watchtower_webhook_url_set = false;
+    #[cfg(feature = "operator")]
     let mut watchtower_webhook_format = watchtower::WebhookFormat::Auto;
+    #[cfg(feature = "operator")]
     let mut watchtower_webhook_format_set = false;
+    #[cfg(feature = "operator")]
     let mut watchtower_confirm_warn_blocks: u32 = watchtower::DEFAULT_CONFIRM_WARN_BLOCKS;
+    #[cfg(feature = "operator")]
     let mut watchtower_confirm_warn_blocks_set = false;
+    #[cfg(feature = "operator")]
     let normalized_for_forward = normalized_args.clone();
     let mut args = normalized_args.into_iter().peekable();
 
@@ -14107,6 +13222,7 @@ where
                 node_mode_set = true;
                 let _ = args.next();
             }
+            #[cfg(feature = "operator")]
             "tui" => {
                 tui = true;
                 tui_explicit = true;
@@ -14148,6 +13264,9 @@ where
                 };
                 tui = false;
                 match sub.as_str() {
+                    #[cfg(not(feature = "operator"))]
+                    "serve" => return Err(validator::REQUIRES_OPERATOR.into()),
+                    #[cfg(feature = "operator")]
                     "serve" => snapshot_action = Some(SnapshotAction::Serve),
                     "export" => snapshot_action = Some(SnapshotAction::Export(file()?)),
                     "import" => snapshot_action = Some(SnapshotAction::Import(file()?)),
@@ -14175,6 +13294,8 @@ where
         }
     }
     while let Some(arg) = args.next() {
+        #[cfg(not(feature = "operator"))]
+        validator::check_option(&arg)?;
         match arg.as_str() {
             "--backend" => {
                 let value = args
@@ -14298,18 +13419,25 @@ where
             "--no-fetch-params" => {
                 no_fetch_params = true;
             }
+            #[cfg(feature = "operator")]
             "-d" | "--daemon" | "--background" => {
                 background = true;
                 daemon_disabled = false;
                 tui = false;
             }
             "--no-daemon" => {
-                background = false;
-                daemon_disabled = true;
+                #[cfg(feature = "operator")]
+                {
+                    background = false;
+                    daemon_disabled = true;
+                }
             }
             "--headless" | "--no-tui" => {
                 tui = false;
-                headless_set = true;
+                #[cfg(feature = "operator")]
+                {
+                    headless_set = true;
+                }
             }
             "--testnet" => {
                 network = Network::Testnet;
@@ -14333,6 +13461,9 @@ where
             }
             "--reindex-addressindex" => {
                 reindex_addressindex = true;
+            }
+            "--reindex-timestampindex" => {
+                reindex_timestampindex = true;
             }
             "--reindex-blockfilterindex" => {
                 reindex_blockfilterindex = true;
@@ -14473,6 +13604,7 @@ where
             "--skip-script" => {
                 check_script = false;
             }
+            "--regtest-pon" => regtest_pon = true,
             "--verify-all-scripts" | "--no-assumevalid" => {
                 assume_valid_checkpoints = false;
                 assume_valid_set = true;
@@ -14793,6 +13925,7 @@ where
                 })?;
                 zmq_config.set(zmq::ZmqTopic::FluxnodeStatus, value);
             }
+            #[cfg(feature = "operator")]
             "--ssp-relay" => {
                 let value = args
                     .next()
@@ -14800,6 +13933,7 @@ where
                 ssp_relay_url = value.trim().trim_end_matches('/').to_string();
                 ssp_relay_url_set = true;
             }
+            #[cfg(feature = "operator")]
             "--ssp-relay-server" => {
                 let value = args
                     .next()
@@ -14813,6 +13947,7 @@ where
                 ssp_relay_server = Some(parsed);
                 ssp_relay_server_set = true;
             }
+            #[cfg(feature = "operator")]
             "--fusion-api" => {
                 let value = args
                     .next()
@@ -14823,6 +13958,7 @@ where
                 fusion_api_url = trimmed.to_string();
                 fusion_api_url_set = true;
             }
+            #[cfg(feature = "operator")]
             "--watch-fluxnode" => {
                 let value = args
                     .next()
@@ -14837,6 +13973,7 @@ where
                     watchtower_targets.push(parsed);
                 }
             }
+            #[cfg(feature = "operator")]
             "--watch-webhook" => {
                 let value = args
                     .next()
@@ -14848,6 +13985,7 @@ where
                 watchtower_webhook_url = Some(trimmed.to_string());
                 watchtower_webhook_url_set = true;
             }
+            #[cfg(feature = "operator")]
             "--watch-webhook-format" => {
                 let value = args.next().ok_or_else(|| {
                     format!("missing value for --watch-webhook-format\n{}", usage())
@@ -14856,6 +13994,7 @@ where
                     .map_err(|err| format!("{err}\n{}", usage()))?;
                 watchtower_webhook_format_set = true;
             }
+            #[cfg(feature = "operator")]
             "--watch-confirm-warn-blocks" => {
                 let value = args.next().ok_or_else(|| {
                     format!("missing value for --watch-confirm-warn-blocks\n{}", usage())
@@ -15035,13 +14174,16 @@ where
                     .map_err(|_| format!("invalid status interval '{value}'\n{}", usage()))?;
                 status_interval_set = true;
             }
+            #[cfg(feature = "operator")]
             "--tui" => {
                 tui = true;
                 tui_explicit = true;
             }
+            #[cfg(feature = "operator")]
             "--tui-privacy" => {
                 tui_privacy = true;
             }
+            #[cfg(feature = "operator")]
             "--tui-attach" | "--attach" => {
                 let value = args.next().ok_or_else(|| {
                     format!("missing value for --tui-attach\n{}", cli::short_usage())
@@ -15130,7 +14272,6 @@ where
                 }
                 let ms = ms as u16;
                 db_fsync_ms = if ms == 0 { None } else { Some(ms) };
-                db_fsync_ms_set = true;
             }
             "--utxo-cache-entries" => {
                 let value = args.next().ok_or_else(|| {
@@ -15294,6 +14435,7 @@ where
         }
     }
 
+    #[cfg(feature = "operator")]
     if background {
         let resolved_dir = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
         let forward_args: Vec<String> = normalized_for_forward
@@ -15312,7 +14454,9 @@ where
             forward_args,
         }));
     }
+    #[cfg(feature = "operator")]
     let data_dir_for_attach = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
+    #[cfg(feature = "operator")]
     if let Some(endpoint) = tui_attach {
         let attach_conf = conf_path
             .clone()
@@ -15343,6 +14487,8 @@ where
     let conf_exists = conf_file.exists();
     let mut unsupported_conf_keys: Vec<String> = Vec::new();
     if let Some(conf) = load_flux_conf(&conf_file)? {
+        #[cfg(not(feature = "operator"))]
+        validator::check_file(&conf)?;
         if !network_set {
             if let Some(values) = conf.get("regtest") {
                 if let Some(raw) = values.last() {
@@ -15444,6 +14590,7 @@ where
             }
         }
 
+        #[cfg(feature = "operator")]
         if !ssp_relay_url_set {
             if let Some(raw) = conf.get("ssprelay").and_then(|v| v.last()) {
                 let trimmed = raw.trim().trim_end_matches('/');
@@ -15452,6 +14599,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if !ssp_relay_server_set {
             if let Some(raw) = conf.get("ssprelayserver").and_then(|v| v.last()) {
                 let trimmed = raw.trim();
@@ -15466,6 +14614,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if !fusion_api_url_set {
             if let Some(raw) = conf.get("fusionapi").and_then(|v| v.last()) {
                 let trimmed = raw.trim().trim_end_matches('/');
@@ -15523,6 +14672,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if let Some(values) = conf.get("watchfluxnode") {
             for raw in values {
                 let trimmed = raw.trim();
@@ -15543,6 +14693,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if !watchtower_webhook_url_set {
             if let Some(raw) = conf.get("watchwebhook").and_then(|v| v.last()) {
                 let trimmed = raw.trim();
@@ -15557,6 +14708,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if !watchtower_webhook_format_set {
             if let Some(raw) = conf.get("watchwebhookformat").and_then(|v| v.last()) {
                 let trimmed = raw.trim();
@@ -15571,6 +14723,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if !watchtower_confirm_warn_blocks_set {
             if let Some(raw) = conf.get("watchconfirmwarnblocks").and_then(|v| v.last()) {
                 let trimmed = raw.trim();
@@ -15860,11 +15013,13 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         let is_maintenance_cmd = reindex
             || resync
             || reindex_txindex
             || reindex_spentindex
             || reindex_addressindex
+            || reindex_timestampindex
             || reindex_blockfilterindex
             || db_info
             || db_integrity
@@ -15875,6 +15030,7 @@ where
             || debug_fluxnode_payee_script.is_some()
             || debug_fluxnode_payout_height.is_some()
             || debug_fluxnode_payee_candidates.is_some();
+        #[cfg(feature = "operator")]
         if !headless_set && !daemon_disabled && !tui_explicit && !is_maintenance_cmd {
             if let Some(raw) = conf.get("daemon").and_then(|v| v.last()) {
                 match parse_conf_bool(raw) {
@@ -16447,7 +15603,7 @@ where
         ("--esplora-addr", esplora_addr),
     ] {
         if let Some(addr) = addr_opt {
-            let _ = electrum::validate_tor_service_bind(
+            let _ = fluxd_p2p::service::validate_tor_service_bind(
                 flag,
                 addr,
                 privacy_mode,
@@ -16457,6 +15613,12 @@ where
     }
     let _ =
         zmq::validate_zmq_config_for_privacy(&zmq_config, privacy_mode, allow_non_loopback_in_tor)?;
+    if regtest_pon && network != Network::Regtest {
+        return Err("--regtest-pon requires --regtest".into());
+    }
+    if regtest_pon && snapshot_action.is_some() {
+        return Err("--regtest-pon is for local block replay only and cannot use snapshots".into());
+    }
     if v2_only && !v2_transport {
         return Err(
             "cannot combine --no-v2transport / v2transport=0 with --v2-only / v2only=1".to_string(),
@@ -16528,7 +15690,6 @@ where
                     db_compaction_workers_set,
                     hw_workers.db_compaction_workers
                 );
-                set_default!(db_fsync_ms, db_fsync_ms_set, None);
 
                 set_default!(utxo_cache_entries, utxo_cache_entries_set, 40_000);
                 set_default!(header_verify_workers, header_verify_workers_set, 0);
@@ -16573,7 +15734,6 @@ where
                     db_compaction_workers_set,
                     hw_workers.db_compaction_workers
                 );
-                set_default!(db_fsync_ms, db_fsync_ms_set, None);
 
                 set_default!(utxo_cache_entries, utxo_cache_entries_set, 350_000);
                 set_default!(ibd_batch_mb, ibd_batch_mb_set, 64);
@@ -16717,18 +15877,21 @@ where
         assumeutxo_checkpoints.push(cp);
     }
 
+    #[cfg(feature = "operator")]
     let watchtower_webhook = watchtower_webhook_url.map(|url| watchtower::WebhookConfig {
         url,
         format: watchtower_webhook_format,
     });
 
-    Ok(CliAction::Run(Config {
+    let config = Config {
         backend,
         data_dir,
+        #[cfg(feature = "operator")]
         conf_path: conf_file,
         node_mode,
         profile: active_profile,
         network,
+        regtest_pon,
         params_dir: params_dir.unwrap_or_else(default_params_dir),
         fetch_params,
         no_fetch_params,
@@ -16737,6 +15900,7 @@ where
         reindex_txindex,
         reindex_spentindex,
         reindex_addressindex,
+        reindex_timestampindex,
         reindex_blockfilterindex,
         index_tx,
         index_spent,
@@ -16804,6 +15968,7 @@ where
         fee_estimates_persist_interval_secs,
         status_interval_secs,
         tui,
+        #[cfg(feature = "operator")]
         tui_auto_attach: resolve_tui_auto_attach(
             tui_explicit,
             default_tui,
@@ -16813,6 +15978,7 @@ where
             headless_set,
         ),
         tui_start_in_setup,
+        #[cfg(feature = "operator")]
         tui_privacy,
         dashboard_addr,
         electrum_addr,
@@ -16833,13 +15999,22 @@ where
         ibd_batch_mb,
         zmq: zmq_config,
         active_fluxnode,
+        #[cfg(feature = "operator")]
         watchtower_targets,
+        #[cfg(feature = "operator")]
         watchtower_webhook,
+        #[cfg(feature = "operator")]
         watchtower_confirm_warn_blocks,
+        #[cfg(feature = "operator")]
         ssp_relay_url,
+        #[cfg(feature = "operator")]
         ssp_relay_server,
+        #[cfg(feature = "operator")]
         fusion_api_url,
-    }))
+    };
+    #[cfg(not(feature = "operator"))]
+    validator::check(&config)?;
+    Ok(CliAction::Run(config))
 }
 
 pub(crate) fn load_flux_conf(path: &Path) -> Result<Option<HashMap<String, Vec<String>>>, String> {
@@ -17160,6 +16335,12 @@ fn resolve_header_verify_workers(config: &Config) -> usize {
     compute_hardware_workers(cores, config.profile).header_verify_workers
 }
 
+#[cfg(not(feature = "operator"))]
+fn usage() -> String {
+    validator::HELP.into()
+}
+
+#[cfg(feature = "operator")]
 fn usage() -> String {
     [
         "Usage:",
@@ -17181,6 +16362,7 @@ fn usage() -> String {
         "  snapshot serve           Accept one local authenticated loadtxoutset before first startup",
         "  snapshot import <file> --expected-checksum <sha256> [--background-verify] [--assumeutxo-checkpoint <spec>] [--allow-unverified-snapshot]  Import a snapshot into an empty DB",
         "  snapshot inspect <file>  Inspect snapshot header metadata without modifying DB",
+        wallet::recovery::HELP,
         "",
         "Options:",
         "  --help, -h  Print this help and exit",
@@ -17206,6 +16388,7 @@ fn usage() -> String {
         "  --reindex-txindex  Rebuild txindex from blocks under --data-dir/blocks",
         "  --reindex-spentindex  Rebuild spent index from blocks under --data-dir/blocks",
         "  --reindex-addressindex  Rebuild address index (outpoints + deltas) from blocks under --data-dir/blocks",
+        "  --reindex-timestampindex  Rebuild the logical block timestamp index",
         "  --reindex-blockfilterindex  Rebuild BIP 157/158 compact block filter index from blocks under --data-dir/blocks",
         "  --explorer  Enable all Insight block-explorer indexes (txindex, spentindex, addressindex, timestampindex, blockfilterindex)",
         "  --txindex  Maintain transaction lookup index (off by default, matching C++ fluxd)",
@@ -17223,7 +16406,7 @@ fn usage() -> String {
         "  --debug-fluxnode-payouts  Print expected deterministic fluxnode payouts at a height, then exit",
         "  --debug-fluxnode-payee-candidates  Print ordered deterministic payee candidates for a tier+height, then exit",
         "  --skip-script  Disable script validation (testing only)",
-        "  --verify-all-scripts  Verify scripts/proofs even below checkpoints (disables C++-style assumevalid fast-path)",
+        "  --verify-all-scripts  Verify transparent scripts below checkpoints too (shielded checks stay enabled in both modes)",
         "  --network   Network selection (default: mainnet)",
         "  --miner-address  Default miner address for getblocktemplate when wallet is not available",
         "  --txconfirmtarget  Fee estimation target in blocks when paytxfee is unset (default: 2)",
@@ -17238,10 +16421,10 @@ fn usage() -> String {
         "  --tor-password  Tor ControlPort HASHEDPASSWORD credential (prefer --tor-password-file to avoid argv exposure)",
         "  --tor-cookie  Explicit Tor ControlPort SAFECOOKIE file path",
         "  --allow-non-loopback-in-tor  Permit non-loopback --dashboard-addr/--electrum-addr/--esplora-addr under --tor/--proxy",
-        "  --proxy  Explicit SOCKS5 proxy HOST:PORT for outbound P2P (fail-closed)",
+        "  --proxy  SOCKS5 HOST:PORT for outbound P2P (may negotiate no authentication, use --tor for stream isolation)",
         "  --external-ip  Public IPv4/IPv6 to advertise to clearnet P2P peers",
-        "  --v2transport / --no-v2transport  Enable/disable BIP 324 encrypted P2P transport (default: enabled)",
-        "  --v2-only  Require BIP 324 v2 encrypted transport for all peers (no v1 cleartext fallback)",
+        "  --v2transport / --no-v2transport  Enable/disable Flux v2 encrypted P2P transport (default: enabled)",
+        "  --v2-only  Require Flux v2 encrypted transport for all peers (no v1 cleartext fallback)",
         "  --addnode  Add a manual peer (HOST[:PORT], repeatable)",
         "  --rpc-addr  Bind JSON-RPC server (default: 127.0.0.1:16124 mainnet, 26124 testnet)",
         "  --rpc-user  JSON-RPC basic auth username (required unless cookie exists)",
@@ -17258,6 +16441,7 @@ fn usage() -> String {
         "  --minrelaytxfee  Minimum relay fee-rate in zatoshis/kB (default: 100)",
         "  --limitfreerelay  Rate-limit free transactions to N*1000 bytes/min (default: 500)",
         "  --accept-non-standard  Disable standardness checks (default: off on mainnet/testnet)",
+        "  --regtest-pon  Match C++ v9.1.0 regtest PoN from block 1 (requires a separate fresh regtest data directory)",
         "  --require-standard  Force standardness checks on regtest (default: off)",
         "  --mempool-max-mb  Mempool max size in MiB (0 disables cap, default: 300)",
         "  --mempool-persist-interval  Persist mempool to disk every N seconds (0 disables, default: 60)",
@@ -17272,7 +16456,7 @@ fn usage() -> String {
         "  --db-memtable-mb  Fjall partition memtable size in MiB (default: 64)",
         "  --db-flush-workers  Fjall flush worker threads (default: 2)",
         "  --db-compaction-workers  Fjall compaction worker threads (default: 4)",
-        "  --db-fsync-ms  Fjall async fsync interval in ms (0 disables, optional)",
+        "  --db-fsync-ms  Fjall journal sync interval in ms (default each batch, 0 disables automatic sync)",
         "  --utxo-cache-entries  In-memory UTXO entry cache size (0 disables, default: 200000)",
         "  --header-verify-workers  POW header verification threads (0 = auto)",
         "  --verify-workers  Pre-validation worker threads (0 = auto)",
@@ -17303,6 +16487,10 @@ mod tests {
         for network in [Network::Mainnet, Network::Testnet, Network::Regtest] {
             let params = chain_params(network);
             let block = build_genesis_block(&params).expect("genesis block");
+            assert_eq!(
+                block.transactions[0].txid().unwrap(),
+                fluxd_chainstate::state::GENESIS_COINBASE_TXID
+            );
             pow_validation::validate_pow_header(&block.header, 0, &params.consensus)
                 .expect("genesis pow validation");
         }
@@ -17315,7 +16503,7 @@ mod tests {
         sha256d(&buf)
     }
 
-    fn merkle_root(txids: &[Hash256]) -> Hash256 {
+    pub(super) fn merkle_root(txids: &[Hash256]) -> Hash256 {
         if txids.is_empty() {
             return [0u8; 32];
         }
@@ -17334,7 +16522,7 @@ mod tests {
         layer[0]
     }
 
-    fn p2pkh_script(pubkey_hash: [u8; 20]) -> Vec<u8> {
+    pub(super) fn p2pkh_script(pubkey_hash: [u8; 20]) -> Vec<u8> {
         let mut script = Vec::with_capacity(25);
         script.extend_from_slice(&[0x76, 0xa9, 0x14]);
         script.extend_from_slice(&pubkey_hash);
@@ -17342,7 +16530,7 @@ mod tests {
         script
     }
 
-    fn build_coinbase_tx(
+    pub(super) fn build_coinbase_tx(
         height: i32,
         params: &ChainParams,
         miner_script_pubkey: Vec<u8>,
@@ -17410,8 +16598,8 @@ mod tests {
         }
     }
 
-    fn connect_regtest_block(
-        chainstate: &ChainState<MemoryStore>,
+    pub(super) fn connect_regtest_block(
+        chainstate: &ChainState<impl KeyValueStore>,
         params: &ChainParams,
         height: i32,
         transactions: Vec<Transaction>,
@@ -17516,13 +16704,35 @@ mod tests {
     }
 
     #[test]
+    fn db_schema_version_v2_upgrade_preserves_existing_data_without_resync() {
+        for mode in [NodeMode::Full, NodeMode::Lite] {
+            let store = Store::memory();
+            set_meta_u32(&store, DB_SCHEMA_VERSION_KEY, 2).unwrap();
+            store
+                .put(fluxd_storage::Column::Utxo, b"key", b"old coin")
+                .unwrap();
+            assert_eq!(ensure_db_schema_version(&store, mode).unwrap(), 2);
+            assert_eq!(meta_u32(&store, DB_SCHEMA_VERSION_KEY).unwrap(), Some(2));
+            upgrade_db_schema(&store).unwrap();
+            assert_eq!(ensure_db_schema_version(&store, mode).unwrap(), 3);
+            assert_eq!(
+                store
+                    .get(fluxd_storage::Column::Utxo, b"key")
+                    .unwrap()
+                    .unwrap(),
+                b"old coin"
+            );
+        }
+    }
+
+    #[test]
     fn db_schema_version_missing_or_v1_on_nonempty_db_requires_rebuild() {
         let store = Store::memory();
         store
             .put(fluxd_storage::Column::HeaderIndex, b"header", b"entry")
             .expect("put header");
         let err = ensure_db_schema_version(&store, NodeMode::Full)
-            .expect_err("unversioned db must fail on v2");
+            .expect_err("unversioned db must fail on v3");
         assert!(err.contains("--reindex"), "got: {err}");
 
         let lite_err = ensure_db_schema_version(&store, NodeMode::Lite)
@@ -17537,7 +16747,7 @@ mod tests {
             )
             .expect("put v1");
         let v1_err = ensure_db_schema_version(&store, NodeMode::Full)
-            .expect_err("schema v1 must fail on v2");
+            .expect_err("schema v1 must fail on v3");
         assert!(v1_err.contains("mismatch"), "got: {v1_err}");
     }
 
@@ -17692,6 +16902,19 @@ mod tests {
         assert_eq!(details_before.address_type, 1);
         assert_eq!(details_before.address_hash, pubkey_hash);
 
+        let tip = chainstate.best_block().unwrap().unwrap();
+        fluxd_chainstate::index_readiness::IndexCoverage::invalidate(
+            chainstate.store(),
+            &tip,
+            &[SecondaryIndex::Spent],
+        )
+        .unwrap();
+        store
+            .delete(
+                fluxd_storage::Column::SpentIndex,
+                fluxd_chainstate::utxo::outpoint_key_bytes(&outpoint).as_bytes(),
+            )
+            .unwrap();
         rebuild_spentindex(&chainstate, &write_lock).expect("rebuild spent index");
 
         let spent_after = chainstate
@@ -17772,25 +16995,35 @@ mod tests {
             .expect("commit fork headers");
 
         // Must NOT disconnect tip_before because fork block bodies are absent.
-        let did_reorg =
-            reorg_to_best_header(&chainstate, &write_lock, &params.consensus).expect("reorg check");
+        let activation = reorg::Activation {
+            chainstate: &chainstate,
+            write_lock: &write_lock,
+            mempool: &Mutex::new(mempool::Mempool::new(0)),
+            fee_estimator: &Mutex::new(fee_estimator::FeeEstimator::new(0)),
+            params: &params,
+            flags: &flags,
+            policy: &mempool::MempoolPolicy::standard(0, false),
+        };
+        let did_reorg = activation.run(&|| false).expect("reorg check").disconnected;
         assert!(!did_reorg);
         let tip_after = chainstate.best_block().expect("best").expect("tip");
         assert_eq!(tip_after.hash, tip_before.hash);
         assert_eq!(tip_after.height, 1);
 
-        // Once competing block bodies exist in UnconnectedBlock, reorg unwinds cleanly.
+        // An unreadable competing body must leave the original valid tip active.
         let mut ubatch = WriteBatch::new();
         chainstate.store_unconnected_block_bytes(&mut ubatch, &fork1.hash(), &[1u8]);
         chainstate.store_unconnected_block_bytes(&mut ubatch, &fork2.hash(), &[2u8]);
         chainstate.commit_batch(ubatch).expect("commit unconnected");
 
-        let did_reorg = reorg_to_best_header(&chainstate, &write_lock, &params.consensus)
-            .expect("reorg with data");
+        let did_reorg = activation
+            .run(&|| false)
+            .expect("reorg with data")
+            .disconnected;
         assert!(did_reorg);
         let tip_rewound = chainstate.best_block().expect("best").expect("tip");
-        assert_eq!(tip_rewound.hash, genesis_hash);
-        assert_eq!(tip_rewound.height, 0);
+        assert_eq!(tip_rewound.hash, tip_before.hash);
+        assert_eq!(tip_rewound.height, tip_before.height);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
@@ -17918,6 +17151,369 @@ mod tests {
         assert!(!path.exists(), "anchors.dat must be removed after loading");
     }
 
+    #[cfg(unix)]
+    mod durability {
+        use super::*;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+
+        fn open(dir: &Path, store: Store) -> (Arc<ChainState<Store>>, watch::Receiver<bool>) {
+            let files = |prefix| {
+                FlatFileStore::new_with_prefix(dir.join("blocks"), prefix, 512)
+                    .unwrap()
+                    .with_durability(Arc::clone(store.durability()))
+            };
+            let blocks = files("data");
+            let undo = files("undo");
+            // Cover both default inline IBD undo and rollover of undo files.
+            let archive = dir.file_name().is_none_or(|name| name != "standard");
+            let chain = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
+                Arc::new(store),
+                blocks,
+                undo,
+                128,
+                ChainStateOptions {
+                    prune_undo: !archive,
+                    ..ChainStateOptions::standard()
+                },
+            ));
+            let (shutdown, rx) = watch::channel(false);
+            configure_durability(&chain, shutdown);
+            (chain, rx)
+        }
+
+        #[test]
+        fn early_return_restores_tip_sync_but_unwinding_aborts_the_batch() {
+            for unwind in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (chain, shutdown) = open(dir.path(), Store::memory());
+                let lock = Mutex::new(());
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = IbdBatchGuard::enter(&chain, &lock, true, 1).unwrap();
+                    chain
+                        .store()
+                        .put(fluxd_storage::Column::Meta, b"tip", b"test")
+                        .unwrap();
+                    if unwind {
+                        panic!("injected panic during IBD");
+                    }
+                }));
+                assert_eq!(result.is_err(), unwind);
+                assert_eq!(*shutdown.borrow(), unwind);
+                assert_eq!(chain.flatfile_sync_on_append(), !unwind);
+                let metrics = chain.store().ibd_overlay_metrics();
+                assert_eq!(metrics.active, unwind);
+                assert_eq!(metrics.flush_count, u64::from(!unwind));
+                assert_eq!(sync_on_shutdown(chain.as_ref(), &lock).is_err(), unwind);
+            }
+        }
+
+        #[test]
+        fn failed_file_sync_stops_threshold_drop_finish_and_shutdown() {
+            for exit in ["threshold", "drop", "finish", "shutdown"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (chain, shutdown) = open(dir.path(), Store::memory());
+                let lock = Mutex::new(());
+                let mut guard = IbdBatchGuard::enter(&chain, &lock, true, 1).unwrap();
+                let params = chain_params(Network::Regtest);
+                ensure_genesis(&chain, &params, &ValidationFlags::default(), None, &lock).unwrap();
+                assert!(chain.store().ibd_dirty_bytes() > 0);
+                let hash = params.consensus.hash_genesis_block;
+                assert!(chain.header_entry(&hash).unwrap().is_some());
+                chain.utxo_stats().unwrap().unwrap();
+                chain.value_pools().unwrap().unwrap();
+                chain.sapling_root().unwrap();
+                // The fd remains writable but the directory barrier must fail.
+                let blocks = dir.path().join("blocks");
+                let moved = dir.path().join("moved");
+                fs::rename(&blocks, &moved).unwrap();
+                match exit {
+                    "threshold" => assert!(guard.maybe_flush_threshold().is_err()),
+                    "finish" => assert!(guard.flush_and_disable().is_err()),
+                    "shutdown" => assert!(sync_on_shutdown(chain.as_ref(), &lock).is_err()),
+                    _ => {}
+                }
+                drop(guard);
+                assert!(*shutdown.borrow(), "{exit}");
+                assert!(chain.header_entry(&hash).is_err());
+                assert!(chain.utxo_stats().is_err());
+                assert!(chain.value_pools().is_err());
+                assert!(chain.sapling_root().is_err());
+                fs::rename(moved, blocks).unwrap();
+                assert!(sync_on_shutdown(chain.as_ref(), &lock).is_err());
+                assert!(chain.store().sync().is_err());
+                let Store::Memory(overlay) = chain.store() else {
+                    unreachable!()
+                };
+                assert!(overlay.is_buffering());
+                assert_eq!(overlay.metrics().flush_count, 0);
+                assert!(!overlay
+                    .inner()
+                    .has_prefix(fluxd_storage::Column::BlockIndex, &[])
+                    .unwrap());
+            }
+        }
+
+        fn reopen(dir: &Path) -> Arc<ChainState<Store>> {
+            let db = FjallStore::open(dir.join("db")).unwrap();
+            open(dir, Store::fjall(db)).0
+        }
+
+        #[test]
+        fn quiet_tip_never_publishes_an_unfinished_or_failed_shutdown_batch() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("db");
+            let (chain, shutdown) = open(dir.path(), Store::fjall(FjallStore::open(&db).unwrap()));
+            let lock = Mutex::new(());
+            let guard = IbdBatchGuard::enter(&chain, &lock, true, 1).unwrap();
+            let params = chain_params(Network::Regtest);
+            ensure_genesis(&chain, &params, &ValidationFlags::default(), None, &lock).unwrap();
+            let Store::Fjall(store) = chain.store() else {
+                unreachable!()
+            };
+            assert!(store.has_dirty());
+            assert_eq!(chain.store().trim_idle_memtables().unwrap(), 0);
+            assert!(store.has_dirty());
+
+            let blocks = dir.path().join("blocks");
+            let moved = dir.path().join("moved");
+            fs::rename(&blocks, &moved).unwrap();
+            assert!(sync_on_shutdown(chain.as_ref(), &lock).is_err());
+            fs::rename(moved, blocks).unwrap();
+            assert!(*shutdown.borrow());
+            assert!(chain.store().trim_idle_memtables().is_err());
+            drop(guard);
+            drop(chain);
+            let reopened = FjallStore::open(db).unwrap();
+            assert!(!reopened
+                .has_prefix(fluxd_storage::Column::BlockIndex, &[])
+                .unwrap());
+        }
+
+        fn append(chain: &ChainState<Store>, params: &ChainParams, height: i32) {
+            let coinbase = build_coinbase_tx(height, params, Vec::new());
+            connect_regtest_block(chain, params, height, vec![coinbase]);
+        }
+
+        #[test]
+        fn sigkill_restart_at_tip_and_during_ibd() {
+            const CHILD: &str = "FLUXD_DURABILITY_CHILD";
+            let lock = Mutex::new(());
+            let params = chain_params(Network::Regtest);
+            if let Some(scratch_name) = std::env::var_os(CHILD) {
+                // The parent starts this test binary in its own fresh scratch
+                // directory. Never open a pre-existing node or an argument path.
+                let cwd = std::env::current_dir().unwrap();
+                assert_eq!(cwd.file_name().unwrap(), scratch_name);
+                assert_eq!(
+                    cwd.parent().unwrap(),
+                    std::env::temp_dir().canonicalize().unwrap()
+                );
+                let mode = fs::read_to_string("crash-point").unwrap();
+                assert!(matches!(mode.as_str(), "tip" | "ibd" | "standard"));
+                let dir = Path::new(if mode == "standard" {
+                    "standard"
+                } else {
+                    "node"
+                });
+                fs::create_dir(dir).unwrap();
+                let chain = reopen(dir);
+                ensure_genesis(&chain, &params, &ValidationFlags::default(), None, &lock).unwrap();
+                let mut guard = IbdBatchGuard::enter(&chain, &lock, true, 1).unwrap();
+                let last = if mode == "standard" { 60 } else { 12 };
+                for height in 1..=last {
+                    append(&chain, &params, height);
+                    if height == last - 6 {
+                        guard.maybe_flush_threshold().unwrap();
+                    }
+                }
+                assert_eq!(chain.store().ibd_overlay_metrics().flush_count, 1);
+                if mode == "tip" {
+                    guard.flush_and_disable().unwrap();
+                    append(&chain, &params, 13);
+                } else {
+                    assert!(chain.store().ibd_dirty_bytes() > 0);
+                }
+                File::create_new("ready").unwrap();
+                // EOF also releases the child if the parent unexpectedly exits.
+                std::io::stdin().read_line(&mut String::new()).unwrap();
+                panic!("parent closed pipe without killing child");
+            }
+
+            for (mode, expected) in [("ibd", 6), ("tip", 13), ("standard", 54)] {
+                let scratch = tempfile::tempdir().unwrap();
+                fs::write(scratch.path().join("crash-point"), mode).unwrap();
+                let mut child = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::durability::sigkill_restart_at_tip_and_during_ibd",
+                    ])
+                    .current_dir(scratch.path())
+                    .env(CHILD, scratch.path().file_name().unwrap())
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let started = Instant::now();
+                let ready = scratch.path().join("ready");
+                while !ready.exists() && started.elapsed() < Duration::from_secs(60) {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        panic!("regtest child exited before crash point: {status}");
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                // Only the owned, unreaped child handle can be signalled.
+                child.kill().unwrap();
+                assert_eq!(child.wait().unwrap().signal(), Some(9));
+                assert!(ready.exists(), "regtest child timed out");
+
+                let dir = scratch.path().join(if mode == "standard" {
+                    "standard"
+                } else {
+                    "node"
+                });
+                let chain = reopen(&dir);
+                let recovered = chain.recover_flatfiles_on_startup().unwrap();
+                if mode == "ibd" {
+                    assert!(recovered.block_files_recovered > 0);
+                    assert!(recovered.undo_files_recovered > 0);
+                }
+                assert_eq!(chain.best_block().unwrap().unwrap().height, expected);
+                assert!(chain.height_hash(expected + 1).unwrap().is_none());
+                for height in 0..=expected {
+                    let hash = chain.height_hash(height).unwrap().unwrap();
+                    let loc = chain.block_location(&hash).unwrap().unwrap();
+                    let block = Block::consensus_decode(&chain.read_block(loc).unwrap()).unwrap();
+                    assert_eq!(block.header.hash(), hash);
+                    if mode == "standard" && height < expected - 40 {
+                        assert!(!chain.has_block_undo(&hash).unwrap());
+                    } else if height > 0 {
+                        assert!(chain
+                            .read_block_undo(&hash, &block.header.prev_block)
+                            .unwrap()
+                            .is_some());
+                    }
+                }
+                append(&chain, &params, expected + 1);
+                sync_on_shutdown(chain.as_ref(), &lock).unwrap();
+                drop(chain);
+                let chain = reopen(&dir);
+                chain.recover_flatfiles_on_startup().unwrap();
+                assert_eq!(chain.best_block().unwrap().unwrap().height, expected + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn durability_defaults_and_explicit_fsync_overrides_apply_to_all_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        for profile in ["auto", "balanced", "fast", "low-ram"] {
+            for (argument, expected) in [(None, Some(0)), (Some("0"), None), (Some("75"), Some(75))]
+            {
+                let mut args = vec![
+                    "start",
+                    "--data-dir",
+                    dir.path().to_str().unwrap(),
+                    "--network",
+                    "regtest",
+                    "--profile",
+                    profile,
+                ];
+                if let Some(ms) = argument {
+                    args.extend(["--db-fsync-ms", ms]);
+                }
+                let action = parse_args_from(args.into_iter().map(String::from), false).unwrap();
+                let CliAction::Run(config) = action else {
+                    panic!("expected node config");
+                };
+                assert_eq!(config.db_fsync_ms, expected, "{profile} {argument:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn verify_pool_splits_only_bulk_batches_across_workers() {
+        let mut settings = VerifySettings {
+            verify_workers: 2,
+            verify_queue: 32,
+            shielded_workers: 1,
+            ibd_batch_bytes: 0,
+        };
+        assert_eq!(settings.tx_schedule(1), TxSchedule::Auto);
+        assert_eq!(
+            settings.tx_schedule(IBD_BATCH_MIN_BLOCKS - 1),
+            TxSchedule::Auto
+        );
+        assert_eq!(
+            settings.tx_schedule(IBD_BATCH_MIN_BLOCKS),
+            TxSchedule::Sequential
+        );
+        settings.verify_workers = 1;
+        assert_eq!(settings.tx_schedule(IBD_BATCH_MIN_BLOCKS), TxSchedule::Auto);
+    }
+
+    #[test]
+    fn verify_pool_preserves_tx_order_merkle_precedence_and_sigop_limit() {
+        let params = chain_params(Network::Regtest);
+        let mut block = build_genesis_block(&params).unwrap();
+        for index in 1..=16 {
+            let mut tx = block.transactions[0].clone();
+            tx.vin[0].prevout = OutPoint {
+                hash: [1; 32],
+                index,
+            };
+            tx.vin[0].script_sig.clear();
+            block.transactions.push(tx);
+        }
+        let commit = |block: &mut Block| {
+            let ids: Vec<_> = block
+                .transactions
+                .iter()
+                .map(|tx| tx.txid().unwrap())
+                .collect();
+            block.header.merkle_root = merkle_root(&ids);
+            ids
+        };
+        let check = |block: &Block, schedule| {
+            validate_block_with_schedule(
+                block,
+                1,
+                &params.consensus,
+                &ValidationFlags::default(),
+                None,
+                schedule,
+            )
+        };
+        let expected = commit(&mut block);
+        for schedule in [TxSchedule::Auto, TxSchedule::Sequential] {
+            assert_eq!(check(&block, schedule).unwrap(), expected);
+        }
+
+        block.transactions[16].vout[0].script_pubkey =
+            vec![0xac; fluxd_consensus::constants::MAX_BLOCK_SIGOPS as usize + 1];
+        commit(&mut block);
+        for schedule in [TxSchedule::Auto, TxSchedule::Sequential] {
+            assert!(matches!(
+                check(&block, schedule),
+                Err(ValidationError::InvalidBlock("block sigops limit exceeded"))
+            ));
+        }
+
+        block.transactions[1].lock_time = 2;
+        block.transactions[1].vin[0].sequence = 0;
+        block.transactions[2].vout[0].value = -1;
+        assert!(matches!(
+            check(&block, TxSchedule::Sequential),
+            Err(ValidationError::MerkleMismatch)
+        ));
+        commit(&mut block);
+        assert!(matches!(
+            check(&block, TxSchedule::Sequential),
+            Err(ValidationError::InvalidTransaction(
+                "transaction is not final"
+            ))
+        ));
+    }
+
     #[test]
     fn connect_pending_batches_ibd_writes_via_overlay_and_restores_sync() {
         let nanos = SystemTime::now()
@@ -18019,7 +17615,38 @@ mod tests {
         let metrics = SyncMetrics::default();
         let connect_metrics = ConnectMetrics::default();
         let write_lock = Mutex::new(());
-        let header_cursor = Arc::new(Mutex::new(HeaderCursor::default()));
+        let (_stop, shutdown) = watch::channel(false);
+        let recovery = reorg::Settings {
+            policy: Arc::new(mempool::MempoolPolicy::standard(1000, false)),
+            shutdown,
+        };
+
+        // A missing verifier must fail before draining the pending batch,
+        // even when the entire batch is eligible for the script shortcut.
+        let mut missing = flags.clone();
+        missing.check_shielded = true;
+        missing.shielded_params = None;
+        missing.assume_valid_checkpoints = true;
+        let err = connect_pending(
+            &chainstate,
+            &mempool,
+            &fee_estimator,
+            &params,
+            &missing,
+            &metrics,
+            &verify_settings,
+            &verify_pool,
+            &connect_metrics,
+            &write_lock,
+            &recovery,
+            &mut pending,
+            &mut received,
+        )
+        .unwrap_err();
+        assert!(err.contains("shielded verification requires"));
+        assert_eq!(received.len(), 12);
+        assert_eq!(pending.len(), 12);
+        assert_eq!(chainstate.best_block().unwrap().unwrap().height, 0);
 
         connect_pending(
             &chainstate,
@@ -18032,7 +17659,7 @@ mod tests {
             &verify_pool,
             &connect_metrics,
             &write_lock,
-            &header_cursor,
+            &recovery,
             &mut pending,
             &mut received,
         )
@@ -18095,7 +17722,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn simple_cli_subcommands_route_cleanly() {
+        assert_eq!(
+            resolve_default_data_dir(),
+            test_config_root().join(".fluxd-rust")
+        );
         let parse = |items: &[&str]| parse_args_from(items.iter().map(|s| s.to_string()), false);
 
         assert!(matches!(parse(&["--help"]), Ok(CliAction::PrintHelp)));
@@ -18237,8 +17869,10 @@ mod tests {
         }
 
         // C++ `fluxd` single-dash drop-in flags (used by FluxOS / ArcaneOS / systemd).
+        let datadir = test_config_root().join("dropin");
+        let datadir_arg = format!("-datadir={}", datadir.display());
         match parse(&[
-            "-datadir=/tmp/flux-dropin-test",
+            &datadir_arg,
             "-testnet",
             "-server",
             "-txindex=1",
@@ -18250,7 +17884,7 @@ mod tests {
         .expect("cpp single-dash flags")
         {
             CliAction::Run(cfg) => {
-                assert_eq!(cfg.data_dir, PathBuf::from("/tmp/flux-dropin-test"));
+                assert_eq!(cfg.data_dir, datadir);
                 assert_eq!(cfg.network, Network::Testnet);
                 assert!(cfg.index_tx);
                 assert!(cfg.active_fluxnode.enabled);
@@ -18569,6 +18203,7 @@ mod tests {
         let mut tip_hash = [0u8; 32];
         tip_hash[..4].copy_from_slice(&9_999i32.to_le_bytes());
         let mut state = HeaderDownloadState {
+            rewind_generation: 0,
             tip_hash,
             tip_height: 9_999,
             pending,
@@ -18577,7 +18212,13 @@ mod tests {
             provisional_unanchored_pow: 0,
         };
 
+        state.pending.reserve(8 * HEADER_DOWNLOAD_PENDING_CAP);
+        state
+            .provisional_compact
+            .reserve(2 * HEADER_DOWNLOAD_PENDING_CAP);
         state.prune_committed(9_000);
+        assert!(state.pending.capacity() <= 2 * HEADER_DOWNLOAD_PENDING_CAP);
+        assert_eq!(state.provisional_compact.capacity(), 0);
         // Heights >= 9000 - 512 (8488) plus tip_hash remain; older committed entries pruned.
         assert!(state.pending.contains_key(&tip_hash));
         assert!(state.pending.len() < 2_000);
@@ -18664,6 +18305,11 @@ mod tests {
             .expect("stage height 1");
         assert!(ready1.is_none());
         assert!(download_state.has_provisional_compact());
+        let buffered = download_state.provisional_compact.len();
+        let pending = download_state.pending.len();
+        download_state.prune_committed(i32::MAX);
+        assert_eq!(download_state.provisional_compact.len(), buffered);
+        assert_eq!(download_state.pending.len(), pending);
         assert_eq!(
             chainstate.best_header().expect("best").map(|t| t.hash),
             Some(hash0)
@@ -18823,7 +18469,7 @@ mod tests {
             .unwrap()
             .is_failed());
         let cursor_guard = cursor.lock().expect("cursor lock");
-        assert_eq!(cursor_guard.rewind_generation, 1);
+        assert_eq!(chainstate.header_rewind_generation(), 1);
         assert!(cursor_guard.is_stalled_root(&hash1_fork));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -19046,6 +18692,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn background_daemon_flag_variants_strip_daemon_from_child_forward_args() {
         for flag in ["-daemon", "-daemon=1", "--daemon", "--daemon=1", "-d"] {
             let action = parse_args_from(
@@ -19148,6 +18795,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn cpp_single_dash_flags_and_flux_conf_parity_work_across_simple_and_daemon_cli() {
         let simple = parse_args_from(
             vec![
@@ -19484,60 +19132,63 @@ mod tests {
             _ => panic!("expected CliAction::Run"),
         }
 
-        // 2. Non-loopback --dashboard-addr / --electrum-addr / --esplora-addr refused under --tor and --proxy.
-        for (privacy_args, bind_flag, bind_addr) in [
-            (vec!["--tor"], "--dashboard-addr", "0.0.0.0:8080"),
-            (vec!["--tor"], "--electrum-addr", "0.0.0.0:50001"),
-            (vec!["--tor"], "--esplora-addr", "0.0.0.0:3000"),
-            (
-                vec!["--proxy=127.0.0.1:9050"],
-                "--dashboard-addr",
-                "192.168.1.10:8080",
-            ),
-            (
-                vec!["--proxy=127.0.0.1:9050"],
-                "--electrum-addr",
-                "192.168.1.10:50001",
-            ),
-        ] {
-            let mut argv = vec!["start".to_string(), dir_arg.clone()];
-            argv.extend(privacy_args.iter().map(|s| s.to_string()));
-            argv.push(format!("{bind_flag}={bind_addr}"));
-            let err = parse_args_from(argv.clone(), false)
-                .err()
-                .expect("non-loopback service bind in Tor/proxy mode must fail closed");
-            assert!(
-                err.contains("--allow-non-loopback-in-tor"),
-                "unexpected error for {bind_flag}={bind_addr}: {err}"
-            );
+        #[cfg(feature = "operator")]
+        {
+            // 2. Non-loopback --dashboard-addr / --electrum-addr / --esplora-addr refused under --tor and --proxy.
+            for (privacy_args, bind_flag, bind_addr) in [
+                (vec!["--tor"], "--dashboard-addr", "0.0.0.0:8080"),
+                (vec!["--tor"], "--electrum-addr", "0.0.0.0:50001"),
+                (vec!["--tor"], "--esplora-addr", "0.0.0.0:3000"),
+                (
+                    vec!["--proxy=127.0.0.1:9050"],
+                    "--dashboard-addr",
+                    "192.168.1.10:8080",
+                ),
+                (
+                    vec!["--proxy=127.0.0.1:9050"],
+                    "--electrum-addr",
+                    "192.168.1.10:50001",
+                ),
+            ] {
+                let mut argv = vec!["start".to_string(), dir_arg.clone()];
+                argv.extend(privacy_args.iter().map(|s| s.to_string()));
+                argv.push(format!("{bind_flag}={bind_addr}"));
+                let err = parse_args_from(argv.clone(), false)
+                    .err()
+                    .expect("non-loopback service bind in Tor/proxy mode must fail closed");
+                assert!(
+                    err.contains("--allow-non-loopback-in-tor"),
+                    "unexpected error for {bind_flag}={bind_addr}: {err}"
+                );
 
-            // Explicit override allows starting.
-            argv.push("--allow-non-loopback-in-tor".to_string());
-            match parse_args_from(argv, false).expect("override must succeed") {
-                CliAction::Run(cfg) => assert!(cfg.allow_non_loopback_in_tor),
-                _ => panic!("expected CliAction::Run"),
+                // Explicit override allows starting.
+                argv.push("--allow-non-loopback-in-tor".to_string());
+                match parse_args_from(argv, false).expect("override must succeed") {
+                    CliAction::Run(cfg) => assert!(cfg.allow_non_loopback_in_tor),
+                    _ => panic!("expected CliAction::Run"),
+                }
             }
+
+            // Loopback binds remain allowed under --tor without override.
+            assert!(parse_args_from(
+                vec![
+                    "start".to_string(),
+                    dir_arg.clone(),
+                    "--tor".to_string(),
+                    "--dashboard-addr=127.0.0.1:8080".to_string(),
+                    "--electrum-addr=[::1]:50001".to_string(),
+                ],
+                false,
+            )
+            .is_ok());
         }
 
-        // Loopback binds remain allowed under --tor without override.
-        assert!(parse_args_from(
-            vec![
-                "start".to_string(),
-                dir_arg.clone(),
-                "--tor".to_string(),
-                "--dashboard-addr=127.0.0.1:8080".to_string(),
-                "--electrum-addr=[::1]:50001".to_string(),
-            ],
-            false,
-        )
-        .is_ok());
-
         // 3. flux.conf keys parity (`allowremotetorcontrol`, `torallownullauth`, `torpasswordfile`, `allownonloopbackintor`).
-        fs::write(
-            empty_dir.join("flux.conf"),
-            "tor=1\ntorcontrol=10.0.0.2:9051\nallowremotetorcontrol=1\ntorallownullauth=1\ntorpasswordfile=/etc/tor/pw\nelectrumaddr=0.0.0.0:50001\nallownonloopbackintor=1\n",
-        )
-        .unwrap();
+        let mut contents = String::from("tor=1\ntorcontrol=10.0.0.2:9051\nallowremotetorcontrol=1\ntorallownullauth=1\ntorpasswordfile=/etc/tor/pw\nallownonloopbackintor=1\n");
+        if cfg!(feature = "operator") {
+            contents.push_str("electrumaddr=0.0.0.0:50001\n");
+        }
+        fs::write(empty_dir.join("flux.conf"), contents).unwrap();
         match parse_args_from(vec!["start".to_string(), dir_arg], false)
             .expect("flux.conf override keys must parse cleanly")
         {
@@ -19546,6 +19197,7 @@ mod tests {
                 assert!(cfg.tor_allow_null_auth);
                 assert!(cfg.allow_non_loopback_in_tor);
                 assert_eq!(cfg.tor_password_file, Some(PathBuf::from("/etc/tor/pw")));
+                #[cfg(feature = "operator")]
                 assert_eq!(cfg.electrum_addr, Some("0.0.0.0:50001".parse().unwrap()));
             }
             _ => panic!("expected CliAction::Run"),
@@ -19658,6 +19310,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn electrum_and_esplora_addr_cli_and_conf_parsing() {
         let dir =
             std::env::temp_dir().join(format!("fluxd-electrum-conf-test-{}", std::process::id()));
@@ -19791,7 +19444,7 @@ mod tests {
             _ => panic!("expected Run"),
         }
 
-        // Existing DB with DB_SCHEMA_VERSION=2 and no blockfilterindex_version opens seamlessly
+        // Existing DB with the current schema and no blockfilterindex_version opens seamlessly
         // without schema error or version bump.
         let store = Store::Memory(WriteOverlayStore::new(MemoryStore::new()));
         set_meta_u32(&store, DB_SCHEMA_VERSION_KEY, DB_SCHEMA_VERSION).expect("set db schema");
@@ -19799,7 +19452,8 @@ mod tests {
             ensure_db_schema_version(&store, NodeMode::Full).expect("db schema"),
             DB_SCHEMA_VERSION
         );
-        ensure_secondary_index_versions(&store).expect("secondary index versions");
+        ensure_secondary_index_versions(&store, ChainStateOptions::standard())
+            .expect("secondary index versions");
         assert_eq!(
             meta_u32(&store, BLOCKFILTERINDEX_VERSION_KEY).expect("bf version"),
             Some(BLOCKFILTERINDEX_VERSION)
@@ -19808,6 +19462,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn watchtower_cli_and_flux_conf_flags_parse_and_validate() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -19867,7 +19522,7 @@ mod tests {
     #[test]
     fn v2transport_cli_and_flux_conf_flags_work_and_default_enabled() {
         let empty_dir =
-            std::env::temp_dir().join(format!("fluxd-bip324-empty-{}", std::process::id()));
+            std::env::temp_dir().join(format!("fluxd-flux_v2-empty-{}", std::process::id()));
         let _ = fs::remove_dir_all(&empty_dir);
         fs::create_dir_all(&empty_dir).unwrap();
         let datadir_arg = format!("-datadir={}", empty_dir.display());
@@ -19940,7 +19595,7 @@ mod tests {
         let _ = fs::remove_dir_all(&empty_dir);
 
         // flux.conf parity: v2transport=0 overridden by CLI --v2transport=1.
-        let dir = std::env::temp_dir().join(format!("fluxd-bip324-conf-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fluxd-flux_v2-conf-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("flux.conf"), "v2transport=0\n").unwrap();
@@ -19977,6 +19632,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn bare_fluxd_rust_tui_auto_attach_and_loopback_probe_guard() {
         // Bare `fluxd-rust` in an interactive TTY enables TUI auto-attach.
         assert!(resolve_tui_auto_attach(
@@ -20024,6 +19680,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn auto_attach_requires_live_lock_and_verified_dashboard_token_d_l11() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -20098,10 +19755,13 @@ mod tests {
 
         let addr_path = dir.join(DASHBOARD_ADDR_FILE_NAME);
         let token_path = dir.join(DASHBOARD_TOKEN_FILE_NAME);
-        wallet::write_private_file_atomic(&addr_path, format!("{addr}\n").as_bytes())
+        private_file::write_private_file_atomic(&addr_path, format!("{addr}\n").as_bytes())
             .expect("write addr");
-        wallet::write_private_file_atomic(&token_path, format!("{}\n", token.as_str()).as_bytes())
-            .expect("write token");
+        private_file::write_private_file_atomic(
+            &token_path,
+            format!("{}\n", token.as_str()).as_bytes(),
+        )
+        .expect("write token");
 
         #[cfg(unix)]
         {
@@ -20131,7 +19791,8 @@ mod tests {
         assert_eq!(discover_local_dashboard_addr(&dir, None), Some(addr));
 
         // 4. With wrong token, auto-attach MUST fail.
-        wallet::write_private_file_atomic(&token_path, b"deadbeef\n").expect("write wrong token");
+        private_file::write_private_file_atomic(&token_path, b"deadbeef\n")
+            .expect("write wrong token");
         assert_eq!(
             discover_local_dashboard_addr(&dir, Some(addr)),
             None,
@@ -20147,8 +19808,11 @@ mod tests {
         );
 
         // 6. Guard removes both dashboard.addr and dashboard.token on clean shutdown drop.
-        wallet::write_private_file_atomic(&token_path, format!("{}\n", token.as_str()).as_bytes())
-            .expect("rewrite token");
+        private_file::write_private_file_atomic(
+            &token_path,
+            format!("{}\n", token.as_str()).as_bytes(),
+        )
+        .expect("rewrite token");
         {
             let _guard = DashboardFilesGuard {
                 addr_path: addr_path.clone(),
@@ -20165,6 +19829,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn tui_attach_tor_policy_fails_closed_on_conf_errors_and_malformed_proxy_d_l12() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -20346,7 +20011,7 @@ mod tests {
     #[test]
     fn addr_book_scores_only_verified_handshakes_and_bounds_record_attempt() {
         let now = 1_750_000_000u64;
-        // Untrusted gossip claiming NODE_NETWORK | NODE_P2P_V2 must not receive verified bonus.
+        // Untrusted gossip claiming NODE_NETWORK | NODE_FLUX_V2 must not receive verified bonus.
         let unverified_gossip = AddrBookEntry {
             last_seen: now,
             last_success: 0,
@@ -20357,7 +20022,7 @@ mod tests {
             last_failure_epoch: 0,
             last_height: 2_300_000,
             last_version: 170_021,
-            last_services: NODE_NETWORK | NODE_P2P_V2,
+            last_services: NODE_NETWORK | NODE_FLUX_V2,
             last_rtt_ms: 0,
         };
         let unverified_plain = AddrBookEntry {
@@ -20434,6 +20099,7 @@ mod tests {
             value: 100_000,
             script_pubkey: vec![0x51], // OP_TRUE
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         batch.put(
@@ -20726,14 +20392,16 @@ mod tests {
                 shielded_params: None,
                 metrics: None,
             };
-            let res = connect_stored_unconnected_blocks(
-                &cs,
-                &write_lock,
-                &mempool,
-                &fee_estimator,
-                &params,
-                &flags,
-            );
+            let res = reorg::Activation {
+                chainstate: &cs,
+                write_lock: &write_lock,
+                mempool: &mempool,
+                fee_estimator: &fee_estimator,
+                params: &params,
+                flags: &flags,
+                policy: &mempool::MempoolPolicy::standard(0, false),
+            }
+            .run(&|| false);
             assert!(res.is_err(), "LocalError must propagate as Err");
             assert!(
                 !cs.header_entry(&h1).unwrap().unwrap().is_failed(),
@@ -20790,14 +20458,16 @@ mod tests {
                 check_shielded: false,
                 ..Default::default()
             };
-            connect_stored_unconnected_blocks(
-                &cs,
-                &write_lock,
-                &mempool,
-                &fee_estimator,
-                &params,
-                &flags,
-            )
+            reorg::Activation {
+                chainstate: &cs,
+                write_lock: &write_lock,
+                mempool: &mempool,
+                fee_estimator: &fee_estimator,
+                params: &params,
+                flags: &flags,
+                policy: &mempool::MempoolPolicy::standard(0, false),
+            }
+            .run(&|| false)
             .expect("NonCommitted handled cleanly");
             assert!(
                 !cs.header_entry(&h1).unwrap().unwrap().is_failed(),
@@ -20903,14 +20573,16 @@ mod tests {
             cs.store_unconnected_block_bytes(&mut batch, &h3, &raw3);
             cs.commit_batch(batch).unwrap();
 
-            connect_stored_unconnected_blocks(
-                &cs,
-                &write_lock,
-                &mempool,
-                &fee_estimator,
-                &params,
-                &flags,
-            )
+            reorg::Activation {
+                chainstate: &cs,
+                write_lock: &write_lock,
+                mempool: &mempool,
+                fee_estimator: &fee_estimator,
+                params: &params,
+                flags: &flags,
+                policy: &mempool::MempoolPolicy::standard(0, false),
+            }
+            .run(&|| false)
             .expect("ConsensusInvalid handled cleanly");
             assert!(
                 cs.header_entry(&h3).unwrap().unwrap().is_failed(),
@@ -20977,74 +20649,77 @@ mod tests {
             );
         }
 
-        // D-L3: empty rpcuser= or rpcpassword= in flux.conf or CLI must be rejected at startup.
-        let conf = dir.join("flux.conf");
-        fs::write(&conf, "rpcuser=\nrpcpassword=secret\n").expect("write empty user conf");
-        let err = match parse_args_from(
-            vec!["--datadir".to_string(), dir.display().to_string()],
-            false,
-        ) {
-            Err(err) => err,
-            Ok(_) => panic!("empty rpcuser= must fail"),
-        };
-        assert!(err.contains("rpcuser must not be empty"), "err={err}");
+        #[cfg(feature = "operator")]
+        {
+            // D-L3: empty rpcuser= or rpcpassword= in flux.conf or CLI must be rejected at startup.
+            let conf = dir.join("flux.conf");
+            fs::write(&conf, "rpcuser=\nrpcpassword=secret\n").expect("write empty user conf");
+            let err = match parse_args_from(
+                vec!["--datadir".to_string(), dir.display().to_string()],
+                false,
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("empty rpcuser= must fail"),
+            };
+            assert!(err.contains("rpcuser must not be empty"), "err={err}");
 
-        fs::write(&conf, "rpcuser=alice\nrpcpassword=   \n").expect("write empty pass conf");
-        let err = match parse_args_from(
-            vec!["--datadir".to_string(), dir.display().to_string()],
-            false,
-        ) {
-            Err(err) => err,
-            Ok(_) => panic!("empty rpcpassword= must fail"),
-        };
-        assert!(err.contains("rpcpassword must not be empty"), "err={err}");
+            fs::write(&conf, "rpcuser=alice\nrpcpassword=   \n").expect("write empty pass conf");
+            let err = match parse_args_from(
+                vec!["--datadir".to_string(), dir.display().to_string()],
+                false,
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("empty rpcpassword= must fail"),
+            };
+            assert!(err.contains("rpcpassword must not be empty"), "err={err}");
 
-        // CLI empty credentials also rejected.
-        fs::write(&conf, "mainnet=1\n").expect("write clean conf");
-        let err = match parse_args_from(
-            vec![
-                "--datadir".to_string(),
-                dir.display().to_string(),
-                "--rpc-user".to_string(),
-                "alice".to_string(),
-                "--rpc-pass".to_string(),
-                "".to_string(),
-            ],
-            false,
-        ) {
-            Err(err) => err,
-            Ok(_) => panic!("empty --rpc-pass must fail"),
-        };
-        assert!(err.contains("rpcpassword must not be empty"), "err={err}");
+            // CLI empty credentials also rejected.
+            fs::write(&conf, "mainnet=1\n").expect("write clean conf");
+            let err = match parse_args_from(
+                vec![
+                    "--datadir".to_string(),
+                    dir.display().to_string(),
+                    "--rpc-user".to_string(),
+                    "alice".to_string(),
+                    "--rpc-pass".to_string(),
+                    "".to_string(),
+                ],
+                false,
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("empty --rpc-pass must fail"),
+            };
+            assert!(err.contains("rpcpassword must not be empty"), "err={err}");
 
-        // M22: exportdir= in flux.conf and --export-dir on CLI parse cleanly.
-        let export_path = dir.join("exports");
-        fs::write(&conf, format!("exportdir={}\n", export_path.display()))
-            .expect("write exportdir conf");
-        let action = parse_args_from(
-            vec!["--datadir".to_string(), dir.display().to_string()],
-            false,
-        )
-        .expect("parse exportdir conf");
-        match action {
-            CliAction::Run(cfg) => assert_eq!(cfg.export_dir, Some(export_path.clone())),
-            _ => panic!("expected CliAction::Run"),
-        }
+            // M22: exportdir= in flux.conf and --export-dir on CLI parse cleanly.
+            let export_path = dir.join("exports");
+            fs::write(&conf, format!("exportdir={}\n", export_path.display()))
+                .expect("write exportdir conf");
+            let action = parse_args_from(
+                vec!["--datadir".to_string(), dir.display().to_string()],
+                false,
+            )
+            .expect("parse exportdir conf");
+            match action {
+                CliAction::Run(cfg) => assert_eq!(cfg.export_dir, Some(export_path.clone())),
+                _ => panic!("expected CliAction::Run"),
+            }
 
-        let cli_export = dir.join("cli-exports");
-        let action = parse_args_from(
-            vec![
-                "--datadir".to_string(),
-                dir.display().to_string(),
-                "--export-dir".to_string(),
-                cli_export.display().to_string(),
-            ],
-            false,
-        )
-        .expect("parse --export-dir");
-        match action {
-            CliAction::Run(cfg) => assert_eq!(cfg.export_dir, Some(cli_export)),
-            _ => panic!("expected CliAction::Run"),
+            let cli_export = dir.join("cli-exports");
+            let action = parse_args_from(
+                vec![
+                    "--datadir".to_string(),
+                    dir.display().to_string(),
+                    "--export-dir".to_string(),
+                    cli_export.display().to_string(),
+                ],
+                false,
+            )
+            .expect("parse --export-dir");
+            match action {
+                CliAction::Run(cfg) => assert_eq!(cfg.export_dir, Some(cli_export)),
+                _ => panic!("expected CliAction::Run"),
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -21137,6 +20812,14 @@ mod tests {
             .expect("anchored");
         let metrics = HeaderMetrics::default();
         commit_headers_batch(&chainstate, &params, &ready, 1, &metrics).expect("commit forged");
+        // A claimed checkpoint on a network without a segment commitment
+        // cannot authorize the transparent script shortcut, even for its prefix.
+        assert!(!chainstate
+            .is_checkpoint_ancestor(&hash1, 1, &params.consensus)
+            .unwrap());
+        assert!(!chainstate
+            .is_checkpoint_ancestor(&hash4, 4, &params.consensus)
+            .unwrap());
 
         let mut bb = WriteBatch::new();
         bb.put(

@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,8 +9,7 @@ use fluxd_consensus::constants::{
     FLUXNODE_CONFIRM_UPDATE_EXPIRATION_HEIGHT_V4, FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_IP_CHANGE_V1,
     FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V1, FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V2,
     FLUXNODE_CONFIRM_UPDATE_MIN_HEIGHT_V3, FLUXNODE_DOS_REMOVE_AMOUNT,
-    FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC,
-    FLUXNODE_START_TX_EXPIRATION_HEIGHT, FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2, MAX_BLOCK_SIGOPS,
+    FLUXNODE_DOS_REMOVE_AMOUNT_V2, FLUXNODE_MIN_CONFIRMATION_DETERMINISTIC, MAX_BLOCK_SIGOPS,
     MAX_SCRIPT_SIZE, MIN_BLOCK_VERSION, MIN_PON_BLOCK_VERSION,
 };
 use fluxd_consensus::money::MAX_MONEY;
@@ -51,6 +50,7 @@ use crate::index::{
     decode_header_entry, status_with_block, status_with_compact_header, status_with_failed,
     status_with_header, status_without_compact_header, ChainIndex, ChainTip, HeaderEntry,
 };
+use crate::index_readiness::{put_timestamp, IndexCoverage, SecondaryIndex};
 use crate::metrics::{ConnectMetrics, ConnectMetricsDelta};
 use crate::shielded::{
     empty_sapling_tree, empty_sprout_tree, sapling_empty_root_hash, sapling_node_from_hash,
@@ -74,8 +74,22 @@ use fluxd_script::message::{
 };
 use fluxd_script::sighash::PrecomputedTransactionData;
 
+mod checkpoints;
+mod connect_windows;
+pub use connect_windows::{PendingBlocks, PreparedBlock};
+pub(crate) mod genesis;
+pub use genesis::GENESIS_COINBASE_TXID;
+mod prefetch;
+mod publication;
+#[cfg(test)]
+mod publication_tests;
+mod reorg;
+pub use reorg::REORG_FALLBACK;
+mod utxo_info;
+use publication::consensus_lock;
+
 struct ScriptCheck {
-    tx_index: usize,
+    tx_slot: usize,
     input_index: usize,
     spent_index: usize,
     value: i64,
@@ -248,7 +262,10 @@ pub enum ChainStateError {
     MissingHeader,
     ValueOutOfRange,
     CorruptIndex(&'static str),
+    IndexUnavailable(SecondaryIndex),
     InvalidHeader(&'static str),
+    /// A compact transport claim failed, independently of the full block.
+    CompactSegmentMismatch,
 }
 
 impl std::fmt::Display for ChainStateError {
@@ -261,7 +278,13 @@ impl std::fmt::Display for ChainStateError {
             ChainStateError::MissingHeader => write!(f, "missing header"),
             ChainStateError::ValueOutOfRange => write!(f, "value out of range"),
             ChainStateError::CorruptIndex(message) => write!(f, "{message}"),
+            ChainStateError::IndexUnavailable(index) => {
+                write!(f, "{} unavailable at active tip", index.name())
+            }
             ChainStateError::InvalidHeader(message) => write!(f, "{message}"),
+            ChainStateError::CompactSegmentMismatch => {
+                write!(f, "compact header interval commitment mismatch")
+            }
         }
     }
 }
@@ -313,8 +336,10 @@ impl ChainStateError {
     ///   the block header hash.
     pub fn failure_class(&self) -> BlockFailureClass {
         match self {
+            ChainStateError::CompactSegmentMismatch => BlockFailureClass::NonCommitted,
             ChainStateError::Store(_)
             | ChainStateError::FlatFile(_)
+            | ChainStateError::IndexUnavailable(_)
             | ChainStateError::CorruptIndex(_)
             | ChainStateError::MissingHeader => BlockFailureClass::LocalError,
             ChainStateError::Validation(ValidationError::Shielded(
@@ -723,16 +748,24 @@ impl<K: Copy + Eq + std::hash::Hash, V> SlabLruCache<K, V> {
 
 struct HeaderCache {
     inner: SlabLruCache<Hash256, HeaderEntry>,
+    #[cfg(test)]
+    reads: usize,
 }
 
 impl HeaderCache {
     fn new(capacity: usize) -> Self {
         Self {
             inner: SlabLruCache::new(capacity),
+            #[cfg(test)]
+            reads: 0,
         }
     }
 
     fn get(&mut self, hash: &Hash256) -> Option<HeaderEntry> {
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         self.inner.get(hash).cloned()
     }
 
@@ -904,17 +937,6 @@ impl FluxnodePaymentsCache {
         }
     }
 
-    fn reset(&mut self) {
-        self.by_tier = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
-        self.key_by_outpoint.clear();
-        self.meta_by_outpoint.clear();
-        self.records_by_outpoint.clear();
-        self.started_by_start_height.clear();
-        self.dos_by_start_height.clear();
-        self.confirmed_by_last_confirm.clear();
-        self.initialized = true;
-    }
-
     fn remove_outpoint(&mut self, outpoint: &OutPointKey) {
         if let Some(old_record) = self.records_by_outpoint.remove(outpoint) {
             match old_record.status {
@@ -1042,16 +1064,21 @@ impl DifficultyWindow {
         params: &ConsensusParams,
         pending: Option<&HashMap<Hash256, HeaderEntry>>,
     ) -> Option<Self> {
+        Self::load(state, tip_hash, params, pending)
+            .ok()
+            .filter(|history| !history.window.is_empty())
+    }
+
+    fn load<S: KeyValueStore>(
+        state: &ChainState<S>,
+        tip_hash: Hash256,
+        params: &ConsensusParams,
+        pending: Option<&HashMap<Hash256, HeaderEntry>>,
+    ) -> Result<Self, ChainStateError> {
         let lwma_window = params.zawy_lwma_averaging_window.saturating_add(1);
         let window_len = params.digishield_averaging_window.max(lwma_window) as usize;
-        if window_len == 0 {
-            return None;
-        }
-        let chain = collect_headers(state, &tip_hash, window_len, pending).ok()?;
-        if chain.is_empty() {
-            return None;
-        }
-        Some(Self {
+        let chain = collect_headers(state, &tip_hash, window_len, pending)?;
+        Ok(Self {
             tip_hash,
             window: VecDeque::from(chain),
             window_len,
@@ -1202,6 +1229,10 @@ pub struct ChainState<S> {
     index: ChainIndex<S>,
     blocks: FlatFileStore,
     undo: FlatFileStore,
+    commit_lock: Mutex<()>,
+    commit_gen: AtomicU64,
+    header_rewind_gen: AtomicU64,
+    header_rewind_notify: OnceLock<Box<dyn Fn() + Send + Sync>>,
     header_cache: Mutex<HeaderCache>,
     utxo_cache: Mutex<UtxoCache>,
     fluxnode_key_cache: Mutex<FluxnodeKeyCache>,
@@ -1264,6 +1295,10 @@ impl<S: KeyValueStore> ChainState<S> {
             store,
             blocks,
             undo,
+            commit_lock: Mutex::new(()),
+            commit_gen: AtomicU64::new(0),
+            header_rewind_gen: AtomicU64::new(0),
+            header_rewind_notify: OnceLock::new(),
             header_cache: Mutex::new(HeaderCache::new(HEADER_CACHE_CAPACITY)),
             utxo_cache: Mutex::new(UtxoCache::new(utxo_cache_capacity)),
             fluxnode_key_cache: Mutex::new(FluxnodeKeyCache::new(FLUXNODE_KEY_CACHE_CAPACITY)),
@@ -1282,8 +1317,15 @@ impl<S: KeyValueStore> ChainState<S> {
     /// During high-throughput IBD batches, callers can disable per-append sync and flush
     /// once per batch via [`ChainState::sync`], then re-enable it when near tip.
     pub fn set_flatfile_sync_on_append(&self, enabled: bool) {
-        self.blocks.set_sync_on_append(enabled);
-        self.undo.set_sync_on_append(enabled);
+        self.try_set_flatfile_sync_on_append(enabled)
+            .expect("flatfile sync mode change failed, restart required");
+    }
+
+    /// Restoring synchronous appends must also persist both outstanding tails.
+    pub fn try_set_flatfile_sync_on_append(&self, enabled: bool) -> Result<(), ChainStateError> {
+        self.blocks.set_sync_on_append(enabled)?;
+        self.undo.set_sync_on_append(enabled)?;
+        Ok(())
     }
 
     pub fn flatfile_sync_on_append(&self) -> bool {
@@ -1310,14 +1352,15 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         hash: &fluxd_consensus::Hash256,
     ) -> Result<Option<HeaderEntry>, ChainStateError> {
-        if let Ok(mut cache) = self.header_cache.lock() {
+        let generation = self.generation();
+        if let Some(mut cache) = self.cache_at(&self.header_cache, generation) {
             if let Some(entry) = cache.get(hash) {
                 return Ok(Some(entry));
             }
         }
         let entry = self.index.get_header(hash)?;
         if let Some(entry) = entry.clone() {
-            if let Ok(mut cache) = self.header_cache.lock() {
+            if let Some(mut cache) = self.cache_at(&self.header_cache, generation) {
                 cache.insert(*hash, entry);
             }
         }
@@ -1337,9 +1380,6 @@ impl<S: KeyValueStore> ChainState<S> {
         }
         entry.status = status_with_failed(entry.status);
         self.index.put_header(batch, hash, &entry);
-        if let Ok(mut cache) = self.header_cache.lock() {
-            cache.insert(*hash, entry);
-        }
         Ok(())
     }
 
@@ -1535,7 +1575,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut last_cp: Option<(i32, Hash256)> = None;
         for cp in consensus.checkpoints.iter().rev() {
             if let Some(entry) = self.header_entry(&cp.hash)? {
-                if entry.height == cp.height {
+                if entry.height == cp.height && entry.authenticated_path() {
                     last_cp = Some((cp.height, cp.hash));
                     break;
                 }
@@ -1559,6 +1599,17 @@ impl<S: KeyValueStore> ChainState<S> {
         params: &ConsensusParams,
         batch: &mut WriteBatch,
     ) -> Result<HeaderEntry, ChainStateError> {
+        self.insert_block_header(header, params, batch, None, None)
+    }
+
+    fn insert_block_header(
+        &self,
+        header: &fluxd_primitives::block::BlockHeader,
+        params: &ConsensusParams,
+        batch: &mut WriteBatch,
+        checked_solution: Option<&pow_validation::CheckedSolution>,
+        history: Option<(u64, &mut HeaderValidationCache)>,
+    ) -> Result<HeaderEntry, ChainStateError> {
         let mut pending = HashMap::new();
         let mut best = self.index.best_header()?.map(|tip| {
             (
@@ -1567,30 +1618,47 @@ impl<S: KeyValueStore> ChainState<S> {
             )
         });
         let reorg_guard = self.reorg_guard_snapshot(params)?;
-        let mut difficulty_window = None;
-        let mut mtp_window = None;
-        self.insert_header_with_pending(
+        let mut single = HeaderValidationCache::default();
+        let (generation, windows) = match history {
+            Some((generation, windows)) => (Some(generation), windows),
+            None => (None, &mut single),
+        };
+        self.insert_header_with_pending_and_hash(
             header,
             params,
             batch,
             &mut pending,
             &mut best,
             true,
+            checked_solution,
             reorg_guard,
-            &mut difficulty_window,
-            &mut mtp_window,
+            &mut windows.difficulty_window,
+            &mut windows.mtp_window,
+            generation,
         )
+        .map(|(_, entry)| entry)
     }
 
     fn reorg_guard_snapshot(
         &self,
         params: &ConsensusParams,
     ) -> Result<Option<(i32, Option<i32>)>, ChainStateError> {
-        let Some(best_block) = self.index.best_block()? else {
-            return Ok(None);
+        // A trial branch can move above or below the original tip before
+        // it wins. The original branch still determines the fork limit.
+        let height = match self.reorg_fallback()? {
+            Some(original) => {
+                self.header_entry(&original)?
+                    .filter(|entry| !entry.is_failed())
+                    .ok_or(ChainStateError::CorruptIndex("invalid reorg fallback"))?
+                    .height
+            }
+            None => match self.index.best_block()? {
+                Some(tip) => tip.height,
+                None => return Ok(None),
+            },
         };
-        let last_cp = last_checkpoint_on_chain(self, params, best_block.height).map(|cp| cp.height);
-        Ok(Some((best_block.height, last_cp)))
+        let last_cp = last_checkpoint_on_chain(self, params, height).map(|cp| cp.height);
+        Ok(Some((height, last_cp)))
     }
 
     fn resolve_skip_hash(
@@ -1847,6 +1915,16 @@ impl<S: KeyValueStore> ChainState<S> {
         params: &ConsensusParams,
         batch: &mut WriteBatch,
     ) -> Result<Vec<(Hash256, HeaderEntry)>, ChainStateError> {
+        self.insert_compact_with_table(headers, params, batch, checkpoints::SEGMENTS)
+    }
+
+    fn insert_compact_with_table(
+        &self,
+        headers: &[CompactBlockHeader],
+        params: &ConsensusParams,
+        batch: &mut WriteBatch,
+        table: &str,
+    ) -> Result<Vec<(Hash256, HeaderEntry)>, ChainStateError> {
         if headers.is_empty() {
             return Ok(Vec::new());
         }
@@ -1927,6 +2005,11 @@ impl<S: KeyValueStore> ChainState<S> {
                     }
                     if active_tip.is_none_or(|(_, tip_h)| existing.height > tip_h) {
                         active_tip = Some((hash, existing.height));
+                    }
+                    // A legacy blockless row can become authenticated on a
+                    // fresh pass. Persist the new status together with the rest.
+                    if !existing.authenticated_path() {
+                        staged_writes.push((hash, existing.clone(), None));
                     }
                     pending.insert(hash, existing.clone());
                     results.push((hash, existing));
@@ -2045,7 +2128,14 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        for (hash, entry, raw_header) in staged_writes {
+        // Verify all intervals before mutating the caller's write batch.
+        self.authenticate_compact_headers(&mut results, params, table)?;
+        let mut authenticated = results.iter();
+        for (hash, mut entry, raw_header) in staged_writes {
+            let (_, checked) = authenticated
+                .find(|(h, _)| *h == hash)
+                .ok_or(ChainStateError::CorruptIndex("missing staged header"))?;
+            entry.status = checked.status;
             self.index.put_header(batch, &hash, &entry);
             if let Some(encoded) = raw_header {
                 batch.put(Column::BlockHeader, hash.to_vec(), encoded);
@@ -2058,6 +2148,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 None => true,
             };
             if should_update_best {
+                self.check_header_promotion(&entry, best, &pending)?;
                 best = Some((hash, work));
                 self.index.set_best_header(batch, &hash);
             }
@@ -2129,7 +2220,7 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        let pon_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon);
+        let pon_active = params.pon_blocks_active(height);
         if header.version < MIN_BLOCK_VERSION {
             return Err(ChainStateError::InvalidHeader("block version too low"));
         }
@@ -2324,9 +2415,11 @@ impl<S: KeyValueStore> ChainState<S> {
                 &mut pending,
                 &mut best,
                 check_pow,
+                None,
                 reorg_guard,
                 &mut difficulty_window,
                 &mut mtp_window,
+                None,
             )?;
             results.push((hash, entry));
         }
@@ -2372,33 +2465,6 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn insert_header_with_pending(
-        &self,
-        header: &fluxd_primitives::block::BlockHeader,
-        params: &ConsensusParams,
-        batch: &mut WriteBatch,
-        pending: &mut HashMap<Hash256, HeaderEntry>,
-        best: &mut Option<(Hash256, primitive_types::U256)>,
-        check_pow: bool,
-        reorg_guard: Option<(i32, Option<i32>)>,
-        difficulty_window: &mut Option<DifficultyWindow>,
-        mtp_window: &mut Option<MtpWindow>,
-    ) -> Result<HeaderEntry, ChainStateError> {
-        self.insert_header_with_pending_and_hash(
-            header,
-            params,
-            batch,
-            pending,
-            best,
-            check_pow,
-            reorg_guard,
-            difficulty_window,
-            mtp_window,
-        )
-        .map(|(_, entry)| entry)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn insert_header_with_pending_and_hash(
         &self,
         header: &fluxd_primitives::block::BlockHeader,
@@ -2407,9 +2473,11 @@ impl<S: KeyValueStore> ChainState<S> {
         pending: &mut HashMap<Hash256, HeaderEntry>,
         best: &mut Option<(Hash256, primitive_types::U256)>,
         check_pow: bool,
+        checked_solution: Option<&pow_validation::CheckedSolution>,
         reorg_guard: Option<(i32, Option<i32>)>,
         difficulty_window: &mut Option<DifficultyWindow>,
         mtp_window: &mut Option<MtpWindow>,
+        connect_generation: Option<u64>,
     ) -> Result<(Hash256, HeaderEntry), ChainStateError> {
         let hash = header.hash();
         if let Some(existing) = pending.get(&hash) {
@@ -2424,6 +2492,10 @@ impl<S: KeyValueStore> ChainState<S> {
                 ));
             }
             if !existing.is_compact_header() || existing.has_block() {
+                if connect_generation.is_some() {
+                    *difficulty_window = None;
+                    *mtp_window = None;
+                }
                 if self.options.store_block_headers
                     && self.store.get(Column::BlockHeader, &hash)?.is_none()
                 {
@@ -2453,6 +2525,7 @@ impl<S: KeyValueStore> ChainState<S> {
                                     None => true,
                                 };
                                 if should_update_best {
+                                    self.check_header_promotion(&updated, *best, pending)?;
                                     *best = Some((hash, expected_work));
                                     self.index.set_best_header(batch, &hash);
                                 }
@@ -2467,6 +2540,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     None => true,
                 };
                 if should_update_best {
+                    self.check_header_promotion(&existing, *best, pending)?;
                     *best = Some((hash, existing_work));
                     self.index.set_best_header(batch, &hash);
                 }
@@ -2521,7 +2595,7 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        let pon_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon);
+        let pon_active = params.pon_blocks_active(height);
         if header.version < MIN_BLOCK_VERSION {
             return Err(ChainStateError::InvalidHeader("block version too low"));
         }
@@ -2549,6 +2623,12 @@ impl<S: KeyValueStore> ChainState<S> {
                 "pon upgrade inactive but header is pon",
             ));
         }
+        // A writer may have published while we were reading the header or
+        // its parent. Check again at each use of a committed block window.
+        let current = || {
+            connect_generation
+                .is_none_or(|g| self.generation() == g && self.store.check_health().is_ok())
+        };
         if let Some(prev_entry) = prev_entry.as_ref() {
             let now = current_time_secs();
             let lwma_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Lwma);
@@ -2572,12 +2652,18 @@ impl<S: KeyValueStore> ChainState<S> {
                 }
             } else {
                 let mtp = match mtp_window.as_mut() {
-                    Some(window) if window.tip_hash == prev_hash => window.median_time_past(),
+                    Some(window) if window.tip_hash == prev_hash && current() => {
+                        window.median_time_past()
+                    }
                     _ => {
-                        *mtp_window = None;
-                        let mtp_headers =
+                        let headers =
                             collect_headers(self, &prev_hash, MTP_WINDOW_SIZE, Some(pending))?;
-                        median_time_past(&mtp_headers)
+                        let mtp = median_time_past(&headers);
+                        *mtp_window = connect_generation.is_some().then(|| MtpWindow {
+                            tip_hash: prev_hash,
+                            window: headers.into(),
+                        });
+                        mtp
                     }
                 };
                 if header.time as i64 <= mtp {
@@ -2589,8 +2675,15 @@ impl<S: KeyValueStore> ChainState<S> {
         if !is_genesis {
             let expected_bits = if !pon_active {
                 match difficulty_window.as_mut() {
-                    Some(window) if window.tip_hash == prev_hash => {
+                    Some(window) if window.tip_hash == prev_hash && current() => {
                         window.expected_bits(header.time as i64, params)?
+                    }
+                    _ if connect_generation.is_some() => {
+                        let mut window =
+                            DifficultyWindow::load(self, prev_hash, params, Some(pending))?;
+                        let bits = window.expected_bits(header.time as i64, params)?;
+                        *difficulty_window = Some(window);
+                        bits
                     }
                     _ => self.expected_bits(
                         &prev_hash,
@@ -2623,7 +2716,12 @@ impl<S: KeyValueStore> ChainState<S> {
         if header.is_pon() {
             pon_validation::validate_pon_header(header, height, params)?;
         } else if check_pow {
-            pow_validation::validate_pow_header(header, height, params)?;
+            pow_validation::validate_pow_header_with_solution(
+                header,
+                height,
+                params,
+                checked_solution,
+            )?;
         }
 
         let chainwork = if header.is_pon() {
@@ -2638,7 +2736,7 @@ impl<S: KeyValueStore> ChainState<S> {
         };
 
         let skip_hash = self.resolve_skip_hash(prev_hash, height, Some(pending))?;
-        let entry = HeaderEntry {
+        let mut entry = HeaderEntry {
             prev_hash,
             skip_hash,
             height,
@@ -2647,6 +2745,12 @@ impl<S: KeyValueStore> ChainState<S> {
             chainwork,
             status: status_with_header(0),
         };
+        if prev_entry
+            .as_ref()
+            .is_none_or(HeaderEntry::authenticated_path)
+        {
+            entry.authenticate();
+        }
 
         self.index.put_header(batch, &hash, &entry);
         if self.options.store_block_headers {
@@ -2664,6 +2768,7 @@ impl<S: KeyValueStore> ChainState<S> {
             None => true,
         };
         if should_update_best {
+            self.check_header_promotion(&entry, *best, pending)?;
             *best = Some((hash, new_work));
             self.index.set_best_header(batch, &hash);
         }
@@ -2780,7 +2885,7 @@ impl<S: KeyValueStore> ChainState<S> {
             }
         }
 
-        let pon_active = network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon);
+        let pon_active = params.pon_blocks_active(height);
         if header.is_pon() && !pon_active {
             return Err(ChainStateError::InvalidHeader(
                 "pon upgrade inactive but header is pon",
@@ -2874,7 +2979,7 @@ impl<S: KeyValueStore> ChainState<S> {
             work.to_big_endian()
         };
 
-        let entry = HeaderEntry {
+        let mut entry = HeaderEntry {
             prev_hash,
             skip_hash: [0u8; 32],
             height,
@@ -2883,6 +2988,12 @@ impl<S: KeyValueStore> ChainState<S> {
             chainwork,
             status: status_with_header(0),
         };
+        if prev_entry
+            .as_ref()
+            .is_none_or(HeaderEntry::authenticated_path)
+        {
+            entry.authenticate();
+        }
 
         pending.insert(hash, entry.clone());
         if !pon_active {
@@ -2920,7 +3031,7 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(block_bits_from_params(params));
         }
 
-        if network_upgrade_active(height, &params.upgrades, UpgradeIndex::Pon) {
+        if params.pon_blocks_active(height) {
             return expected_pon_bits(self, prev_hash, height, params, pending);
         }
 
@@ -2950,36 +3061,19 @@ impl<S: KeyValueStore> ChainState<S> {
         const POST_IBD_UTXO_CACHE_TARGET: usize = 32_768;
         const POST_IBD_HEADER_CACHE_TARGET: usize = 4_096;
         const POST_IBD_FLUXNODE_KEY_CACHE_TARGET: usize = 4_096;
-        let utxos = self
-            .utxo_cache
-            .lock()
-            .map(|mut cache| cache.trim_to(POST_IBD_UTXO_CACHE_TARGET))
-            .unwrap_or(0);
-        let headers = self
-            .header_cache
-            .lock()
-            .map(|mut cache| cache.trim_to(POST_IBD_HEADER_CACHE_TARGET))
-            .unwrap_or(0);
-        let fn_keys = self
-            .fluxnode_key_cache
-            .lock()
-            .map(|mut cache| cache.trim_to(POST_IBD_FLUXNODE_KEY_CACHE_TARGET))
-            .unwrap_or(0);
+        let utxos = consensus_lock(&self.utxo_cache).trim_to(POST_IBD_UTXO_CACHE_TARGET);
+        let headers = consensus_lock(&self.header_cache).trim_to(POST_IBD_HEADER_CACHE_TARGET);
+        let fn_keys =
+            consensus_lock(&self.fluxnode_key_cache).trim_to(POST_IBD_FLUXNODE_KEY_CACHE_TARGET);
         (utxos, headers, fn_keys)
     }
 
     /// Restores in-memory caches back to their configured IBD `max_capacity`
     /// when re-entering catch-up / initial block download (`gap > 100`).
     pub fn restore_ibd_cache_capacities(&self) {
-        if let Ok(mut cache) = self.utxo_cache.lock() {
-            cache.restore_capacity();
-        }
-        if let Ok(mut cache) = self.header_cache.lock() {
-            cache.restore_capacity();
-        }
-        if let Ok(mut cache) = self.fluxnode_key_cache.lock() {
-            cache.restore_capacity();
-        }
+        consensus_lock(&self.utxo_cache).restore_capacity();
+        consensus_lock(&self.header_cache).restore_capacity();
+        consensus_lock(&self.fluxnode_key_cache).restore_capacity();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3008,7 +3102,9 @@ impl<S: KeyValueStore> ChainState<S> {
             None,
             &mut ignored_preverified_checks,
             start_meta,
+            None,
         )
+        .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3025,9 +3121,10 @@ impl<S: KeyValueStore> ChainState<S> {
         preverified: Option<&PreverifiedFluxnodeEntry>,
         preverified_sig_checks: &mut u64,
         start_meta: &mut HashMap<OutPoint, FluxnodeStartMeta>,
-    ) -> Result<(), ChainStateError> {
+        prefetched: Option<&prefetch::BlockUtxos>,
+    ) -> Result<Option<FluxnodeRecord>, ChainStateError> {
         let Some(fluxnode) = tx.fluxnode.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
 
         match fluxnode {
@@ -3059,6 +3156,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     &start.collateral,
                     created_utxos,
                     spent_outpoints,
+                    prefetched,
                 )?;
                 ensure_fluxnode_collateral_mature(collateral.height, height)?;
                 validate_fluxnode_collateral_script(
@@ -3152,6 +3250,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         collateral,
                         created_utxos,
                         spent_outpoints,
+                        prefetched,
                     )?;
                     ensure_fluxnode_collateral_mature(collateral_entry.height, height)?;
                     validate_fluxnode_collateral_script(
@@ -3306,6 +3405,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         collateral,
                         created_utxos,
                         spent_outpoints,
+                        prefetched,
                     )?;
                     ensure_fluxnode_collateral_mature(collateral_entry.height, height)?;
                     validate_fluxnode_collateral_script(
@@ -3482,6 +3582,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     &confirm.collateral,
                     created_utxos,
                     spent_outpoints,
+                    prefetched,
                 )?;
                 ensure_fluxnode_collateral_mature(collateral_entry.height, height)?;
                 fluxnode_tier_from_collateral(height, collateral_entry.value, &params.fluxnode)
@@ -3491,7 +3592,12 @@ impl<S: KeyValueStore> ChainState<S> {
                         ))
                     })?;
 
-                let record = self.fluxnode_record(&confirm.collateral)?.ok_or({
+                let record = if prefetched.is_some() {
+                    self.connect_fluxnode_record(&confirm.collateral)?
+                } else {
+                    self.fluxnode_record(&confirm.collateral)?
+                }
+                .ok_or({
                     ChainStateError::Validation(ValidationError::Fluxnode(
                         "fluxnode confirm missing start record",
                     ))
@@ -3635,10 +3741,12 @@ impl<S: KeyValueStore> ChainState<S> {
                         })?;
                     }
                 }
+                return Ok(Some(record));
             }
         }
 
-        Ok(())
+        // Every successful START has checked that no record exists.
+        Ok(None)
     }
 
     fn lookup_fluxnode_collateral<H1: std::hash::BuildHasher, H2: std::hash::BuildHasher>(
@@ -3646,6 +3754,7 @@ impl<S: KeyValueStore> ChainState<S> {
         outpoint: &OutPoint,
         created_utxos: &HashMap<OutPointKey, CreatedUtxo, H1>,
         spent_outpoints: &HashSet<OutPointKey, H2>,
+        prefetched: Option<&prefetch::BlockUtxos>,
     ) -> Result<UtxoEntry, ChainStateError> {
         let key = outpoint_key_bytes(outpoint);
         if spent_outpoints.contains(&key) {
@@ -3656,7 +3765,7 @@ impl<S: KeyValueStore> ChainState<S> {
         if let Some(entry) = created_utxos.get(&key) {
             return Ok(entry.entry.clone());
         }
-        self.utxo_entry_cached(key)?.ok_or({
+        self.collateral_utxo(key, prefetched)?.ok_or({
             ChainStateError::Validation(ValidationError::Fluxnode("fluxnode collateral not found"))
         })
     }
@@ -3674,6 +3783,22 @@ impl<S: KeyValueStore> ChainState<S> {
             .map_err(|_| ChainStateError::CorruptIndex("invalid fluxnode record"))
     }
 
+    // Only use a positive record from an already published payment index.
+    // Never trigger a scan here or treat a cache miss as proof of absence.
+    fn connect_fluxnode_record(
+        &self,
+        outpoint: &OutPoint,
+    ) -> Result<Option<FluxnodeRecord>, ChainStateError> {
+        if let Some(cache) = self.cache_at(&self.fluxnode_payments, self.generation()) {
+            if cache.initialized {
+                if let Some(record) = cache.records_by_outpoint.get(&outpoint_key_bytes(outpoint)) {
+                    return Ok(Some(record.clone()));
+                }
+            }
+        }
+        self.fluxnode_record(outpoint)
+    }
+
     fn fluxnode_start_allowed(&self, outpoint: &OutPoint) -> Result<bool, ChainStateError> {
         // Matches C++ CheckNewStartTx (`fluxnode.cpp:445-477`) + CheckIfConfirmed (`main.cpp:1507`):
         // a START tx is allowed iff the collateral is not currently in Started, DosProtection,
@@ -3682,24 +3807,28 @@ impl<S: KeyValueStore> ChainState<S> {
         Ok(self.fluxnode_record(outpoint)?.is_none())
     }
 
-    fn ensure_fluxnode_payments_cache_loaded(&self) -> Result<(), ChainStateError> {
-        let mut cache = self
-            .fluxnode_payments
-            .lock()
-            .map_err(|_| ChainStateError::CorruptIndex("fluxnode payments cache lock poisoned"))?;
-        if cache.initialized {
-            return Ok(());
-        }
-        cache.reset();
-
-        self.store
-            .for_each_prefix(Column::Fluxnode, &[], &mut |_, value| {
-                let record = FluxnodeRecord::decode(value)
-                    .map_err(|err| StoreError::Backend(err.to_string()))?;
-                cache.upsert_record(&record);
-                Ok(())
-            })?;
-        Ok(())
+    fn payments_cache(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, FluxnodePaymentsCache>, ChainStateError> {
+        self.fill_derived_cache(
+            &self.fluxnode_payments,
+            |cache| cache.initialized,
+            || {
+                let mut loaded = FluxnodePaymentsCache::new();
+                self.store
+                    .for_each_prefix(Column::Fluxnode, &[], &mut |key, value| {
+                        let record = FluxnodeRecord::decode(value)
+                            .map_err(|err| StoreError::Backend(err.to_string()))?;
+                        if outpoint_key_bytes(&record.collateral).as_bytes() != key {
+                            return Err(StoreError::Backend("fluxnode key mismatch".to_string()));
+                        }
+                        loaded.upsert_record(&record);
+                        Ok(())
+                    })?;
+                loaded.initialized = true;
+                Ok(loaded)
+            },
+        )
     }
 
     fn fluxnode_payee_script(
@@ -3765,7 +3894,6 @@ impl<S: KeyValueStore> ChainState<S> {
         if !(1..=3).contains(&tier) || pay_height < 0 {
             return Ok(None);
         }
-        self.ensure_fluxnode_payments_cache_loaded()?;
 
         let tier_index = (tier - 1) as usize;
         let mut skip = 0usize;
@@ -3777,9 +3905,7 @@ impl<S: KeyValueStore> ChainState<S> {
         // (`FluxnodePaymentsCache` is mutated ONLY in `commit_batch`.)
         loop {
             let (key, meta) = {
-                let cache = self.fluxnode_payments.lock().map_err(|_| {
-                    ChainStateError::CorruptIndex("fluxnode payments cache lock poisoned")
-                })?;
+                let cache = self.payments_cache()?;
                 let Some(key) = cache.by_tier[tier_index].iter().nth(skip).copied() else {
                     return Ok(None);
                 };
@@ -3870,8 +3996,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 tiers_present[(payout.tier - 1) as usize] = true;
             }
         }
-        let check_dev_fund =
-            network_upgrade_active(height, &params.consensus.upgrades, UpgradeIndex::Pon);
+        let check_dev_fund = params.consensus.pon_blocks_active(height);
         if payouts.is_empty() && !check_dev_fund {
             return Ok(Vec::new());
         }
@@ -4008,10 +4133,12 @@ impl<S: KeyValueStore> ChainState<S> {
             prevalidated,
             txids,
             None,
+            None,
             connect_metrics,
             block_bytes,
             block_location,
             false,
+            None,
         )
     }
 
@@ -4025,6 +4152,7 @@ impl<S: KeyValueStore> ChainState<S> {
         prevalidated: bool,
         txids: Option<&[Hash256]>,
         preverified_fluxnode_sigs: Option<&PreverifiedFluxnodeSigs>,
+        checked_solution: Option<&pow_validation::CheckedSolution>,
         connect_metrics: Option<&ConnectMetrics>,
         block_bytes: Option<&[u8]>,
         block_location: Option<FileLocation>,
@@ -4037,10 +4165,12 @@ impl<S: KeyValueStore> ChainState<S> {
             prevalidated,
             txids,
             preverified_fluxnode_sigs,
+            checked_solution,
             connect_metrics,
             block_bytes,
             block_location,
             false,
+            None,
         )
     }
 
@@ -4063,9 +4193,11 @@ impl<S: KeyValueStore> ChainState<S> {
             None,
             None,
             None,
+            None,
             block_bytes,
             None,
             true,
+            None,
         )
         .map(|_| ())
     }
@@ -4080,14 +4212,22 @@ impl<S: KeyValueStore> ChainState<S> {
         prevalidated: bool,
         txids: Option<&[Hash256]>,
         preverified_fluxnode_sigs: Option<&PreverifiedFluxnodeSigs>,
+        checked_solution: Option<&pow_validation::CheckedSolution>,
         connect_metrics: Option<&ConnectMetrics>,
         block_bytes: Option<&[u8]>,
         block_location: Option<FileLocation>,
         dry_run: bool,
+        history: Option<(u64, &mut HeaderValidationCache)>,
     ) -> Result<WriteBatch, ChainStateError> {
         let consensus = &params.consensus;
         let mut batch = WriteBatch::new();
-        let header_entry = self.insert_header(&block.header, consensus, &mut batch)?;
+        let header_entry = self.insert_block_header(
+            &block.header,
+            consensus,
+            &mut batch,
+            checked_solution,
+            history,
+        )?;
         if header_entry.height != height {
             return Err(ChainStateError::InvalidHeader(
                 "block height does not match header index",
@@ -4107,37 +4247,19 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         let block_hash = block.header.hash();
-        let skip_expensive_checks = flags.assume_valid_checkpoints
+        let skip_scripts = flags.assume_valid_checkpoints
             && !dry_run
             && self.is_checkpoint_ancestor(&block_hash, height, consensus)?;
-        let run_script_checks = flags.check_script && !skip_expensive_checks;
-        // When `prune_undo` is enabled and this block sits strictly beyond the reorg
-        // window behind the synced header tip, `prune_block_undo` will discard its undo
-        // metadata well before reaching tip. Skipping undo serialization and flatfile
-        // appends during historical IBD eliminates tens of GiB of dead SSD writes while
-        // preserving full undo records across the active reorg window.
-        let keep_undo_window = max_reorg_depth(height as i64).max(288) as i32 + 16;
-        let best_header_height = self
-            .index
-            .best_header()?
-            .map(|tip| tip.height)
-            .unwrap_or(height);
-        let store_undo = !self.options.prune_undo
-            || height >= best_header_height.saturating_sub(keep_undo_window);
+        let run_script_checks = flags.check_script && !skip_scripts;
+        // The tip always needs undo. In bulk IBD use the existing inline format,
+        // allowing the overlay to coalesce short-lived records before the DB flush.
+        // Near the extended PoN reorg window keep the large records in flatfiles.
+        let inline_undo = self.options.prune_undo
+            && !self.flatfile_sync_on_append()
+            && Self::block_retention(i64::from(height)) <= 288;
 
         let txids_owned = if !prevalidated {
-            if skip_expensive_checks && flags.check_shielded {
-                let mut effective_flags = flags.clone();
-                effective_flags.check_shielded = false;
-                Some(validate_block_with_txids(
-                    block,
-                    height,
-                    consensus,
-                    &effective_flags,
-                )?)
-            } else {
-                Some(validate_block_with_txids(block, height, consensus, flags)?)
-            }
+            Some(validate_block_with_txids(block, height, consensus, flags)?)
         } else if txids.is_some() {
             None
         } else {
@@ -4173,9 +4295,7 @@ impl<S: KeyValueStore> ChainState<S> {
         };
         let mut pon_sig_time = Duration::ZERO;
         let mut pon_sig_blocks = 0u64;
-        if block.header.is_pon()
-            && network_upgrade_active(height, &consensus.upgrades, UpgradeIndex::Pon)
-        {
+        if block.header.is_pon() && consensus.pon_blocks_active(height) {
             let pon_sig_start = Instant::now();
             if pon_validation::is_pon_signature_bypass(&block.header, consensus) {
                 pon_validation::validate_pon_signature(&block.header, consensus, &[])?;
@@ -4255,13 +4375,23 @@ impl<S: KeyValueStore> ChainState<S> {
             .iter()
             .map(|tx| tx.vout.len())
             .sum::<usize>();
-        let capture_filter_scripts =
-            self.options.block_filter_index && !dry_run && !(store_undo || run_script_checks);
-        let mut filter_spent_scripts: Vec<Vec<u8>> = if capture_filter_scripts {
-            Vec::with_capacity(estimated_inputs)
-        } else {
-            Vec::new()
-        };
+        let mut indexes = self.indexes_for_connect(height, &block.header.prev_block)?;
+        // Release the probe buffers before reserving the batch and block-local
+        // maps. On blocks with inputs, get time covers the combined pass.
+        let prefetch_start = (estimated_inputs != 0).then(Instant::now);
+        let mut prefetched_utxos = self.prefetch_utxos(
+            &block.transactions,
+            txids,
+            estimated_inputs,
+            &mut utxo_cache_stats,
+        )?;
+        if let Some(start) = prefetch_start {
+            let elapsed = start.elapsed();
+            utxo_time += elapsed;
+            utxo_get_ops = utxo_get_ops.saturating_add(prefetched_utxos.spends.len() as u64);
+            utxo_get_us = utxo_get_us.saturating_add(elapsed.as_micros() as u64);
+        }
+
         batch.reserve(
             estimated_inputs
                 .saturating_mul(4)
@@ -4273,6 +4403,7 @@ impl<S: KeyValueStore> ChainState<S> {
             HashMap::with_capacity_and_hasher(estimated_outputs, FastKeyBuildHasher::default());
         let mut spent_outpoints: HashSet<OutPointKey, FastKeyBuildHasher> =
             HashSet::with_capacity_and_hasher(estimated_inputs, FastKeyBuildHasher::default());
+        let mut script_tx_indices = Vec::new();
         let mut block_script_checks: Vec<ScriptCheck> = Vec::new();
         let branch_id = current_epoch_branch_id(height, &consensus.upgrades);
         let flux_rebrand_active =
@@ -4291,162 +4422,6 @@ impl<S: KeyValueStore> ChainState<S> {
         let mut fluxnode_tx_count = 0u64;
         let mut fluxnode_sig_time = Duration::ZERO;
         let mut preverified_fluxnode_sig_checks = 0u64;
-        // BIP 30: reject blocks containing transactions that would overwrite
-        // an older transaction that still has unspent outputs (C++ main.cpp:3870-3875).
-        // Batch-probe `utxo_cache` under a single lock and parallelize cold store lookups
-        // across CPU cores on larger blocks.
-        {
-            const BIP30_PARALLEL_THRESHOLD: usize = 16;
-            let mut bip30_misses: Vec<OutPointKey> = Vec::new();
-            let mut bip30_hit = false;
-            if let Ok(mut cache) = self.utxo_cache.lock() {
-                for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
-                    for (out_index, output) in tx.vout.iter().enumerate() {
-                        if is_unspendable(&output.script_pubkey) {
-                            continue;
-                        }
-                        let outpoint_key = outpoint_key_bytes(&OutPoint {
-                            hash: *txid,
-                            index: out_index as u32,
-                        });
-                        if cache.get(&outpoint_key).is_some() {
-                            bip30_hit = true;
-                            break;
-                        }
-                        bip30_misses.push(outpoint_key);
-                    }
-                    if bip30_hit {
-                        break;
-                    }
-                }
-            } else {
-                for (tx, txid) in block.transactions.iter().zip(txids.iter()) {
-                    for (out_index, output) in tx.vout.iter().enumerate() {
-                        if is_unspendable(&output.script_pubkey) {
-                            continue;
-                        }
-                        bip30_misses.push(outpoint_key_bytes(&OutPoint {
-                            hash: *txid,
-                            index: out_index as u32,
-                        }));
-                    }
-                }
-            }
-            if bip30_hit {
-                return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
-                    "bad-txns-BIP30",
-                )));
-            }
-            if bip30_misses.len() >= BIP30_PARALLEL_THRESHOLD {
-                bip30_misses.par_iter().try_for_each(|key| {
-                    if self.store.get(Column::Utxo, key.as_bytes())?.is_some() {
-                        return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
-                            "bad-txns-BIP30",
-                        )));
-                    }
-                    Ok(())
-                })?;
-            } else {
-                for key in &bip30_misses {
-                    if self.store.get(Column::Utxo, key.as_bytes())?.is_some() {
-                        return Err(ChainStateError::Validation(ValidationError::InvalidBlock(
-                            "bad-txns-BIP30",
-                        )));
-                    }
-                }
-            }
-        }
-
-        // Batch-prefetch spent transparent UTXOs before the sequential tx-apply loop:
-        // 1. Probe `utxo_cache` under a SINGLE mutex lock (no per-input lock churn).
-        // 2. Never insert soon-to-be-spent UTXOs back into `utxo_cache` (avoids evicting live UTXOs).
-        // 3. Parallelize cold LSM point lookups + UtxoEntry decoding across CPU cores via Rayon.
-        let mut prefetched_utxos: HashMap<OutPointKey, Option<UtxoEntry>, FastKeyBuildHasher> =
-            HashMap::with_capacity_and_hasher(estimated_inputs, FastKeyBuildHasher::default());
-        if estimated_inputs > 0 {
-            const UTXO_PREFETCH_PARALLEL_THRESHOLD: usize = 8;
-            let prefetch_start = Instant::now();
-            let block_txid_set: HashSet<Hash256, FastKeyBuildHasher> =
-                if block.transactions.len() > 2 {
-                    let mut set = HashSet::with_capacity_and_hasher(
-                        block.transactions.len(),
-                        FastKeyBuildHasher::default(),
-                    );
-                    for txid in txids {
-                        set.insert(*txid);
-                    }
-                    set
-                } else {
-                    HashSet::with_hasher(FastKeyBuildHasher::default())
-                };
-            let mut db_miss_keys: Vec<OutPointKey> = Vec::new();
-            let mut seen_prefetch: HashSet<OutPointKey, FastKeyBuildHasher> =
-                HashSet::with_capacity_and_hasher(estimated_inputs, FastKeyBuildHasher::default());
-            let mut cache_hits: Vec<(OutPointKey, Box<[u8]>)> = Vec::new();
-            {
-                let mut cache_guard = self.utxo_cache.lock().ok();
-                for tx in block.transactions.iter().skip(1) {
-                    for input in &tx.vin {
-                        if block_txid_set.contains(&input.prevout.hash) {
-                            continue;
-                        }
-                        let key = outpoint_key_bytes(&input.prevout);
-                        if !seen_prefetch.insert(key) {
-                            continue;
-                        }
-                        if let Some(cache) = cache_guard.as_mut() {
-                            if let Some(bytes) = cache.get(&key) {
-                                utxo_cache_stats.hits = utxo_cache_stats.hits.saturating_add(1);
-                                cache_hits.push((key, Box::from(bytes)));
-                                continue;
-                            }
-                        }
-                        utxo_cache_stats.misses = utxo_cache_stats.misses.saturating_add(1);
-                        db_miss_keys.push(key);
-                    }
-                }
-            }
-            for (key, bytes) in cache_hits {
-                let entry = UtxoEntry::decode(&bytes)
-                    .map_err(|err| StoreError::Backend(err.to_string()))?;
-                prefetched_utxos.insert(key, Some(entry));
-            }
-            if db_miss_keys.len() >= UTXO_PREFETCH_PARALLEL_THRESHOLD {
-                let fetched: Vec<(OutPointKey, Option<UtxoEntry>)> = db_miss_keys
-                    .par_iter()
-                    .map(
-                        |key| -> Result<(OutPointKey, Option<UtxoEntry>), ChainStateError> {
-                            let entry = match self.store.get(Column::Utxo, key.as_bytes())? {
-                                Some(bytes) => Some(
-                                    UtxoEntry::decode(&bytes)
-                                        .map_err(|err| StoreError::Backend(err.to_string()))?,
-                                ),
-                                None => None,
-                            };
-                            Ok((*key, entry))
-                        },
-                    )
-                    .collect::<Result<Vec<_>, _>>()?;
-                for (key, entry) in fetched {
-                    prefetched_utxos.insert(key, entry);
-                }
-            } else {
-                for key in db_miss_keys {
-                    let entry = match self.store.get(Column::Utxo, key.as_bytes())? {
-                        Some(bytes) => Some(
-                            UtxoEntry::decode(&bytes)
-                                .map_err(|err| StoreError::Backend(err.to_string()))?,
-                        ),
-                        None => None,
-                    };
-                    prefetched_utxos.insert(key, entry);
-                }
-            }
-            let elapsed = prefetch_start.elapsed();
-            utxo_time += elapsed;
-            utxo_get_ops = utxo_get_ops.saturating_add(prefetched_utxos.len() as u64);
-            utxo_get_us = utxo_get_us.saturating_add(elapsed.as_micros() as u64);
-        }
         let mut block_sigops = 0u32;
         for (index, tx) in block.transactions.iter().enumerate() {
             let is_coinbase = index == 0;
@@ -4472,10 +4447,11 @@ impl<S: KeyValueStore> ChainState<S> {
                     "block sigops limit exceeded",
                 )));
             }
-            if tx.fluxnode.is_some() {
+            let validated_fluxnode = if tx.fluxnode.is_some() {
                 let fluxnode_start = Instant::now();
+                let generation = self.generation();
                 let preverified = preverified_fluxnode_sigs.and_then(|cache| cache.get(index));
-                self.validate_fluxnode_tx_inner(
+                let previous = self.validate_fluxnode_tx_inner(
                     tx,
                     &txid,
                     height,
@@ -4487,10 +4463,14 @@ impl<S: KeyValueStore> ChainState<S> {
                     preverified,
                     &mut preverified_fluxnode_sig_checks,
                     &mut fluxnode_start_meta,
+                    Some(&prefetched_utxos),
                 )?;
                 fluxnode_tx_time += fluxnode_start.elapsed();
                 fluxnode_tx_count = fluxnode_tx_count.saturating_add(1);
-            }
+                Some((generation, previous))
+            } else {
+                None
+            };
             let tx_value_out = tx_value_out(tx)?;
             let mut tx_value_in = tx_shielded_value_in(tx)?;
             let mut sprout_intermediates: HashMap<Hash256, SproutTree> = HashMap::new();
@@ -4562,6 +4542,10 @@ impl<S: KeyValueStore> ChainState<S> {
             }
 
             if !is_coinbase {
+                let tx_slot = script_tx_indices.len();
+                if run_script_checks && !tx.vin.is_empty() {
+                    script_tx_indices.push(index);
+                }
                 let mut transparent_in = 0i64;
                 for (input_index, input) in tx.vin.iter().enumerate() {
                     let outpoint_key = outpoint_key_bytes(&input.prevout);
@@ -4582,7 +4566,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     let (entry, address_key) = match created {
                         Some(created) => (created.entry, created.address_key),
                         None => {
-                            let entry = match prefetched_utxos.remove(&outpoint_key) {
+                            let entry = match prefetched_utxos.spends.remove(&outpoint_key) {
                                 Some(entry) => entry,
                                 None => {
                                     let utxo_start = Instant::now();
@@ -4600,7 +4584,7 @@ impl<S: KeyValueStore> ChainState<S> {
                             };
                             match entry {
                                 Some(entry) => {
-                                    let address_key = if self.options.index_address {
+                                    let address_key = if indexes.contains(SecondaryIndex::Address) {
                                         crate::address_index::script_hash(&entry.script_pubkey)
                                     } else {
                                         None
@@ -4621,7 +4605,7 @@ impl<S: KeyValueStore> ChainState<S> {
                             }
                         }
                     };
-                    if self.options.index_spent {
+                    if indexes.contains(SecondaryIndex::Spent) {
                         spent_index_ops = spent_index_ops.saturating_add(1);
                         let (address_type, address_hash) = spent_address_info(&entry.script_pubkey);
                         self.spent_index.insert(
@@ -4684,7 +4668,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     if run_script_checks {
                         let spent_index = undo.spent.len();
                         block_script_checks.push(ScriptCheck {
-                            tx_index: index,
+                            tx_slot,
                             input_index,
                             spent_index,
                             value: entry.value,
@@ -4702,7 +4686,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         utxo_delete_ops = utxo_delete_ops.saturating_add(1);
                         utxo_delete_us = utxo_delete_us.saturating_add(elapsed.as_micros() as u64);
                     }
-                    if self.options.index_address {
+                    if indexes.contains(SecondaryIndex::Address) {
                         let index_start = Instant::now();
                         if let Some(key) = address_key.as_ref() {
                             if !created_in_block {
@@ -4724,14 +4708,10 @@ impl<S: KeyValueStore> ChainState<S> {
                         }
                         index_time += index_start.elapsed();
                     }
-                    if store_undo || run_script_checks {
-                        undo.spent.push(SpentOutput {
-                            outpoint: prevout,
-                            entry,
-                        });
-                    } else if capture_filter_scripts && !entry.script_pubkey.is_empty() {
-                        filter_spent_scripts.push(entry.script_pubkey);
-                    }
+                    undo.spent.push(SpentOutput {
+                        outpoint: prevout,
+                        entry,
+                    });
                 }
                 tx_value_in = tx_value_in
                     .checked_add(transparent_in)
@@ -4748,7 +4728,17 @@ impl<S: KeyValueStore> ChainState<S> {
             if let Some(collateral) = fluxnode_collateral(tx) {
                 let key = outpoint_key_bytes(collateral);
                 if let std::collections::hash_map::Entry::Vacant(e) = fluxnode_before.entry(key) {
-                    let prev = self.fluxnode_record(collateral)?;
+                    // Reuse the exact pre-block record checked above for undo.
+                    // Fall back if a publication overlapped validation.
+                    let prev = match validated_fluxnode {
+                        Some((generation, record))
+                            if generation & 1 == 0 && self.generation() == generation =>
+                        {
+                            self.store.check_health()?;
+                            record
+                        }
+                        _ => self.fluxnode_record(collateral)?,
+                    };
                     e.insert((collateral.clone(), prev));
                 }
                 if fluxnode_updates_delegates(tx) && !delegate_before.contains_key(&key) {
@@ -4841,14 +4831,16 @@ impl<S: KeyValueStore> ChainState<S> {
             }
 
             for (out_index, output) in tx.vout.iter().enumerate() {
-                if is_unspendable(&output.script_pubkey) {
+                if (height == 0 && txid == GENESIS_COINBASE_TXID)
+                    || is_unspendable(&output.script_pubkey)
+                {
                     continue;
                 }
                 let outpoint = OutPoint {
                     hash: txid,
                     index: out_index as u32,
                 };
-                let address_key = if self.options.index_address {
+                let address_key = if indexes.contains(SecondaryIndex::Address) {
                     crate::address_index::script_hash(&output.script_pubkey)
                 } else {
                     None
@@ -4857,6 +4849,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     value: output.value,
                     script_pubkey: output.script_pubkey.clone(),
                     height: height as u32,
+                    tx_version: Some(tx.version),
                     is_coinbase,
                 };
                 utxos_created = utxos_created
@@ -4865,7 +4858,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 value_created = value_created
                     .checked_add(output.value)
                     .ok_or(ChainStateError::ValueOutOfRange)?;
-                if self.options.index_address {
+                if indexes.contains(SecondaryIndex::Address) {
                     let index_start = Instant::now();
                     if let Some(key) = address_key.as_ref() {
                         address_delta_inserts = address_delta_inserts.saturating_add(1);
@@ -4903,7 +4896,7 @@ impl<S: KeyValueStore> ChainState<S> {
             utxo_put_ops = utxo_put_ops.saturating_add(1);
             utxo_put_us = utxo_put_us.saturating_add(elapsed.as_micros() as u64);
 
-            if self.options.index_address {
+            if indexes.contains(SecondaryIndex::Address) {
                 if let Some(key) = created.address_key.as_ref() {
                     let index_start = Instant::now();
                     address_index_inserts = address_index_inserts.saturating_add(1);
@@ -4931,26 +4924,25 @@ impl<S: KeyValueStore> ChainState<S> {
 
         if run_script_checks && !block_script_checks.is_empty() {
             let script_start = Instant::now();
-            // Precompute ZIP 143 / ZIP 243 transaction digests once per overwintered
-            // transaction so multi-input blocks verify in O(N) instead of O(N^2).
-            let mut tx_has_checks = vec![false; block.transactions.len()];
-            for check in &block_script_checks {
-                tx_has_checks[check.tx_index] = true;
-            }
-            let precomputed: Vec<Option<PrecomputedTransactionData>> = block
-                .transactions
-                .par_iter()
-                .enumerate()
-                .map(|(tx_index, tx)| {
-                    if tx_has_checks[tx_index] && tx.f_overwintered {
-                        PrecomputedTransactionData::new(tx).ok()
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let result = block_script_checks.par_iter().try_for_each(|check| {
-                let tx = &block.transactions[check.tx_index];
+            // Share ZIP 143 / ZIP 243 data across the inputs of each checked transaction.
+            // Small digest batches rarely cover the cost of a separate Rayon dispatch.
+            const PARALLEL_DIGEST_THRESHOLD: usize = 8;
+            let precompute = |&tx_index: &usize| {
+                let tx = &block.transactions[tx_index];
+                if tx.f_overwintered {
+                    PrecomputedTransactionData::new(tx).ok()
+                } else {
+                    None
+                }
+            };
+            let precomputed: Vec<_> = if script_tx_indices.len() < PARALLEL_DIGEST_THRESHOLD {
+                script_tx_indices.iter().map(precompute).collect()
+            } else {
+                script_tx_indices.par_iter().map(precompute).collect()
+            };
+            let verify = |check: &ScriptCheck| {
+                let tx_index = script_tx_indices[check.tx_slot];
+                let tx = &block.transactions[tx_index];
                 let script_sig = &tx.vin[check.input_index].script_sig;
                 let script_pubkey = &undo.spent[check.spent_index].entry.script_pubkey;
                 verify_script_with_precomputed(
@@ -4961,10 +4953,15 @@ impl<S: KeyValueStore> ChainState<S> {
                     check.value,
                     BLOCK_SCRIPT_VERIFY_FLAGS,
                     branch_id,
-                    precomputed[check.tx_index].as_ref(),
+                    precomputed[check.tx_slot].as_ref(),
                 )
-                .map_err(|err| (check.tx_index, check.input_index, err))
-            });
+                .map_err(|err| (tx_index, check.input_index, err))
+            };
+            let result = if let [check] = block_script_checks.as_slice() {
+                verify(check)
+            } else {
+                block_script_checks.par_iter().try_for_each(verify)
+            };
             if let Some(metrics) = flags.metrics.as_ref() {
                 metrics.record_script(script_start.elapsed());
             }
@@ -4994,19 +4991,10 @@ impl<S: KeyValueStore> ChainState<S> {
         // 2. Expired DosProtection -> Deleted (`GetUndoDataForExpiredFluxnodeDosScores`)
         // 3. Expired / transition-invalid / spent Confirmed -> Deleted (`GetUndoDataForExpiredConfirmFluxnodes`)
         // 4. Paid FluxNodes -> update `last_paid_height` ONLY if still Confirmed after step 3.
-        self.ensure_fluxnode_payments_cache_loaded()?;
         let (started_to_dos, dos_to_delete, confirmed_to_delete) = {
-            let cache = self.fluxnode_payments.lock().map_err(|_| {
-                ChainStateError::CorruptIndex("fluxnode payments cache lock poisoned")
-            })?;
-            let pon_active = network_upgrade_active(height, &consensus.upgrades, UpgradeIndex::Pon);
-
+            let cache = self.payments_cache()?;
             // 1. CheckForExpiredStartTx (`fluxnode.cpp:479-508`)
-            let start_exp = if pon_active {
-                FLUXNODE_START_TX_EXPIRATION_HEIGHT_V2
-            } else {
-                FLUXNODE_START_TX_EXPIRATION_HEIGHT
-            };
+            let start_exp = consensus.fluxnode_start_expiration(height);
             let mut started_to_dos: Vec<FluxnodeRecord> = Vec::new();
             if height >= start_exp {
                 let removal_height = (height - start_exp) as u32;
@@ -5032,7 +5020,11 @@ impl<S: KeyValueStore> ChainState<S> {
             }
 
             // 2. GetUndoDataForExpiredFluxnodeDosScores (`fluxnode.cpp:205-229`)
-            let dos_remove = if pon_active {
+            // Unlike START expiry the C++ removal loop checks the actual
+            // network upgrade, even on a regtest chain producing PoN blocks.
+            let pon_upgrade =
+                network_upgrade_active(height, &consensus.upgrades, UpgradeIndex::Pon);
+            let dos_remove = if pon_upgrade {
                 FLUXNODE_DOS_REMOVE_AMOUNT_V2
             } else {
                 FLUXNODE_DOS_REMOVE_AMOUNT
@@ -5048,7 +5040,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     hash: [0xff; 32],
                     index: u32::MAX,
                 });
-                let range_start = if pon_active {
+                let range_start = if pon_upgrade {
                     (0u32, min_key)
                 } else {
                     (undo_height, min_key)
@@ -5164,7 +5156,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 let key = outpoint_key_bytes(collateral);
                 let current = match fluxnode_overlay.get(&key) {
                     Some(opt) => opt.clone(),
-                    None => self.fluxnode_record(collateral)?,
+                    None => self.connect_fluxnode_record(collateral)?,
                 };
                 let Some(mut record) = current else {
                     // Node was expired or had its collateral spent in this same block.
@@ -5174,7 +5166,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     continue;
                 }
                 if let std::collections::hash_map::Entry::Vacant(e) = fluxnode_before.entry(key) {
-                    let prev = self.fluxnode_record(collateral)?;
+                    let prev = self.connect_fluxnode_record(collateral)?;
                     e.insert((collateral.clone(), prev));
                 }
                 record.last_paid_height = height as u32;
@@ -5344,35 +5336,18 @@ impl<S: KeyValueStore> ChainState<S> {
             block.header.time,
         )?;
         let block_hash = block.header.hash();
-        if self.options.index_timestamp {
-            let mut logical_ts = block.header.time;
-            if block.header.prev_block != [0u8; 32] {
-                match self.block_logical_time(&block.header.prev_block) {
-                    Ok(Some(prev_ts)) => {
-                        if logical_ts <= prev_ts {
-                            logical_ts = prev_ts.saturating_add(1);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        fluxd_log::log_warn!(
-                            "failed to read previous block logical timestamp: {}",
-                            err
-                        );
-                    }
-                }
+        if indexes.contains(SecondaryIndex::Timestamp) {
+            let previous = if height == 0 {
+                None
+            } else {
+                self.read_block_logical_time(&block.header.prev_block)?
+            };
+            if height > 0 && previous.is_none() {
+                indexes.remove(SecondaryIndex::Timestamp);
+            } else {
+                put_timestamp(&mut batch, &block_hash, block.header.time, previous);
+                timestamp_index_ops = timestamp_index_ops.saturating_add(2);
             }
-            let mut ts_key = Vec::with_capacity(36);
-            ts_key.extend_from_slice(&logical_ts.to_be_bytes());
-            ts_key.extend_from_slice(&block_hash);
-            timestamp_index_ops = timestamp_index_ops.saturating_add(1);
-            batch.put(Column::TimestampIndex, ts_key, Vec::new());
-            timestamp_index_ops = timestamp_index_ops.saturating_add(1);
-            batch.put(
-                Column::BlockTimestamp,
-                block_hash.to_vec(),
-                logical_ts.to_be_bytes().to_vec(),
-            );
         }
         if self.options.store_block_headers {
             timestamp_index_ops = timestamp_index_ops.saturating_add(1);
@@ -5383,7 +5358,7 @@ impl<S: KeyValueStore> ChainState<S> {
             );
         }
 
-        if self.options.index_tx {
+        if indexes.contains(SecondaryIndex::Tx) {
             let index_start = Instant::now();
             for (index, txid) in txids.iter().enumerate() {
                 let tx_location = TxLocation {
@@ -5396,23 +5371,20 @@ impl<S: KeyValueStore> ChainState<S> {
             index_time += index_start.elapsed();
         }
 
-        if self.options.block_filter_index {
+        if indexes.contains(SecondaryIndex::BlockFilter) {
             let index_start = Instant::now();
             let prev_filter_header = if height == 0 || block.header.prev_block == [0u8; 32] {
                 Some([0u8; 32])
             } else {
-                self.block_filter_header(&block.header.prev_block)?
+                self.read_block_filter_header(&block.header.prev_block)?
                     .map(|(_, header)| header)
             };
             if let Some(prev_header) = prev_filter_header {
-                let spent_slices: Vec<&[u8]> = if capture_filter_scripts {
-                    filter_spent_scripts.iter().map(Vec::as_slice).collect()
-                } else {
-                    undo.spent
-                        .iter()
-                        .map(|spent| spent.entry.script_pubkey.as_slice())
-                        .collect()
-                };
+                let spent_slices: Vec<&[u8]> = undo
+                    .spent
+                    .iter()
+                    .map(|spent| spent.entry.script_pubkey.as_slice())
+                    .collect();
                 let filter = crate::gcs_filter::BasicBlockFilter::from_block_with_script_slices(
                     &block_hash,
                     block,
@@ -5426,6 +5398,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 batch.put(Column::BlockFilter, block_hash, filter.content);
                 batch.put(Column::BlockFilterHeader, block_hash, header_record);
             } else {
+                indexes.remove(SecondaryIndex::BlockFilter);
                 fluxd_log::log_warn!(
                     "missing previous block filter header at height {} (prev {}); run --reindex-blockfilterindex to rebuild compact block filters",
                     height,
@@ -5437,64 +5410,71 @@ impl<S: KeyValueStore> ChainState<S> {
 
         let mut entry = header_entry;
         entry.status = status_without_compact_header(status_with_block(entry.status));
+        entry.authenticate();
         let index_start = Instant::now();
         header_index_ops = header_index_ops.saturating_add(1);
         self.index.put_header(&mut batch, &block_hash, &entry);
         header_index_ops = header_index_ops.saturating_add(1);
         self.index.set_best_block(&mut batch, &block_hash);
+        indexes.write_at(&mut batch, height, &block_hash);
         header_index_ops = header_index_ops.saturating_add(1);
         self.index.set_height_hash(&mut batch, height, &block_hash);
         index_time += index_start.elapsed();
 
-        let undo_location = if store_undo {
+        {
             let undo_encode_start = Instant::now();
             let undo_bytes = undo.encode_with_checksum(&block.header.prev_block);
             undo_encode_us =
                 undo_encode_us.saturating_add(undo_encode_start.elapsed().as_micros() as u64);
             undo_bytes_total = undo_bytes_total.saturating_add(undo_bytes.len() as u64);
-            let undo_flatfile_start = Instant::now();
-            let undo_location = self.undo.append(&undo_bytes)?;
-            let undo_append_elapsed = undo_flatfile_start.elapsed();
-            flatfile_time += undo_append_elapsed;
-            undo_append_us = undo_append_us.saturating_add(undo_append_elapsed.as_micros() as u64);
-            let undo_file_len = undo_location
-                .offset
-                .checked_add(4)
-                .and_then(|value| value.checked_add(undo_location.len as u64))
-                .ok_or(ChainStateError::ValueOutOfRange)?;
-            self.update_flatfile_meta(
-                &mut batch,
-                FlatFileKind::Undo,
-                undo_location.file_id,
-                undo_file_len,
-                height,
-                block.header.time,
-            )?;
-            batch.put(
-                Column::BlockUndo,
-                block_hash.to_vec(),
-                undo_location.encode(),
-            );
-            Some(undo_location)
-        } else {
-            None
-        };
+            let undo_location = if inline_undo {
+                batch.put(Column::BlockUndo, block_hash, undo_bytes);
+                None
+            } else {
+                let undo_flatfile_start = Instant::now();
+                let undo_location = self.undo.append(&undo_bytes)?;
+                let undo_append_elapsed = undo_flatfile_start.elapsed();
+                flatfile_time += undo_append_elapsed;
+                undo_append_us =
+                    undo_append_us.saturating_add(undo_append_elapsed.as_micros() as u64);
+                let undo_file_len = undo_location
+                    .offset
+                    .checked_add(4)
+                    .and_then(|value| value.checked_add(undo_location.len as u64))
+                    .ok_or(ChainStateError::ValueOutOfRange)?;
+                self.update_flatfile_meta(
+                    &mut batch,
+                    FlatFileKind::Undo,
+                    undo_location.file_id,
+                    undo_file_len,
+                    height,
+                    block.header.time,
+                )?;
+                batch.put(
+                    Column::BlockUndo,
+                    block_hash.to_vec(),
+                    undo_location.encode(),
+                );
+                Some(undo_location)
+            };
 
-        batch.put(
-            Column::BlockIndex,
-            block_hash.to_vec(),
-            BlockIndexEntry {
-                block: location,
-                undo: undo_location,
-                tx_count: block.transactions.len() as u32,
-                status: if undo_location.is_some() {
-                    STATUS_HAVE_DATA | STATUS_HAVE_UNDO
-                } else {
-                    STATUS_HAVE_DATA
-                },
-            }
-            .encode(),
-        );
+            batch.put(
+                Column::BlockIndex,
+                block_hash.to_vec(),
+                BlockIndexEntry {
+                    block: location,
+                    undo: undo_location,
+                    tx_count: block.transactions.len() as u32,
+                    status: STATUS_HAVE_DATA
+                        | if undo_location.is_some() {
+                            STATUS_HAVE_UNDO
+                        } else {
+                            0
+                        },
+                }
+                .encode(),
+            );
+        }
         self.prune_block_undo(height, &mut batch)?;
 
         if let Some(metrics) = connect_metrics {
@@ -5551,6 +5531,7 @@ impl<S: KeyValueStore> ChainState<S> {
             .index
             .get_header(hash)?
             .ok_or(ChainStateError::MissingHeader)?;
+        let mut indexes = self.indexes_at(best_block.height, hash)?;
         let height_u32 =
             u32::try_from(entry.height).map_err(|_| ChainStateError::ValueOutOfRange)?;
         let location = self
@@ -5612,7 +5593,9 @@ impl<S: KeyValueStore> ChainState<S> {
         for (tx_index, tx) in block.transactions.iter().enumerate().rev() {
             let txid = tx.txid()?;
             for (output_index, output) in tx.vout.iter().enumerate() {
-                if is_unspendable(&output.script_pubkey) {
+                if (height_u32 == 0 && txid == GENESIS_COINBASE_TXID)
+                    || is_unspendable(&output.script_pubkey)
+                {
                     continue;
                 }
                 let outpoint = OutPoint {
@@ -5620,7 +5603,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     index: output_index as u32,
                 };
                 self.utxos.delete(&mut batch, &outpoint);
-                if self.options.index_address {
+                if indexes.contains(SecondaryIndex::Address) {
                     self.address_index
                         .delete(&mut batch, &output.script_pubkey, &outpoint);
                     self.address_deltas.delete(
@@ -5640,7 +5623,7 @@ impl<S: KeyValueStore> ChainState<S> {
                     .checked_add(output.value)
                     .ok_or(ChainStateError::ValueOutOfRange)?;
             }
-            if self.options.index_tx {
+            if indexes.contains(SecondaryIndex::Tx) {
                 self.tx_index.delete(&mut batch, &txid);
             }
 
@@ -5655,10 +5638,10 @@ impl<S: KeyValueStore> ChainState<S> {
                             "block undo outpoint mismatch",
                         ));
                     }
-                    if self.options.index_spent {
+                    if indexes.contains(SecondaryIndex::Spent) {
                         self.spent_index.delete(&mut batch, &spent.outpoint);
                     }
-                    if self.options.index_address {
+                    if indexes.contains(SecondaryIndex::Address) {
                         self.address_deltas.delete(
                             &mut batch,
                             &spent.entry.script_pubkey,
@@ -5670,7 +5653,7 @@ impl<S: KeyValueStore> ChainState<S> {
                         );
                     }
                     self.utxos.put(&mut batch, &spent.outpoint, &spent.entry);
-                    if self.options.index_address {
+                    if indexes.contains(SecondaryIndex::Address) {
                         self.address_index.insert(
                             &mut batch,
                             &spent.entry.script_pubkey,
@@ -5725,19 +5708,28 @@ impl<S: KeyValueStore> ChainState<S> {
             ));
         }
 
-        if let Some(ts) = self.block_logical_time(hash)? {
-            let mut ts_key = Vec::with_capacity(36);
-            ts_key.extend_from_slice(&ts.to_be_bytes());
-            ts_key.extend_from_slice(hash);
-            batch.delete(Column::TimestampIndex, ts_key);
-            batch.delete(Column::BlockTimestamp, hash);
+        if indexes.contains(SecondaryIndex::Timestamp) {
+            if let Some(ts) = self.read_block_logical_time(hash)? {
+                let mut ts_key = Vec::with_capacity(36);
+                ts_key.extend_from_slice(&ts.to_be_bytes());
+                ts_key.extend_from_slice(hash);
+                batch.delete(Column::TimestampIndex, ts_key);
+                batch.delete(Column::BlockTimestamp, hash);
+            } else {
+                indexes.remove(SecondaryIndex::Timestamp);
+            }
+            if self.read_block_logical_time(&entry.prev_hash)?.is_none() {
+                indexes.remove(SecondaryIndex::Timestamp);
+            }
         }
-
-        if self.options.block_filter_index
-            || self.store.get(Column::BlockFilterHeader, hash)?.is_some()
-        {
+        if indexes.contains(SecondaryIndex::BlockFilter) {
             batch.delete(Column::BlockFilter, hash);
             batch.delete(Column::BlockFilterHeader, hash);
+            if self.read_block_filter_header(hash)?.is_none()
+                || self.read_block_filter_header(&entry.prev_hash)?.is_none()
+            {
+                indexes.remove(SecondaryIndex::BlockFilter);
+            }
         }
 
         let (
@@ -5783,6 +5775,7 @@ impl<S: KeyValueStore> ChainState<S> {
         batch.put(Column::Meta, SAPLING_TREE_KEY, undo.prev_sapling_tree);
 
         self.index.clear_height_hash(&mut batch, entry.height);
+        indexes.write_at(&mut batch, entry.height - 1, &entry.prev_hash);
         self.index.set_best_block(&mut batch, &entry.prev_hash);
         batch.delete(Column::BlockUndo, hash);
         self.clear_block_index_undo(hash, &mut batch)?;
@@ -5814,10 +5807,6 @@ impl<S: KeyValueStore> ChainState<S> {
         }
         batch.put(Column::Meta, VALUE_POOLS_KEY, value_pools.encode());
 
-        if let Ok(mut cache) = self.header_cache.lock() {
-            cache.insert(*hash, entry.clone());
-        }
-
         Ok(batch)
     }
 
@@ -5827,8 +5816,29 @@ impl<S: KeyValueStore> ChainState<S> {
         }
         let mut batch = WriteBatch::new();
         self.index.set_best_header(&mut batch, hash);
-        self.store.write_batch(&batch)?;
-        Ok(())
+        self.commit_header_rewind(batch)
+    }
+
+    /// Publish the fallback and rejection atomically, then invalidate any
+    /// speculative header downloads built on the old selection.
+    pub fn commit_reorg_header(
+        &self,
+        mut batch: WriteBatch,
+        hash: &Hash256,
+    ) -> Result<(), ChainStateError> {
+        let entry = self
+            .header_entry(hash)?
+            .ok_or(ChainStateError::MissingHeader)?;
+        // A snapshot base can be active without a local block file.
+        if entry.is_failed()
+            || (!entry.has_block() && self.best_block()?.is_none_or(|tip| tip.hash != *hash))
+        {
+            return Err(ChainStateError::CorruptIndex(
+                "invalid reorg fallback header",
+            ));
+        }
+        self.index.set_best_header(&mut batch, hash);
+        self.commit_header_rewind(batch)
     }
 
     /// Rewinds `best_header` to `stop_at` and deletes unbacked blockless compact header hints
@@ -5862,266 +5872,13 @@ impl<S: KeyValueStore> ChainState<S> {
             cursor = prev;
         }
         self.index.set_best_header(&mut batch, stop_at);
-        self.commit_batch(batch)?;
+        self.commit_header_rewind(batch)?;
         Ok(purged)
     }
 
     pub fn commit_batch(&self, batch: WriteBatch) -> Result<(), ChainStateError> {
-        let mut sprout_bytes: Option<Vec<u8>> = None;
-        let mut sapling_bytes: Option<Vec<u8>> = None;
-        let mut utxo_stats_update: Option<Option<UtxoStats>> = None;
-        let mut value_pools_update: Option<Option<ValuePools>> = None;
-        let mut header_cache_updates: Vec<(Hash256, HeaderEntry)> = Vec::new();
-        let mut header_cache_deletes: Vec<Hash256> = Vec::new();
-        let mut saw_unconnected_put = false;
-        let mut saw_unconnected_delete = false;
-        for op in batch.iter() {
-            match op {
-                WriteOp::Put { column, key, value } => match *column {
-                    Column::Meta => {
-                        if key.as_slice() == SPROUT_TREE_KEY {
-                            sprout_bytes = Some(value.as_slice().to_vec());
-                        } else if key.as_slice() == SAPLING_TREE_KEY {
-                            sapling_bytes = Some(value.as_slice().to_vec());
-                        } else if key.as_slice() == UTXO_STATS_KEY {
-                            if let Ok(stats) = UtxoStats::decode(value.as_slice()) {
-                                utxo_stats_update = Some(Some(stats));
-                            }
-                        } else if key.as_slice() == VALUE_POOLS_KEY {
-                            if let Ok(pools) = ValuePools::decode(value.as_slice()) {
-                                value_pools_update = Some(Some(pools));
-                            }
-                        }
-                    }
-                    Column::HeaderIndex => {
-                        let value_bytes = value.as_slice();
-                        if key.as_slice().len() == 32 {
-                            let mut hash = [0u8; 32];
-                            hash.copy_from_slice(key.as_slice());
-                            let entry = decode_header_entry(value_bytes).map_err(|_| {
-                                ChainStateError::CorruptIndex("invalid header index entry in batch")
-                            })?;
-                            header_cache_updates.push((hash, entry));
-                        }
-                    }
-                    Column::UnconnectedBlock => {
-                        saw_unconnected_put = true;
-                    }
-                    _ => {}
-                },
-                WriteOp::Delete { column, key } => match *column {
-                    Column::Meta => {
-                        if key.as_slice() == UTXO_STATS_KEY {
-                            utxo_stats_update = Some(None);
-                        } else if key.as_slice() == VALUE_POOLS_KEY {
-                            value_pools_update = Some(None);
-                        }
-                    }
-                    Column::HeaderIndex => {
-                        if key.as_slice().len() == 32 {
-                            let mut hash = [0u8; 32];
-                            hash.copy_from_slice(key.as_slice());
-                            header_cache_deletes.push(hash);
-                        }
-                    }
-                    Column::UnconnectedBlock => {
-                        saw_unconnected_delete = true;
-                    }
-                    _ => {}
-                },
-            }
-        }
-        self.store.write_batch(&batch)?;
-        if saw_unconnected_put {
-            self.has_unconnected_blocks
-                .store(true, AtomicOrdering::Release);
-        } else if saw_unconnected_delete {
-            let remaining = self
-                .store
-                .has_prefix(Column::UnconnectedBlock, &[])
-                .unwrap_or(true);
-            self.has_unconnected_blocks
-                .store(remaining, AtomicOrdering::Release);
-        }
-        if let Some(updated) = utxo_stats_update {
-            if let Ok(mut cache) = self.utxo_stats_cache.lock() {
-                *cache = Some(updated);
-            }
-        }
-        if let Some(updated) = value_pools_update {
-            if let Ok(mut cache) = self.value_pools_cache.lock() {
-                *cache = Some(updated);
-            }
-        }
-        if sprout_bytes.is_some() || sapling_bytes.is_some() {
-            self.update_shielded_cache(sprout_bytes, sapling_bytes)?;
-        }
-        if !header_cache_updates.is_empty() || !header_cache_deletes.is_empty() {
-            if let Ok(mut cache) = self.header_cache.lock() {
-                for hash in header_cache_deletes {
-                    cache.remove(&hash);
-                }
-                for (hash, entry) in header_cache_updates {
-                    cache.insert(hash, entry);
-                }
-            }
-        }
-        let ops = batch.into_ops();
-        if let Ok(mut meta_cache) = self.file_meta.lock() {
-            let mut next_block_file: Option<u32> = None;
-            let mut next_block_len: Option<u64> = None;
-            let mut next_undo_file: Option<u32> = None;
-            let mut next_undo_len: Option<u64> = None;
-            for op in &ops {
-                match op {
-                    WriteOp::Put { column, key, value } if *column == Column::Meta => {
-                        let k = key.as_slice();
-                        if let Some(file_id) = parse_block_file_info_key(k) {
-                            if let Some(info) = FlatFileInfo::decode(value.as_slice()) {
-                                meta_cache.blocks = Some(TrackedFlatFile { file_id, info });
-                            }
-                        } else if let Some(file_id) = parse_undo_file_info_key(k) {
-                            if let Some(info) = FlatFileInfo::decode(value.as_slice()) {
-                                meta_cache.undo = Some(TrackedFlatFile { file_id, info });
-                            }
-                        } else if k == META_BLOCK_FILES_LAST_FILE_KEY {
-                            next_block_file =
-                                value.as_slice().try_into().ok().map(u32::from_le_bytes);
-                        } else if k == META_BLOCK_FILES_LAST_LEN_KEY {
-                            next_block_len =
-                                value.as_slice().try_into().ok().map(u64::from_le_bytes);
-                        } else if k == META_UNDO_FILES_LAST_FILE_KEY {
-                            next_undo_file =
-                                value.as_slice().try_into().ok().map(u32::from_le_bytes);
-                        } else if k == META_UNDO_FILES_LAST_LEN_KEY {
-                            next_undo_len =
-                                value.as_slice().try_into().ok().map(u64::from_le_bytes);
-                        }
-                    }
-                    WriteOp::Delete { column, key } if *column == Column::Meta => {
-                        let k = key.as_slice();
-                        if let Some(file_id) = parse_block_file_info_key(k) {
-                            if meta_cache.blocks.map(|tracked| tracked.file_id) == Some(file_id) {
-                                meta_cache.blocks = None;
-                            }
-                        } else if let Some(file_id) = parse_undo_file_info_key(k) {
-                            if meta_cache.undo.map(|tracked| tracked.file_id) == Some(file_id) {
-                                meta_cache.undo = None;
-                            }
-                        } else if k == META_BLOCK_FILES_LAST_FILE_KEY
-                            || k == META_BLOCK_FILES_LAST_LEN_KEY
-                        {
-                            meta_cache.blocks_high = None;
-                        } else if k == META_UNDO_FILES_LAST_FILE_KEY
-                            || k == META_UNDO_FILES_LAST_LEN_KEY
-                        {
-                            meta_cache.undo_high = None;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let (Some(f), Some(l)) = (next_block_file, next_block_len) {
-                meta_cache.blocks_high = Some(Some((f, l)));
-            } else if next_block_file.is_some() || next_block_len.is_some() {
-                meta_cache.blocks_high = None;
-            }
-            if let (Some(f), Some(l)) = (next_undo_file, next_undo_len) {
-                meta_cache.undo_high = Some(Some((f, l)));
-            } else if next_undo_file.is_some() || next_undo_len.is_some() {
-                meta_cache.undo_high = None;
-            }
-        }
-        let mut fluxnode_updates: Vec<WriteOp> = Vec::new();
-        let mut fluxnode_key_updates: Vec<(Hash256, Arc<[u8]>)> = Vec::new();
-        let mut fluxnode_key_deletes: Vec<Hash256> = Vec::new();
-        if let Ok(mut cache) = self.utxo_cache.lock() {
-            for op in ops {
-                match op {
-                    WriteOp::Put { column, key, value } => {
-                        if column == Column::Fluxnode {
-                            fluxnode_updates.push(WriteOp::Put { column, key, value });
-                            continue;
-                        }
-                        if column == Column::FluxnodeKey {
-                            if key.as_slice().len() == 32 {
-                                let mut hash = [0u8; 32];
-                                hash.copy_from_slice(key.as_slice());
-                                fluxnode_key_updates
-                                    .push((hash, Arc::from(value.into_vec().into_boxed_slice())));
-                            }
-                            continue;
-                        }
-                        if column != Column::Utxo {
-                            continue;
-                        }
-                        let Some(outpoint_key) = OutPointKey::from_slice(key.as_slice()) else {
-                            continue;
-                        };
-                        cache.insert(outpoint_key, value.into_vec().into_boxed_slice());
-                    }
-                    WriteOp::Delete { column, key } => {
-                        if column == Column::Fluxnode {
-                            fluxnode_updates.push(WriteOp::Delete { column, key });
-                            continue;
-                        }
-                        if column == Column::FluxnodeKey {
-                            if key.as_slice().len() == 32 {
-                                let mut hash = [0u8; 32];
-                                hash.copy_from_slice(key.as_slice());
-                                fluxnode_key_deletes.push(hash);
-                            }
-                            continue;
-                        }
-                        if column != Column::Utxo {
-                            continue;
-                        }
-                        let Some(outpoint_key) = OutPointKey::from_slice(key.as_slice()) else {
-                            continue;
-                        };
-                        cache.remove(&outpoint_key);
-                    }
-                }
-            }
-        }
-        if !fluxnode_key_updates.is_empty() || !fluxnode_key_deletes.is_empty() {
-            if let Ok(mut cache) = self.fluxnode_key_cache.lock() {
-                for key in fluxnode_key_deletes {
-                    cache.remove(&key);
-                }
-                for (key, value) in fluxnode_key_updates {
-                    cache.insert(key, value);
-                }
-            }
-        }
-        if let Ok(mut cache) = self.fluxnode_payments.lock() {
-            if cache.initialized {
-                for update in fluxnode_updates {
-                    match update {
-                        WriteOp::Put { key: _, value, .. } => {
-                            let Ok(record) = FluxnodeRecord::decode(value.as_slice()) else {
-                                return Err(ChainStateError::CorruptIndex(
-                                    "invalid fluxnode record bytes in batch",
-                                ));
-                            };
-                            cache.upsert_record(&record);
-                        }
-                        WriteOp::Delete { key, .. } => {
-                            let Some(outpoint_key) = OutPointKey::from_slice(key.as_slice()) else {
-                                continue;
-                            };
-                            cache.remove_outpoint(&outpoint_key);
-                        }
-                    }
-                }
-            }
-        }
-        if self.options.prune_blocks || self.options.prune_undo {
-            if let Err(err) = self.prune_flatfiles() {
-                fluxd_log::log_warn!("flatfile prune failed: {}", err);
-            }
-        }
-        Ok(())
+        let _writer = consensus_lock(&self.commit_lock);
+        self.commit_batch_inner(batch)
     }
 
     fn meta_u32_le(&self, key: &[u8]) -> Result<Option<u32>, ChainStateError> {
@@ -6139,7 +5896,7 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     /// Flushes and fsyncs active block and undo flatfiles without syncing the KV store.
-    pub(crate) fn sync_flatfiles(&self) -> Result<(), ChainStateError> {
+    pub fn sync_flatfiles(&self) -> Result<(), ChainStateError> {
         self.blocks.sync()?;
         self.undo.sync()?;
         Ok(())
@@ -6193,6 +5950,8 @@ impl<S: KeyValueStore> ChainState<S> {
 
         if let Some(pruned_blocks) = self.meta_u32_le(META_BLOCK_FILES_PRUNED_FILE_KEY)? {
             if pruned_blocks > 0 {
+                // A crash can interrupt pruning between the DB sync and marker creation.
+                self.blocks.mark_pruned()?;
                 stats.block_files_recovered = stats
                     .block_files_recovered
                     .saturating_add(self.blocks.remove_files_below(pruned_blocks)?);
@@ -6228,10 +5987,17 @@ impl<S: KeyValueStore> ChainState<S> {
                         "best tip undo flatfile location out of bounds",
                     ));
                 }
+            } else if self.store.get(Column::BlockUndo, &tip.hash)?.is_some() {
+                let header = self
+                    .index
+                    .get_header(&tip.hash)?
+                    .ok_or(ChainStateError::MissingHeader)?;
+                self.read_block_undo(&tip.hash, &header.prev_hash)?;
             }
         }
 
-        if let Ok(mut meta_cache) = self.file_meta.lock() {
+        {
+            let mut meta_cache = consensus_lock(&self.file_meta);
             meta_cache.blocks = None;
             meta_cache.undo = None;
         }
@@ -6241,7 +6007,22 @@ impl<S: KeyValueStore> ChainState<S> {
 
     fn block_retention(tip_height: i64) -> i64 {
         const BIP159_MIN_BLOCKS_TO_KEEP: i64 = 288;
-        max_reorg_depth(tip_height).max(BIP159_MIN_BLOCKS_TO_KEEP)
+        Self::undo_retention(tip_height).max(BIP159_MIN_BLOCKS_TO_KEEP)
+    }
+
+    // Start saving undo and raw blocks before the PoN transition, so the larger
+    // window is already available at its first height. Shrink it incrementally
+    // afterwards instead of dropping thousands of rows in one block.
+    fn undo_retention(height: i64) -> i64 {
+        use fluxd_consensus::constants::{
+            PON_REORG_END_HEIGHT, PON_REORG_LENGTH, PON_REORG_START_HEIGHT,
+        };
+        let reserve = if height < PON_REORG_START_HEIGHT {
+            PON_REORG_LENGTH - (PON_REORG_START_HEIGHT - height)
+        } else {
+            PON_REORG_LENGTH - (height - PON_REORG_END_HEIGHT).max(0) * 32
+        };
+        max_reorg_depth(height).max(reserve)
     }
 
     fn prune_flatfiles(&self) -> Result<(), ChainStateError> {
@@ -6254,7 +6035,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let tip_height = i64::from(tip.height);
         let keep_blocks = Self::block_retention(tip_height);
         let prune_height = tip_height - (keep_blocks + 1);
-        if prune_height < 0 {
+        if prune_height < 0 || self.reorg_fallback()?.is_some() {
             return Ok(());
         }
         let prune_height =
@@ -6267,6 +6048,49 @@ impl<S: KeyValueStore> ChainState<S> {
             self.prune_flatfiles_kind(FlatFileKind::Undo, prune_height)?;
         }
 
+        Ok(())
+    }
+
+    /// One undo file can span millions of heights. Old IBD releases skipped
+    /// writes, and the current overlay can keep undo inline. Expiry already
+    /// removes both pointers per block, so walk just the remaining undo rows,
+    /// including any left behind by a legacy change in the reorg window.
+    fn stage_expired_undo_files(
+        &self,
+        first: u32,
+        end: u32,
+        batch: &mut WriteBatch,
+    ) -> Result<(), ChainStateError> {
+        let mut expired = Vec::new();
+        self.store
+            .for_each_prefix(Column::BlockUndo, &[], &mut |key, value| {
+                if value.len() == 16 {
+                    let location = FileLocation::decode(value)
+                        .ok_or_else(|| StoreError::Backend("invalid undo location".to_string()))?;
+                    if (first..end).contains(&location.file_id) {
+                        let hash: Hash256 = key
+                            .try_into()
+                            .map_err(|_| StoreError::Backend("invalid undo key".to_string()))?;
+                        expired.push((hash, location));
+                    }
+                }
+                Ok(())
+            })?;
+        // Do not nest storage reads inside an overlay iterator. Both pointers
+        // are cleared in the same durable batch as the prune cursor.
+        for (hash, location) in expired {
+            if let Some(mut entry) = self.block_index_entry(&hash)? {
+                if entry.undo.is_some_and(|indexed| indexed != location) {
+                    return Err(ChainStateError::CorruptIndex(
+                        "undo location mismatch while pruning",
+                    ));
+                }
+                entry.undo = None;
+                entry.status &= !STATUS_HAVE_UNDO;
+                batch.put(Column::BlockIndex, hash, entry.encode());
+            }
+            batch.delete(Column::BlockUndo, hash);
+        }
         Ok(())
     }
 
@@ -6310,8 +6134,10 @@ impl<S: KeyValueStore> ChainState<S> {
                 break;
             }
 
-            // Clear BlockIndex availability bits before unlinking files on disk.
-            if info.height_first >= 0 && info.height_last >= info.height_first {
+            if matches!(kind, FlatFileKind::Blocks)
+                && info.height_first >= 0
+                && info.height_last >= info.height_first
+            {
                 for h in info.height_first..=info.height_last {
                     let Some(hash) = self.index.height_hash(h)? else {
                         continue;
@@ -6319,31 +6145,18 @@ impl<S: KeyValueStore> ChainState<S> {
                     let Some(mut entry) = self.block_index_entry(&hash)? else {
                         continue;
                     };
-                    match kind {
-                        FlatFileKind::Blocks => {
-                            if entry.block.file_id == next_file_id
-                                && (entry.status & STATUS_HAVE_DATA) != 0
-                            {
-                                // Legacy lite stores did not retain headers separately. Save
-                                // the verified header before removing its last local copy.
-                                if self.store.get(Column::BlockHeader, &hash)?.is_none() {
-                                    let bytes = self
-                                        .block_header_bytes(&hash)?
-                                        .ok_or(ChainStateError::MissingHeader)?;
-                                    batch.put(Column::BlockHeader, hash, bytes);
-                                }
-                                entry.status &= !STATUS_HAVE_DATA;
-                                batch.put(Column::BlockIndex, hash, entry.encode());
-                            }
+                    if entry.block.file_id == next_file_id && (entry.status & STATUS_HAVE_DATA) != 0
+                    {
+                        // Legacy lite stores did not retain headers separately. Save
+                        // the verified header before removing its last local copy.
+                        if self.store.get(Column::BlockHeader, &hash)?.is_none() {
+                            let bytes = self
+                                .block_header_bytes(&hash)?
+                                .ok_or(ChainStateError::MissingHeader)?;
+                            batch.put(Column::BlockHeader, hash, bytes);
                         }
-                        FlatFileKind::Undo => {
-                            if entry.undo.is_some_and(|loc| loc.file_id == next_file_id) {
-                                entry.undo = None;
-                                entry.status &= !STATUS_HAVE_UNDO;
-                                batch.put(Column::BlockIndex, hash, entry.encode());
-                                batch.delete(Column::BlockUndo, hash);
-                            }
-                        }
+                        entry.status &= !STATUS_HAVE_DATA;
+                        batch.put(Column::BlockIndex, hash, entry.encode());
                     }
                 }
             }
@@ -6361,6 +6174,10 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(());
         }
 
+        if matches!(kind, FlatFileKind::Undo) {
+            self.stage_expired_undo_files(files_to_unlink[0], next_file_id, &mut batch)?;
+        }
+
         // Flush and fsync active block/undo flatfiles BEFORE writing and syncing DB metadata so
         // flushing an active IBD write-back overlay can never advance durable DB metadata ahead
         // of on-disk flatfile bytes, and sync DB metadata BEFORE unlinking any pruned flatfiles.
@@ -6374,18 +6191,11 @@ impl<S: KeyValueStore> ChainState<S> {
         self.store.sync()?;
 
         if matches!(kind, FlatFileKind::Blocks) {
-            let marker = self.blocks.dir().join(".pruned");
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&marker)
-            {
-                let _ = file.sync_data();
-            }
+            self.blocks.mark_pruned()?;
         }
 
-        if let Ok(mut meta_cache) = self.file_meta.lock() {
+        {
+            let mut meta_cache = consensus_lock(&self.file_meta);
             match kind {
                 FlatFileKind::Blocks => meta_cache.blocks = None,
                 FlatFileKind::Undo => meta_cache.undo = None,
@@ -6393,15 +6203,10 @@ impl<S: KeyValueStore> ChainState<S> {
         }
 
         for file_id in files_to_unlink {
-            let remove_result = match kind {
+            match kind {
                 FlatFileKind::Blocks => self.blocks.remove_file(file_id),
                 FlatFileKind::Undo => self.undo.remove_file(file_id),
-            };
-            match remove_result {
-                Ok(()) => {}
-                Err(FlatFileError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(ChainStateError::FlatFile(err)),
-            }
+            }?;
         }
 
         Ok(())
@@ -6439,11 +6244,14 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn has_unconnected_blocks(&self) -> bool {
-        self.has_unconnected_blocks.load(AtomicOrdering::Acquire)
+        // A false hint must not hide a put already visible in storage.
+        self.store.check_health().is_err()
+            || self.generation() & 1 != 0
+            || self.has_unconnected_blocks.load(AtomicOrdering::Acquire)
     }
 
     pub fn has_unconnected_block(&self, hash: &Hash256) -> Result<bool, ChainStateError> {
-        if !self.has_unconnected_blocks.load(AtomicOrdering::Acquire) {
+        if !self.has_unconnected_blocks() {
             return Ok(false);
         }
         Ok(self.store.has_prefix(Column::UnconnectedBlock, hash)?)
@@ -6453,7 +6261,7 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         hash: &Hash256,
     ) -> Result<Option<Vec<u8>>, ChainStateError> {
-        if !self.has_unconnected_blocks.load(AtomicOrdering::Acquire) {
+        if !self.has_unconnected_blocks() {
             return Ok(None);
         }
         Ok(self.store.get(Column::UnconnectedBlock, hash)?)
@@ -6507,7 +6315,8 @@ impl<S: KeyValueStore> ChainState<S> {
         kind: FlatFileKind,
         file_id: u32,
     ) -> Result<FlatFileInfo, ChainStateError> {
-        if let Ok(cache) = self.file_meta.lock() {
+        let generation = self.generation();
+        if let Some(cache) = self.cache_at(&self.file_meta, generation) {
             let tracked = match kind {
                 FlatFileKind::Blocks => cache.blocks,
                 FlatFileKind::Undo => cache.undo,
@@ -6528,7 +6337,7 @@ impl<S: KeyValueStore> ChainState<S> {
                 .ok_or(ChainStateError::CorruptIndex("invalid flatfile info entry"))?,
             None => FlatFileInfo::default(),
         };
-        if let Ok(mut cache) = self.file_meta.lock() {
+        if let Some(mut cache) = self.cache_at(&self.file_meta, generation) {
             let tracked = TrackedFlatFile { file_id, info };
             match kind {
                 FlatFileKind::Blocks => cache.blocks = Some(tracked),
@@ -6544,7 +6353,8 @@ impl<S: KeyValueStore> ChainState<S> {
         last_file_key: &[u8],
         last_len_key: &[u8],
     ) -> Result<Option<(u32, u64)>, ChainStateError> {
-        if let Ok(cache) = self.file_meta.lock() {
+        let generation = self.generation();
+        if let Some(cache) = self.cache_at(&self.file_meta, generation) {
             let cached = match kind {
                 FlatFileKind::Blocks => cache.blocks_high,
                 FlatFileKind::Undo => cache.undo_high,
@@ -6560,7 +6370,7 @@ impl<S: KeyValueStore> ChainState<S> {
             (Some(prev_file), Some(prev_len)) => Some((prev_file, prev_len)),
             _ => None,
         };
-        if let Ok(mut cache) = self.file_meta.lock() {
+        if let Some(mut cache) = self.cache_at(&self.file_meta, generation) {
             match kind {
                 FlatFileKind::Blocks => cache.blocks_high = Some(high),
                 FlatFileKind::Undo => cache.undo_high = Some(high),
@@ -6758,6 +6568,16 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn block_logical_time(&self, hash: &Hash256) -> Result<Option<u32>, ChainStateError> {
+        if !self.try_index_ready(SecondaryIndex::Timestamp)? {
+            return Ok(None);
+        }
+        self.read_block_logical_time(hash)
+    }
+
+    pub(crate) fn read_block_logical_time(
+        &self,
+        hash: &Hash256,
+    ) -> Result<Option<u32>, ChainStateError> {
         let bytes = match self.store.get(Column::BlockTimestamp, hash)? {
             Some(bytes) => bytes,
             None => return Ok(None),
@@ -6818,22 +6638,32 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     fn prune_block_undo(&self, height: i32, batch: &mut WriteBatch) -> Result<(), ChainStateError> {
-        if height < 0 {
+        if !self.options.prune_undo || height < 0 || self.reorg_fallback()?.is_some() {
             return Ok(());
         }
-        let max_depth = max_reorg_depth(height as i64) as i32;
-        let prune_height = height.saturating_sub(max_depth.saturating_add(1));
-        if prune_height < 0 {
-            return Ok(());
-        }
-        if let Some(hash) = self.index.height_hash(prune_height)? {
-            batch.delete(Column::BlockUndo, hash);
-            self.clear_block_index_undo(&hash, batch)?;
+        let tip = i64::from(height);
+        let start = (tip - Self::undo_retention(tip - 1) - 1).max(0);
+        let end = tip - Self::undo_retention(tip) - 1;
+        self.prune_undo_range(start, end, batch)
+    }
+
+    fn prune_undo_range(
+        &self,
+        start: i64,
+        end: i64,
+        batch: &mut WriteBatch,
+    ) -> Result<(), ChainStateError> {
+        for prune_height in start..=end {
+            if let Some(hash) = self.index.height_hash(prune_height as i32)? {
+                batch.delete(Column::BlockUndo, hash);
+                self.clear_block_index_undo(&hash, batch)?;
+            }
         }
         Ok(())
     }
 
     pub fn scan_timestamp_index(&self) -> Result<Vec<(u32, Hash256)>, ChainStateError> {
+        self.require_index(SecondaryIndex::Timestamp)?;
         let entries = self.store.scan_prefix(Column::TimestampIndex, &[])?;
         let mut out = Vec::with_capacity(entries.len());
         for (key, _) in entries {
@@ -6851,12 +6681,25 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn tx_location(&self, txid: &[u8; 32]) -> Result<Option<TxLocation>, ChainStateError> {
+        if !self.try_index_ready(SecondaryIndex::Tx)? {
+            return Ok(None);
+        }
         self.tx_index.get(txid).map_err(ChainStateError::from)
     }
 
     /// Reads the stored BIP 157/158 basic filter header record `(filter_hash, filter_header)`
     /// for `block_hash` without loading the filter body.
     pub fn block_filter_header(
+        &self,
+        block_hash: &Hash256,
+    ) -> Result<Option<(Hash256, Hash256)>, ChainStateError> {
+        if !self.try_index_ready(SecondaryIndex::BlockFilter)? {
+            return Ok(None);
+        }
+        self.read_block_filter_header(block_hash)
+    }
+
+    pub(crate) fn read_block_filter_header(
         &self,
         block_hash: &Hash256,
     ) -> Result<Option<(Hash256, Hash256)>, ChainStateError> {
@@ -6905,30 +6748,10 @@ impl<S: KeyValueStore> ChainState<S> {
             return Ok(0);
         }
 
-        // Probe whether txindex covers the active chain (genesis + mid + tip) before using the
-        // bounded-memory txindex resolution path; otherwise replay live unspent scripts from
-        // genesis so nodes with `txindex=0` and pruned undo can still rebuild cleanly.
-        let txindex_has_height = |h: i32| -> Result<bool, ChainStateError> {
-            let Some(hash) = self.index.height_hash(h)? else {
-                return Ok(false);
-            };
-            let Some(loc) = self.block_location(&hash)? else {
-                return Ok(false);
-            };
-            let bytes = self.read_block(loc)?;
-            let block = Block::consensus_decode(&bytes)
-                .map_err(|_| ChainStateError::CorruptIndex("invalid block bytes"))?;
-            let Some(cb) = block.transactions.first() else {
-                return Ok(false);
-            };
-            let txid = cb.txid()?;
-            Ok(self.tx_index.get(&txid)?.is_some())
-        };
-        let has_complete_txindex = self.options.index_tx
-            && txindex_has_height(0)?
-            && txindex_has_height(best.height / 2)?
-            && txindex_has_height(best.height)?;
-
+        self.sync_flatfiles()?;
+        IndexCoverage::invalidate(self.store(), &best, &[SecondaryIndex::BlockFilter])?;
+        let has_complete_txindex = self.index_ready(SecondaryIndex::Tx);
+        let mut prev_hash = [0u8; 32];
         let mut live_scripts: HashMap<OutPointKey, Box<[u8]>, FastKeyBuildHasher> =
             HashMap::with_hasher(FastKeyBuildHasher::default());
         let mut tx_script_cache: HashMap<Hash256, Vec<Box<[u8]>>, FastKeyBuildHasher> =
@@ -6955,6 +6778,15 @@ impl<S: KeyValueStore> ChainState<S> {
             let block = Block::consensus_decode(&bytes)
                 .map_err(|_| ChainStateError::CorruptIndex("invalid block bytes"))?;
 
+            if block.header.hash() != hash
+                || block.header.prev_block != prev_hash
+                || block.transactions.is_empty()
+            {
+                return Err(ChainStateError::CorruptIndex(
+                    "filter rebuild chain mismatch",
+                ));
+            }
+            prev_hash = hash;
             let mut spent_scripts: Vec<Vec<u8>> = Vec::new();
             if has_complete_txindex {
                 if let Some(undo) = self.read_block_undo(&hash, &block.header.prev_block)? {
@@ -7041,6 +6873,11 @@ impl<S: KeyValueStore> ChainState<S> {
                                     .ok_or(ChainStateError::CorruptIndex(
                                         "txindex tx offset out of bounds",
                                     ))?;
+                                if prev_tx.txid()? != input.prevout.hash {
+                                    return Err(ChainStateError::CorruptIndex(
+                                        "txindex prevout mismatch during filter rebuild",
+                                    ));
+                                }
                                 let prev_out = prev_tx
                                     .vout
                                     .get(input.prevout.index as usize)
@@ -7145,6 +6982,7 @@ impl<S: KeyValueStore> ChainState<S> {
             self.commit_batch(batch)?;
         }
 
+        self.publish_rebuilt_index(SecondaryIndex::BlockFilter, &best)?;
         Ok(rebuilt)
     }
 
@@ -7152,6 +6990,9 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         outpoint: &OutPoint,
     ) -> Result<Option<SpentIndexValue>, ChainStateError> {
+        if !self.try_index_ready(SecondaryIndex::Spent)? {
+            return Ok(None);
+        }
         self.spent_index
             .get(outpoint)
             .map_err(ChainStateError::from)
@@ -7161,6 +7002,7 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         script_pubkey: &[u8],
     ) -> Result<Vec<OutPoint>, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         Ok(self.address_index.scan(script_pubkey)?)
     }
 
@@ -7168,6 +7010,7 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         script_hash: &Hash256,
     ) -> Result<Vec<OutPoint>, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         Ok(self.address_index.scan_by_script_hash(script_hash)?)
     }
 
@@ -7176,6 +7019,7 @@ impl<S: KeyValueStore> ChainState<S> {
         script_hash: &Hash256,
         visitor: &mut dyn FnMut(OutPoint) -> Result<(), StoreError>,
     ) -> Result<(), ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         self.address_index
             .for_each_by_script_hash(script_hash, visitor)?;
         Ok(())
@@ -7193,15 +7037,14 @@ impl<S: KeyValueStore> ChainState<S> {
         let needles: HashSet<&[u8]> = scripts.iter().map(Vec::as_slice).collect();
         let mut matches = Vec::new();
         let mut visitor = |key: &[u8], value: &[u8]| -> Result<(), StoreError> {
-            let Some(script) = UtxoEntry::encoded_script_pubkey(value) else {
-                return Ok(());
-            };
+            let script = UtxoEntry::encoded_script_pubkey(value).ok_or_else(|| {
+                StoreError::Backend("invalid UTXO entry during script scan".into())
+            })?;
             if !needles.contains(script) {
                 return Ok(());
             }
-            let Some(outpoint_key) = OutPointKey::from_slice(key) else {
-                return Ok(());
-            };
+            let outpoint_key = OutPointKey::from_slice(key)
+                .ok_or_else(|| StoreError::Backend("invalid UTXO key during script scan".into()))?;
             let entry =
                 UtxoEntry::decode(value).map_err(|err| StoreError::Backend(err.to_string()))?;
             matches.push((outpoint_key.to_outpoint(), entry));
@@ -7216,6 +7059,7 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         script_pubkey: &[u8],
     ) -> Result<Vec<crate::address_deltas::AddressDeltaEntry>, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         Ok(self.address_deltas.scan(script_pubkey)?)
     }
 
@@ -7223,6 +7067,7 @@ impl<S: KeyValueStore> ChainState<S> {
         &self,
         script_hash: &Hash256,
     ) -> Result<Vec<crate::address_deltas::AddressDeltaEntry>, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         Ok(self.address_deltas.scan_by_script_hash(script_hash)?)
     }
 
@@ -7235,6 +7080,7 @@ impl<S: KeyValueStore> ChainState<S> {
         index: u32,
         spending: bool,
     ) -> Result<Option<i64>, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         let key = crate::address_deltas::address_delta_key(
             script_hash,
             height,
@@ -7260,6 +7106,7 @@ impl<S: KeyValueStore> ChainState<S> {
         script_hash: &Hash256,
         outpoint: &OutPoint,
     ) -> Result<bool, ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         let key =
             crate::address_index::address_outpoint_key_with_script_hash(script_hash, outpoint);
         Ok(self.store.get(Column::AddressOutpoint, &key)?.is_some())
@@ -7270,6 +7117,7 @@ impl<S: KeyValueStore> ChainState<S> {
         script_pubkey: &[u8],
         visitor: &mut dyn FnMut(crate::address_deltas::AddressDeltaEntry) -> Result<(), StoreError>,
     ) -> Result<(), ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         self.address_deltas.for_each(script_pubkey, visitor)?;
         Ok(())
     }
@@ -7279,6 +7127,7 @@ impl<S: KeyValueStore> ChainState<S> {
         script_hash: &Hash256,
         visitor: &mut dyn FnMut(crate::address_deltas::AddressDeltaEntry) -> Result<(), StoreError>,
     ) -> Result<(), ChainStateError> {
+        self.require_index(SecondaryIndex::Address)?;
         self.address_deltas
             .for_each_by_script_hash(script_hash, visitor)?;
         Ok(())
@@ -7305,7 +7154,8 @@ impl<S: KeyValueStore> ChainState<S> {
         key: OutPointKey,
         cache_stats: &mut UtxoCacheStats,
     ) -> Result<Option<UtxoEntry>, ChainStateError> {
-        if let Ok(mut cache) = self.utxo_cache.lock() {
+        let generation = self.generation();
+        if let Some(mut cache) = self.cache_at(&self.utxo_cache, generation) {
             if let Some(bytes) = cache.get(&key) {
                 cache_stats.hits = cache_stats.hits.saturating_add(1);
                 let entry =
@@ -7328,7 +7178,8 @@ impl<S: KeyValueStore> ChainState<S> {
         key: OutPointKey,
         cache_stats: Option<&mut UtxoCacheStats>,
     ) -> Result<Option<UtxoEntry>, ChainStateError> {
-        if let Ok(mut cache) = self.utxo_cache.lock() {
+        let generation = self.generation();
+        if let Some(mut cache) = self.cache_at(&self.utxo_cache, generation) {
             if let Some(bytes) = cache.get(&key) {
                 if let Some(stats) = cache_stats {
                     stats.hits = stats.hits.saturating_add(1);
@@ -7349,14 +7200,15 @@ impl<S: KeyValueStore> ChainState<S> {
         };
         let entry =
             UtxoEntry::decode(&bytes).map_err(|err| StoreError::Backend(err.to_string()))?;
-        if let Ok(mut cache) = self.utxo_cache.lock() {
+        if let Some(mut cache) = self.cache_at(&self.utxo_cache, generation) {
             cache.insert(key, bytes.into_boxed_slice());
         }
         Ok(Some(entry))
     }
 
     pub fn utxo_stats(&self) -> Result<Option<UtxoStats>, ChainStateError> {
-        if let Ok(cache) = self.utxo_stats_cache.lock() {
+        let generation = self.generation();
+        if let Some(cache) = self.cache_at(&self.utxo_stats_cache, generation) {
             if let Some(cached) = *cache {
                 return Ok(cached);
             }
@@ -7368,21 +7220,19 @@ impl<S: KeyValueStore> ChainState<S> {
             ),
             None => None,
         };
-        if let Ok(mut cache) = self.utxo_stats_cache.lock() {
+        if let Some(mut cache) = self.cache_at(&self.utxo_stats_cache, generation) {
             *cache = Some(result);
         }
         Ok(result)
     }
 
     pub fn ensure_utxo_stats(&self) -> Result<UtxoStats, ChainStateError> {
-        if let Some(stats) = self.utxo_stats()? {
-            return Ok(stats);
-        }
-        let stats = self.compute_utxo_stats()?;
-        let mut batch = WriteBatch::new();
-        batch.put(Column::Meta, UTXO_STATS_KEY, stats.encode());
-        self.commit_batch(batch)?;
-        Ok(stats)
+        self.ensure_aggregate(
+            UTXO_STATS_KEY,
+            || self.utxo_stats(),
+            || self.compute_utxo_stats(),
+            UtxoStats::encode,
+        )
     }
 
     pub fn utxo_stats_or_compute(&self) -> Result<UtxoStats, ChainStateError> {
@@ -7392,118 +7242,9 @@ impl<S: KeyValueStore> ChainState<S> {
         self.compute_utxo_stats()
     }
 
-    pub fn utxo_set_info(&self) -> Result<UtxoSetInfo, ChainStateError> {
-        let best_hash = self.best_block()?.map(|tip| tip.hash).unwrap_or([0u8; 32]);
-        let mut hasher = Sha256::new();
-        hasher.update(best_hash);
-
-        #[derive(Clone)]
-        struct UtxoOutput {
-            vout: u32,
-            value: i64,
-            script_pubkey: Vec<u8>,
-        }
-
-        fn finalize_tx_group(
-            hasher: &mut Sha256,
-            outputs: &mut Vec<UtxoOutput>,
-            info: &mut UtxoSetInfo,
-        ) -> Result<(), StoreError> {
-            if outputs.is_empty() {
-                return Ok(());
-            }
-
-            outputs.sort_by_key(|output| output.vout);
-
-            info.transactions = info
-                .transactions
-                .checked_add(1)
-                .ok_or_else(|| StoreError::Backend("utxo transactions overflow".to_string()))?;
-            info.bytes_serialized = info
-                .bytes_serialized
-                .checked_add(32)
-                .ok_or_else(|| StoreError::Backend("utxo bytes overflow".to_string()))?;
-
-            for output in outputs.iter() {
-                let index = output.vout as u64 + 1;
-                let index_bytes = update_hash_with_varint(hasher, index);
-                info.bytes_serialized = info
-                    .bytes_serialized
-                    .checked_add(index_bytes)
-                    .ok_or_else(|| StoreError::Backend("utxo bytes overflow".to_string()))?;
-
-                hasher.update(output.value.to_le_bytes());
-                let script_len = output.script_pubkey.len() as u64;
-                let script_len_bytes = update_hash_with_compact_size(hasher, script_len);
-                hasher.update(&output.script_pubkey);
-
-                info.bytes_serialized = info
-                    .bytes_serialized
-                    .checked_add(8)
-                    .and_then(|bytes| bytes.checked_add(script_len_bytes))
-                    .and_then(|bytes| bytes.checked_add(script_len))
-                    .ok_or_else(|| StoreError::Backend("utxo bytes overflow".to_string()))?;
-            }
-
-            let end_bytes = update_hash_with_varint(hasher, 0);
-            info.bytes_serialized = info
-                .bytes_serialized
-                .checked_add(end_bytes)
-                .ok_or_else(|| StoreError::Backend("utxo bytes overflow".to_string()))?;
-
-            outputs.clear();
-            Ok(())
-        }
-
-        let mut info = UtxoSetInfo::default();
-        let mut current_txid: Option<[u8; 32]> = None;
-        let mut current_outputs: Vec<UtxoOutput> = Vec::new();
-
-        let mut visitor = |key: &[u8], value: &[u8]| -> Result<(), StoreError> {
-            if key.len() != crate::utxo::OUTPOINT_KEY_LEN {
-                return Err(StoreError::Backend("invalid utxo key length".to_string()));
-            }
-            let mut txid = [0u8; 32];
-            txid.copy_from_slice(&key[..32]);
-            if current_txid.map(|current| current != txid).unwrap_or(true) {
-                finalize_tx_group(&mut hasher, &mut current_outputs, &mut info)?;
-                current_txid = Some(txid);
-            }
-
-            let vout = u32::from_le_bytes([key[32], key[33], key[34], key[35]]);
-            let entry =
-                UtxoEntry::decode(value).map_err(|err| StoreError::Backend(err.to_string()))?;
-            info.txouts = info
-                .txouts
-                .checked_add(1)
-                .ok_or_else(|| StoreError::Backend("utxo txouts overflow".to_string()))?;
-            info.total_amount = info
-                .total_amount
-                .checked_add(entry.value)
-                .ok_or_else(|| StoreError::Backend("utxo total overflow".to_string()))?;
-
-            current_outputs.push(UtxoOutput {
-                vout,
-                value: entry.value,
-                script_pubkey: entry.script_pubkey,
-            });
-            Ok(())
-        };
-
-        self.store
-            .for_each_prefix(Column::Utxo, &[], &mut visitor)?;
-        finalize_tx_group(&mut hasher, &mut current_outputs, &mut info)
-            .map_err(ChainStateError::Store)?;
-
-        let first = hasher.finalize();
-        let second = Sha256::digest(first);
-        info.hash_serialized.copy_from_slice(&second);
-
-        Ok(info)
-    }
-
     pub fn value_pools(&self) -> Result<Option<ValuePools>, ChainStateError> {
-        if let Ok(cache) = self.value_pools_cache.lock() {
+        let generation = self.generation();
+        if let Some(cache) = self.cache_at(&self.value_pools_cache, generation) {
             if let Some(cached) = *cache {
                 return Ok(cached);
             }
@@ -7515,21 +7256,19 @@ impl<S: KeyValueStore> ChainState<S> {
             ),
             None => None,
         };
-        if let Ok(mut cache) = self.value_pools_cache.lock() {
+        if let Some(mut cache) = self.cache_at(&self.value_pools_cache, generation) {
             *cache = Some(result);
         }
         Ok(result)
     }
 
     pub fn ensure_value_pools(&self) -> Result<ValuePools, ChainStateError> {
-        if let Some(pools) = self.value_pools()? {
-            return Ok(pools);
-        }
-        let pools = self.compute_value_pools()?;
-        let mut batch = WriteBatch::new();
-        batch.put(Column::Meta, VALUE_POOLS_KEY, pools.encode());
-        self.commit_batch(batch)?;
-        Ok(pools)
+        self.ensure_aggregate(
+            VALUE_POOLS_KEY,
+            || self.value_pools(),
+            || self.compute_value_pools(),
+            ValuePools::encode,
+        )
     }
 
     pub fn value_pools_or_compute(&self) -> Result<ValuePools, ChainStateError> {
@@ -7554,58 +7293,12 @@ impl<S: KeyValueStore> ChainState<S> {
             Ok(())
         };
         self.store
+            .snapshot()
             .for_each_prefix(Column::Utxo, &[], &mut visitor)?;
         Ok(UtxoStats {
             txouts,
             total_amount,
         })
-    }
-
-    fn compute_value_pools(&self) -> Result<ValuePools, ChainStateError> {
-        let best = match self.best_block()? {
-            Some(tip) => tip,
-            None => return Ok(ValuePools::default()),
-        };
-        if best.height < 0 {
-            return Ok(ValuePools::default());
-        }
-
-        let mut pools = ValuePools::default();
-        let mut last_progress = Instant::now();
-        for height in 0..=best.height {
-            let hash = self
-                .height_hash(height)?
-                .ok_or(ChainStateError::CorruptIndex("missing height index entry"))?;
-            let location = self
-                .block_location(&hash)?
-                .ok_or(ChainStateError::CorruptIndex("missing block index entry"))?;
-            let bytes = self.read_block(location)?;
-            let block = Block::consensus_decode(&bytes)
-                .map_err(|_| ChainStateError::CorruptIndex("invalid block bytes"))?;
-            let (sprout_delta, sapling_delta) = value_pool_deltas(&block)?;
-            pools.sprout = pools
-                .sprout
-                .checked_add(sprout_delta)
-                .ok_or(ChainStateError::ValueOutOfRange)?;
-            pools.sapling = pools
-                .sapling
-                .checked_add(sapling_delta)
-                .ok_or(ChainStateError::ValueOutOfRange)?;
-            if pools.sprout < 0 || pools.sapling < 0 {
-                return Err(ChainStateError::CorruptIndex(
-                    "negative shielded value pool",
-                ));
-            }
-            if height > 0 && height % 100_000 == 0 {
-                fluxd_log::log_info!(
-                    "Rebuilt value pools to height {} (elapsed {:?})",
-                    height,
-                    last_progress.elapsed()
-                );
-                last_progress = Instant::now();
-            }
-        }
-        Ok(pools)
     }
 
     pub fn fluxnode_records(&self) -> Result<Vec<FluxnodeRecord>, ChainStateError> {
@@ -7626,7 +7319,8 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn fluxnode_key_bytes(&self, key: KeyId) -> Result<Option<Arc<[u8]>>, ChainStateError> {
-        if let Ok(mut cache) = self.fluxnode_key_cache.lock() {
+        let generation = self.generation();
+        if let Some(mut cache) = self.cache_at(&self.fluxnode_key_cache, generation) {
             if let Some(bytes) = cache.get(&key.0) {
                 return Ok(Some(bytes));
             }
@@ -7636,7 +7330,7 @@ impl<S: KeyValueStore> ChainState<S> {
             None => return Ok(None),
         };
         let bytes = Arc::from(bytes.into_boxed_slice());
-        if let Ok(mut cache) = self.fluxnode_key_cache.lock() {
+        if let Some(mut cache) = self.cache_at(&self.fluxnode_key_cache, generation) {
             cache.insert(key.0, Arc::clone(&bytes));
         }
         Ok(Some(bytes))
@@ -7647,12 +7341,15 @@ impl<S: KeyValueStore> ChainState<S> {
         collateral: &OutPoint,
     ) -> Result<Option<Arc<[u8]>>, ChainStateError> {
         let key = outpoint_key_bytes(collateral);
-        if let Ok(cache) = self.fluxnode_payments.lock() {
-            if cache.initialized {
-                if let Some(meta) = cache.meta_by_outpoint.get(&key).copied() {
-                    return self.fluxnode_key_bytes(meta.operator_pubkey);
-                }
-            }
+        let operator = {
+            let (_, cache) = self.published_cache(&self.fluxnode_payments)?;
+            cache
+                .meta_by_outpoint
+                .get(&key)
+                .map(|meta| meta.operator_pubkey)
+        };
+        if let Some(operator) = operator {
+            return self.fluxnode_key_bytes(operator);
         }
         let Some(record) = self.fluxnode_record(collateral)? else {
             return Ok(None);
@@ -7815,14 +7512,14 @@ pub struct UtxoStats {
 }
 
 impl UtxoStats {
-    fn encode(self) -> Vec<u8> {
+    pub(crate) fn encode(self) -> Vec<u8> {
         let mut encoder = Encoder::new();
         encoder.write_u64_le(self.txouts);
         encoder.write_i64_le(self.total_amount);
         encoder.into_inner()
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut decoder = Decoder::new(bytes);
         let txouts = decoder.read_u64_le()?;
         let total_amount = decoder.read_i64_le()?;
@@ -7838,6 +7535,10 @@ impl UtxoStats {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UtxoSetInfo {
+    pub height: i32,
+    pub best_block: Hash256,
+    pub value_pools: ValuePools,
+    pub utxo_commitment_v1: Hash256,
     pub transactions: u64,
     pub txouts: u64,
     pub bytes_serialized: u64,
@@ -7966,33 +7667,22 @@ impl ShieldedTreesCache {
 }
 
 impl<S: KeyValueStore> ChainState<S> {
+    fn read_shielded<T>(
+        &self,
+        read: impl FnOnce(&ShieldedTreesCache) -> T,
+    ) -> Result<T, ChainStateError> {
+        let cache = self.fill_derived_cache(&self.shielded_cache, Option::is_some, || {
+            ShieldedTreesCache::load(&self.store).map(Some)
+        })?;
+        Ok(read(cache.as_ref().expect("initialized shielded cache")))
+    }
+
     pub fn sapling_root(&self) -> Result<Hash256, ChainStateError> {
-        let mut cache = self
-            .shielded_cache
-            .lock()
-            .map_err(|_| ChainStateError::CorruptIndex("shielded cache poisoned"))?;
-        if cache.is_none() {
-            *cache = Some(ShieldedTreesCache::load(&self.store)?);
-        }
-        Ok(cache
-            .as_ref()
-            .ok_or(ChainStateError::CorruptIndex("missing shielded cache"))?
-            .sapling_root)
+        self.read_shielded(|cache| cache.sapling_root)
     }
 
     pub fn sapling_tree_bytes(&self) -> Result<Vec<u8>, ChainStateError> {
-        let mut cache = self
-            .shielded_cache
-            .lock()
-            .map_err(|_| ChainStateError::CorruptIndex("shielded cache poisoned"))?;
-        if cache.is_none() {
-            *cache = Some(ShieldedTreesCache::load(&self.store)?);
-        }
-        Ok(cache
-            .as_ref()
-            .ok_or(ChainStateError::CorruptIndex("missing shielded cache"))?
-            .sapling_bytes
-            .clone())
+        self.read_shielded(|cache| cache.sapling_bytes.clone())
     }
 
     pub fn empty_sprout_root() -> Hash256 {
@@ -8000,45 +7690,15 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub fn current_sprout_root(&self) -> Result<Hash256, ChainStateError> {
-        let mut cache = self
-            .shielded_cache
-            .lock()
-            .map_err(|_| ChainStateError::CorruptIndex("shielded cache poisoned"))?;
-        if cache.is_none() {
-            *cache = Some(ShieldedTreesCache::load(&self.store)?);
-        }
-        let cache = cache
-            .as_ref()
-            .ok_or(ChainStateError::CorruptIndex("missing shielded cache"))?;
-        Ok(cache.sprout_root)
+        self.read_shielded(|cache| cache.sprout_root)
     }
 
     pub fn sprout_commitment_count(&self) -> Result<u64, ChainStateError> {
-        let mut cache = self
-            .shielded_cache
-            .lock()
-            .map_err(|_| ChainStateError::CorruptIndex("shielded cache poisoned"))?;
-        if cache.is_none() {
-            *cache = Some(ShieldedTreesCache::load(&self.store)?);
-        }
-        let cache = cache
-            .as_ref()
-            .ok_or(ChainStateError::CorruptIndex("missing shielded cache"))?;
-        Ok(cache.sprout_tree.size() as u64)
+        self.read_shielded(|cache| cache.sprout_tree.size() as u64)
     }
 
     pub fn sapling_commitment_count(&self) -> Result<u64, ChainStateError> {
-        let mut cache = self
-            .shielded_cache
-            .lock()
-            .map_err(|_| ChainStateError::CorruptIndex("shielded cache poisoned"))?;
-        if cache.is_none() {
-            *cache = Some(ShieldedTreesCache::load(&self.store)?);
-        }
-        let cache = cache
-            .as_ref()
-            .ok_or(ChainStateError::CorruptIndex("missing shielded cache"))?;
-        Ok(cache.sapling_tree.size() as u64)
+        self.read_shielded(|cache| cache.sapling_tree.size() as u64)
     }
 
     pub fn sapling_root_after_commitments(
@@ -8065,85 +7725,22 @@ impl<S: KeyValueStore> ChainState<S> {
     fn shielded_cache_snapshot(
         &self,
     ) -> Result<(Hash256, Vec<u8>, Hash256, Vec<u8>), ChainStateError> {
-        let mut cache = self
-            .shielded_cache
-            .lock()
-            .map_err(|_| ChainStateError::CorruptIndex("shielded cache poisoned"))?;
-        if cache.is_none() {
-            *cache = Some(ShieldedTreesCache::load(&self.store)?);
-        }
-        let cache = cache
-            .as_ref()
-            .ok_or(ChainStateError::CorruptIndex("missing shielded cache"))?;
-        Ok((
-            cache.sprout_root,
-            cache.sprout_bytes.clone(),
-            cache.sapling_root,
-            cache.sapling_bytes.clone(),
-        ))
+        self.read_shielded(|cache| {
+            (
+                cache.sprout_root,
+                cache.sprout_bytes.clone(),
+                cache.sapling_root,
+                cache.sapling_bytes.clone(),
+            )
+        })
     }
 
     fn shielded_cache_sprout_tree(&self) -> Result<SproutTree, ChainStateError> {
-        let mut cache = self
-            .shielded_cache
-            .lock()
-            .map_err(|_| ChainStateError::CorruptIndex("shielded cache poisoned"))?;
-        if cache.is_none() {
-            *cache = Some(ShieldedTreesCache::load(&self.store)?);
-        }
-        Ok(cache
-            .as_ref()
-            .ok_or(ChainStateError::CorruptIndex("missing shielded cache"))?
-            .sprout_tree
-            .clone())
+        self.read_shielded(|cache| cache.sprout_tree.clone())
     }
 
     fn shielded_cache_sapling_tree(&self) -> Result<SaplingTree, ChainStateError> {
-        let mut cache = self
-            .shielded_cache
-            .lock()
-            .map_err(|_| ChainStateError::CorruptIndex("shielded cache poisoned"))?;
-        if cache.is_none() {
-            *cache = Some(ShieldedTreesCache::load(&self.store)?);
-        }
-        Ok(cache
-            .as_ref()
-            .ok_or(ChainStateError::CorruptIndex("missing shielded cache"))?
-            .sapling_tree
-            .clone())
-    }
-
-    fn update_shielded_cache(
-        &self,
-        sprout_bytes: Option<Vec<u8>>,
-        sapling_bytes: Option<Vec<u8>>,
-    ) -> Result<(), ChainStateError> {
-        let mut cache = self
-            .shielded_cache
-            .lock()
-            .map_err(|_| ChainStateError::CorruptIndex("shielded cache poisoned"))?;
-        if cache.is_none() {
-            *cache = Some(ShieldedTreesCache::load(&self.store)?);
-        }
-        let cache = cache
-            .as_mut()
-            .ok_or(ChainStateError::CorruptIndex("missing shielded cache"))?;
-
-        if let Some(bytes) = sprout_bytes {
-            let tree = sprout_tree_from_bytes(&bytes)
-                .map_err(|_| ChainStateError::CorruptIndex("invalid sprout tree"))?;
-            cache.sprout_root = sprout_root_hash(&tree);
-            cache.sprout_tree = tree;
-            cache.sprout_bytes = bytes;
-        }
-        if let Some(bytes) = sapling_bytes {
-            let tree = sapling_tree_from_bytes(&bytes)
-                .map_err(|_| ChainStateError::CorruptIndex("invalid sapling tree"))?;
-            cache.sapling_root = sapling_root_hash(&tree);
-            cache.sapling_tree = tree;
-            cache.sapling_bytes = bytes;
-        }
-        Ok(())
+        self.read_shielded(|cache| cache.sapling_tree.clone())
     }
 }
 
@@ -8355,7 +7952,7 @@ fn expected_pon_bits<S: KeyValueStore>(
     let prev_entry = header_entry_with_pending(state, pending, prev_hash)?
         .ok_or(ChainStateError::MissingHeader)?;
 
-    let activation_height = params.upgrades[UpgradeIndex::Pon.as_usize()].activation_height;
+    let activation_height = params.pon_schedule_origin();
     let lookback_window = params.pon_difficulty_window as i32;
     if height < activation_height {
         return Ok(prev_entry.bits);
@@ -8755,17 +8352,14 @@ fn hex_to_bytes(input: &str) -> Option<Vec<u8>> {
 
 fn hex_to_bytes_cached(input: &'static str) -> Option<Arc<[u8]>> {
     let cache = HEX_BYTES_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut cache) = cache.lock() {
-        if let Some(bytes) = cache.get(input) {
-            return Some(Arc::clone(bytes));
-        }
-        let bytes = hex_to_bytes(input)?;
-        let bytes = Arc::from(bytes.into_boxed_slice());
-        cache.insert(input, Arc::clone(&bytes));
-        return Some(bytes);
+    let mut cache = consensus_lock(cache);
+    if let Some(bytes) = cache.get(input) {
+        return Some(Arc::clone(bytes));
     }
     let bytes = hex_to_bytes(input)?;
-    Some(Arc::from(bytes.into_boxed_slice()))
+    let bytes = Arc::from(bytes.into_boxed_slice());
+    cache.insert(input, Arc::clone(&bytes));
+    Some(bytes)
 }
 
 fn read_script_op<'a>(script: &'a [u8], cursor: &mut usize) -> Option<(u8, &'a [u8])> {
@@ -8917,6 +8511,9 @@ fn fluxnode_benchmark_message(confirm: &FluxnodeConfirmTx) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    mod block_windows;
+    mod script_scheduling;
+
     use super::*;
     use fluxd_consensus::money::COIN;
     use fluxd_consensus::params::{chain_params, Network};
@@ -8958,7 +8555,7 @@ mod tests {
         }
     }
 
-    fn make_tx(vin: Vec<TxIn>, vout: Vec<TxOut>) -> Transaction {
+    pub(super) fn make_tx(vin: Vec<TxIn>, vout: Vec<TxOut>) -> Transaction {
         Transaction {
             f_overwintered: false,
             version: 1,
@@ -9776,6 +9373,7 @@ mod tests {
             value: 50,
             script_pubkey: seed_script.clone(),
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         let mut seed_batch = WriteBatch::new();
@@ -10030,6 +9628,7 @@ mod tests {
             value: 50,
             script_pubkey: seed_script.clone(),
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         let mut seed_batch = WriteBatch::new();
@@ -10191,6 +9790,7 @@ mod tests {
             value: 1_000 * COIN,
             script_pubkey: p2pkh_script_for_pubkey(&collateral_pubkey.serialize()),
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         store
@@ -10275,6 +9875,7 @@ mod tests {
             value: 1_000 * COIN,
             script_pubkey: p2pkh_script_for_pubkey(&collateral_pubkey.serialize()),
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         store
@@ -10515,6 +10116,7 @@ mod tests {
             value: 1_000 * COIN,
             script_pubkey: p2pkh_script_for_pubkey(&collateral_pubkey.serialize()),
             height: 0,
+            tx_version: None,
             is_coinbase: false,
         };
         store
@@ -10629,6 +10231,7 @@ mod tests {
             value: 1_000 * COIN,
             script_pubkey: p2pkh_script_for_pubkey(&collateral_pubkey.serialize()),
             height: 2_019_000,
+            tx_version: None,
             is_coinbase: false,
         };
         store
@@ -10945,6 +10548,7 @@ mod tests {
                     value: 1_000 * COIN,
                     script_pubkey: vec![0x51],
                     height: 0,
+                    tx_version: None,
                     is_coinbase: false,
                 }
                 .encode(),
@@ -11100,6 +10704,7 @@ mod tests {
                     value: 40_000 * COIN,
                     script_pubkey: vec![0x51],
                     height: 0,
+                    tx_version: None,
                     is_coinbase: false,
                 }
                 .encode(),
@@ -11337,6 +10942,7 @@ mod tests {
                     value: 40_000 * COIN,
                     script_pubkey: vec![0x51],
                     height: 0,
+                    tx_version: None,
                     is_coinbase: false,
                 }
                 .encode(),
@@ -11409,6 +11015,7 @@ mod tests {
 
         // Seed a Started record, then apply INITIAL_CONFIRM with non-UTF-8 raw IP `R = b"1.2.3.4:\xff"`
         // through `apply_fluxnode_tx` so raw IP storage, encode, and decode are exercised end-to-end.
+        let key_id = fluxd_fluxnode::storage::dedupe_key(&operator_pubkey.serialize());
         let started = FluxnodeRecord {
             collateral: collateral_outpoint.clone(),
             status: FluxnodeStatus::Started,
@@ -11418,8 +11025,8 @@ mod tests {
             last_confirmed_height: 0,
             last_paid_height: 0,
             collateral_value: 40_000 * COIN,
-            operator_pubkey: KeyId([0x11; 32]),
-            collateral_pubkey: None,
+            operator_pubkey: key_id,
+            collateral_pubkey: Some(key_id),
             p2sh_script: None,
             delegates: None,
             ip: String::new(),
@@ -11491,6 +11098,96 @@ mod tests {
                 &mut start_meta,
             )
             .expect("lossy UTF-8 string differs from raw non-UTF-8 bytes and passes as IP change");
+
+        // The same block pays and updates the node. Payment must use the
+        // in-block update, while undo must keep the original IP bytes.
+        params.fluxnode.start_payments_height = 1;
+        params.consensus.checkpoints.clear();
+        let prev = [0x91; 32];
+        let height = 210;
+        let header = BlockHeader {
+            version: CURRENT_VERSION,
+            prev_block: prev,
+            merkle_root: [0x34; 32],
+            final_sapling_root: [0; 32],
+            time: 1_700_000_030,
+            bits: 0x207fffff,
+            nonce: [0; 32],
+            solution: vec![],
+            nodes_collateral: OutPoint::null(),
+            block_sig: vec![],
+        };
+        let hash = header.hash();
+        let mut seed = WriteBatch::new();
+        let mut parent = make_header_entry([0; 32], height - 1, header.time - 30, header.bits);
+        parent.status = status_with_block(parent.status);
+        chainstate.index.put_header(&mut seed, &prev, &parent);
+        chainstate.index.set_best_block(&mut seed, &prev);
+        chainstate
+            .index
+            .set_height_hash(&mut seed, height - 1, &prev);
+        chainstate.index.put_header(
+            &mut seed,
+            &hash,
+            &make_header_entry(prev, height, header.time, header.bits),
+        );
+        seed.put(
+            Column::Meta,
+            VALUE_POOLS_KEY,
+            ValuePools::default().encode(),
+        );
+        seed.put(Column::FluxnodeKey, key_id.0, operator_pubkey.serialize());
+        chainstate.commit_batch(seed).unwrap();
+
+        let subsidy = block_subsidy(height, &params.consensus);
+        let coinbase = make_tx(
+            vec![TxIn {
+                prevout: OutPoint::null(),
+                script_sig: vec![2, 210, 0],
+                sequence: u32::MAX,
+            }],
+            vec![TxOut {
+                value: fluxnode_subsidy(height, subsidy, 3, &params.consensus),
+                script_pubkey: p2pkh_script_for_pubkey(&operator_pubkey.serialize()),
+            }],
+        );
+        let block = Block {
+            header,
+            transactions: vec![coinbase, lossy_tx],
+        };
+        let txids = [block.transactions[0].txid().unwrap(), lossy_txid];
+        let sigs = preverify_block_fluxnode_sigs(&block, &txids, &BENCH_KEYS);
+        let batch = chainstate
+            .connect_block_with_preverified(
+                &block,
+                height,
+                &params,
+                &ValidationFlags::default(),
+                true,
+                Some(&txids),
+                Some(&sigs),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        chainstate.commit_batch(batch).unwrap();
+        let updated = chainstate
+            .fluxnode_record(&collateral_outpoint)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.ip_bytes(), lossy_ip.as_bytes());
+        assert_eq!(updated.last_paid_height, height as u32);
+        assert_eq!(updated.last_confirmed_height, height as u32);
+        let undo = chainstate.disconnect_block(&hash).unwrap();
+        chainstate.commit_batch(undo).unwrap();
+        assert_eq!(
+            chainstate
+                .connect_fluxnode_record(&collateral_outpoint)
+                .unwrap(),
+            Some(stored)
+        );
     }
 
     #[test]
@@ -12074,6 +11771,7 @@ mod tests {
                 value: 1_000,
                 script_pubkey: p2sh_spk.clone(),
                 height: 0,
+                tx_version: None,
                 is_coinbase: false,
             };
             chainstate.utxos.put(&mut seed_batch, &outpoint, &entry);
@@ -12317,6 +12015,7 @@ mod tests {
                 value: 1_000,
                 script_pubkey: vec![0x51],
                 height: 0,
+                tx_version: None,
                 is_coinbase: true,
             },
         );
@@ -12495,6 +12194,7 @@ mod tests {
                 value: 1_000 * COIN,
                 script_pubkey: p2pkh_script_for_pubkey(&pk),
                 height: 0,
+                tx_version: None,
                 is_coinbase: false,
             },
         );
@@ -12598,6 +12298,7 @@ mod tests {
                 value: 1_000 * COIN,
                 script_pubkey: p2pkh_script_for_pubkey(&pk_b),
                 height: 0,
+                tx_version: None,
                 is_coinbase: false,
             },
         );
@@ -12622,6 +12323,7 @@ mod tests {
                 value: 999 * COIN,
                 script_pubkey: p2pkh_script_for_pubkey(&pk_a),
                 height: 0,
+                tx_version: None,
                 is_coinbase: false,
             },
         );
@@ -12714,6 +12416,7 @@ mod tests {
                 value: 1_000 * COIN,
                 script_pubkey: spk.clone(),
                 height: 0,
+                tx_version: None,
                 is_coinbase: false,
             },
         );
@@ -14154,7 +13857,31 @@ mod tests {
     }
 
     #[test]
-    fn prune_undo_skips_historical_ibd_undo_and_retains_recent_window() {
+    fn undo_pruning_retains_the_full_transition_window() {
+        use fluxd_consensus::constants::{
+            PON_REORG_END_HEIGHT as END, PON_REORG_LENGTH as LONG, PON_REORG_START_HEIGHT as START,
+        };
+        type State = ChainState<MemoryStore>;
+        assert_eq!(State::undo_retention(50), 40);
+        assert_eq!(State::undo_retention(START - 1), LONG - 1);
+        assert_eq!(State::undo_retention(START), LONG);
+        assert_eq!(State::undo_retention(END), LONG);
+        assert_eq!(State::undo_retention(END + 155), 40);
+        let mut boundary = START - LONG - 1 - State::undo_retention(START - LONG - 1);
+        for height in START - LONG..=END + 200 {
+            let next = height - State::undo_retention(height);
+            assert!(next >= boundary && next <= boundary + 33);
+            assert!(height - next >= max_reorg_depth(height));
+            assert!(State::block_retention(height) >= State::undo_retention(height));
+            if (START..=END).contains(&height) {
+                assert_eq!(height - next, LONG);
+            }
+            boundary = next;
+        }
+    }
+
+    #[test]
+    fn header_lead_cannot_discard_the_applied_tip_undo() {
         assert!(ChainStateOptions::standard().prune_undo);
         assert!(!ChainStateOptions::standard().prune_blocks);
         assert!(ChainStateOptions::full().prune_undo);
@@ -14217,7 +13944,8 @@ mod tests {
         chainstate.index.set_best_header(&mut hdr_batch, &tip_hash);
         chainstate.commit_batch(hdr_batch).expect("commit headers");
 
-        // Connect genesis (height 0, 500 blocks behind header tip): must skip undo flatfile write!
+        // Simulate the same coalescing path used for multi-block IBD.
+        chainstate.set_flatfile_sync_on_append(false);
         let coinbase0 = make_tx(
             vec![TxIn {
                 prevout: OutPoint::null(),
@@ -14242,13 +13970,48 @@ mod tests {
             .block_index_entry(&hash0)
             .expect("read block index")
             .expect("genesis block index");
+        // The status bit describes external undo locations only.
         assert_eq!(idx0.status, STATUS_HAVE_DATA);
         assert!(idx0.undo.is_none());
         assert_eq!(chainstate.undo.file_len(0).expect("undo len"), None);
-        // Startup recovery must accept blocks without undo cleanly.
+        assert!(chainstate.has_block_undo(&hash0).unwrap());
+        assert!(chainstate
+            .read_block_undo(&hash0, &[0; 32])
+            .unwrap()
+            .is_some());
+        chainstate.sync().expect("sync before recovery");
         chainstate
             .recover_flatfiles_on_startup()
-            .expect("recover without historical undo");
+            .expect("recover inline undo");
+        for gap in [304, 305, 500] {
+            let mut batch = WriteBatch::new();
+            let mut tip = chainstate.header_entry(&tip_hash).unwrap().unwrap();
+            tip.height = gap + 1;
+            chainstate.index.put_header(&mut batch, &tip_hash, &tip);
+            let mut block = genesis.clone();
+            block.header.prev_block = hash0;
+            block.header.time += 120;
+            block.header.nonce[0] = gap as u8;
+            block.transactions[0].vin[0].script_sig.push(gap as u8);
+            let hash = block.header.hash();
+            chainstate
+                .insert_headers_batch_with_pow(
+                    &[block.header.clone()],
+                    &params.consensus,
+                    &mut batch,
+                    false,
+                )
+                .unwrap();
+            chainstate.commit_batch(batch).unwrap();
+            let connect = chainstate
+                .connect_block(&block, 1, &params, &flags, true, None, None, None, None)
+                .unwrap();
+            chainstate.commit_batch(connect).unwrap();
+            assert!(chainstate.has_block_undo(&hash).unwrap());
+            let disconnect = chainstate.disconnect_block(&hash).unwrap();
+            chainstate.commit_batch(disconnect).unwrap();
+            assert_eq!(chainstate.best_block().unwrap().unwrap().hash, hash0);
+        }
     }
 
     #[test]
@@ -14652,6 +14415,15 @@ mod tests {
 
     #[test]
     fn prune_flushes_flatfiles_before_overlay_db_sync() {
+        check_prune_sync(false);
+    }
+
+    #[test]
+    fn prune_retains_flatfiles_when_database_sync_is_uncertain() {
+        check_prune_sync(true);
+    }
+
+    fn check_prune_sync(fail_sync: bool) {
         use fluxd_storage::overlay::WriteOverlayStore;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -14660,6 +14432,7 @@ mod tests {
             blocks_dir: std::path::PathBuf,
             undo_dir: std::path::PathBuf,
             sync_calls: AtomicUsize,
+            fail_sync: bool,
         }
 
         impl SyncOrderingStore {
@@ -14742,6 +14515,9 @@ mod tests {
                         path.display()
                     );
                 }
+                if self.fail_sync {
+                    return Err(StoreError::Backend("injected prune journal failure".into()));
+                }
                 self.inner.sync()
             }
         }
@@ -14755,9 +14531,10 @@ mod tests {
             blocks_dir: blocks_dir.clone(),
             undo_dir: undo_dir.clone(),
             sync_calls: AtomicUsize::new(0),
+            fail_sync,
         });
         let overlay = Arc::new(WriteOverlayStore::new(Arc::clone(&tracking)));
-        overlay.enable_buffering();
+        overlay.enable_buffering().unwrap();
 
         // Small max_file_size forces rotation to file 1 after 1-2 blocks while buffered writes
         // remain unflushed in file 1's 256 KiB BufWriter (IBD mode: flatfile_sync_on_append=false).
@@ -14895,10 +14672,16 @@ mod tests {
         );
         assert!(overlay.has_dirty(), "expected dirty overlay before pruning");
 
-        // Trigger pruning; SyncOrderingStore::sync() asserts flatfiles are durable BEFORE DB sync.
-        chainstate
-            .prune_flatfiles_kind(FlatFileKind::Blocks, 3)
-            .expect("prune blocks");
+        let result = chainstate.prune_flatfiles_kind(FlatFileKind::Blocks, 3);
+        if fail_sync {
+            assert!(result.is_err());
+            assert!(blocks_dir.join("data00000.dat").exists());
+            assert!(!blocks_dir.join(".pruned").exists());
+            assert!(chainstate.sync().is_err());
+            assert_eq!(tracking.sync_calls.load(Ordering::SeqCst), 1);
+        } else {
+            result.expect("prune blocks");
+        }
         assert!(
             tracking.sync_calls.load(Ordering::SeqCst) >= 1,
             "expected pruning to sync underlying store"
@@ -14917,6 +14700,8 @@ mod tests {
         reopened
             .recover_flatfiles_on_startup()
             .expect("startup recovery must succeed after crash immediately following prune");
+        assert!(blocks_dir.join(".pruned").exists());
+        assert!(!blocks_dir.join("data00000.dat").exists());
     }
 
     #[test]

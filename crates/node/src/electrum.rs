@@ -6,10 +6,11 @@
 //!   and optionally standalone (`--esplora-addr`)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use fluxd_chainstate::index_readiness::SecondaryIndex;
 use fluxd_chainstate::state::ChainState;
 use fluxd_chainstate::utxo::UtxoEntry;
 use fluxd_chainstate::validation::ValidationFlags;
@@ -54,15 +55,11 @@ pub const ELECTRUM_IP_COST_BUCKET_MAX: f64 = 400.0;
 pub const ELECTRUM_IP_COST_REFILL_PER_SEC: f64 = 80.0;
 pub const ESPLORA_IP_COST_BUCKET_MAX: f64 = 300.0;
 pub const ESPLORA_IP_COST_REFILL_PER_SEC: f64 = 60.0;
-const MAX_TRACKED_RATE_LIMIT_IPS: usize = 4_096;
-const RATE_LIMIT_IDLE_EVICT_SECS: u64 = 60;
 const MAX_PENDING_SUBSCRIPTION_TXS: usize = 256;
 const MAX_PENDING_SUBSCRIPTION_BLOCKS: usize = 32;
 
-pub const MAX_BLOCK_HEADERS_COUNT: usize = 2016;
 pub const MAX_BLOCK_HEADERS_RAW_BYTES: usize = 256 * 1024;
 pub const MAX_ELECTRUM_BATCH_RESPONSE_BYTES: usize = 1024 * 1024;
-pub const MAX_HEADER_CP_HEIGHT: i32 = 100_000;
 pub const HEADER_CP_CACHE_MAX_ENTRIES: usize = 16;
 pub const HEADER_CP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONCURRENT_CP_TREE_BUILDS: usize = 2;
@@ -515,339 +512,9 @@ impl TouchedScripthashCache {
     }
 }
 
-/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their plain IPv4 form
-/// so dual-stack sockets cannot evade per-IP connection or rate limits.
-pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
-/// Maps client IPs into rate-limit / connection-cap bucket keys:
-/// - IPv4 and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) -> exact IPv4 address
-/// - IPv6 loopback (`::1`) -> exact `::1`
-/// - Remote IPv6 -> `/64` prefix (`a:b:c:d::`) so a single `/64` allocation cannot
-///   evade per-IP connection caps or token buckets by rotating interface IDs.
-pub(crate) fn rate_limit_ip_key(ip: IpAddr) -> IpAddr {
-    match canonical_ip(ip) {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() {
-                IpAddr::V6(v6)
-            } else {
-                let s = v6.segments();
-                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-            }
-        }
-    }
-}
-
-pub(crate) struct PerIpConnTracker {
-    max_per_ip: usize,
-    counts: Mutex<HashMap<IpAddr, usize>>,
-}
-
-impl PerIpConnTracker {
-    pub(crate) fn new(max_per_ip: usize) -> Self {
-        Self {
-            max_per_ip: max_per_ip.max(1),
-            counts: Mutex::new(HashMap::new()),
-        }
-    }
-}
-
-pub(crate) struct PerIpConnPermit {
-    ip: IpAddr,
-    tracker: Arc<PerIpConnTracker>,
-}
-
-impl PerIpConnPermit {
-    pub(crate) fn try_acquire(tracker: Arc<PerIpConnTracker>, ip: IpAddr) -> Option<Self> {
-        let key = rate_limit_ip_key(ip);
-        let mut guard = tracker.counts.lock().ok()?;
-        let count = guard.entry(key).or_insert(0);
-        if *count >= tracker.max_per_ip {
-            return None;
-        }
-        *count += 1;
-        drop(guard);
-        Some(Self { ip: key, tracker })
-    }
-}
-
-impl Drop for PerIpConnPermit {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.tracker.counts.lock() {
-            if let Some(count) = guard.get_mut(&self.ip) {
-                if *count <= 1 {
-                    guard.remove(&self.ip);
-                } else {
-                    *count -= 1;
-                }
-            }
-        }
-    }
-}
-
-struct CostBucket {
-    tokens: f64,
-    last_refill: Instant,
-    capacity: f64,
-    refill_per_sec: f64,
-}
-
-impl CostBucket {
-    fn new_at(capacity: f64, refill_per_sec: f64, now: Instant) -> Self {
-        Self {
-            tokens: capacity,
-            last_refill: now,
-            capacity,
-            refill_per_sec,
-        }
-    }
-
-    fn refill_at(&mut self, now: Instant) {
-        let elapsed = now
-            .saturating_duration_since(self.last_refill)
-            .as_secs_f64();
-        if elapsed > 0.0 {
-            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
-            self.last_refill = now;
-        }
-    }
-
-    fn can_afford_at(&mut self, cost: f64, now: Instant) -> bool {
-        self.refill_at(now);
-        self.tokens >= cost
-    }
-
-    fn try_consume_at(&mut self, cost: f64, now: Instant) -> bool {
-        self.refill_at(now);
-        if self.tokens >= cost {
-            self.tokens -= cost;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn debit_at(&mut self, cost: f64, now: Instant) {
-        if cost <= 0.0 {
-            return;
-        }
-        self.refill_at(now);
-        self.tokens = (self.tokens - cost).max(-self.capacity);
-    }
-}
-
-struct PerIpCostState {
-    global: CostBucket,
-    buckets: HashMap<IpAddr, CostBucket>,
-}
-
-pub(crate) struct PerIpCostTracker {
-    capacity: f64,
-    refill_per_sec: f64,
-    state: Mutex<PerIpCostState>,
-}
-
-impl PerIpCostTracker {
-    pub(crate) fn new(capacity: f64, refill_per_sec: f64) -> Self {
-        Self::new_with_global(
-            capacity,
-            refill_per_sec,
-            capacity * 16.0,
-            refill_per_sec * 16.0,
-        )
-    }
-
-    pub(crate) fn new_with_global(
-        capacity: f64,
-        refill_per_sec: f64,
-        global_capacity: f64,
-        global_refill_per_sec: f64,
-    ) -> Self {
-        Self {
-            capacity,
-            refill_per_sec,
-            state: Mutex::new(PerIpCostState {
-                global: CostBucket::new_at(global_capacity, global_refill_per_sec, Instant::now()),
-                buckets: HashMap::new(),
-            }),
-        }
-    }
-
-    pub(crate) fn try_consume_at(&self, ip: IpAddr, cost: f64, now: Instant) -> bool {
-        let key = rate_limit_ip_key(ip);
-        let Ok(mut guard) = self.state.lock() else {
-            return false;
-        };
-        if !guard.global.can_afford_at(cost, now) {
-            return false;
-        }
-        if !guard.buckets.contains_key(&key) && guard.buckets.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
-            guard.buckets.retain(|_, bucket| {
-                now.saturating_duration_since(bucket.last_refill)
-                    < Duration::from_secs(RATE_LIMIT_IDLE_EVICT_SECS)
-            });
-            if guard.buckets.len() >= MAX_TRACKED_RATE_LIMIT_IPS {
-                if let Some(oldest_ip) = guard
-                    .buckets
-                    .iter()
-                    .min_by_key(|(_, bucket)| bucket.last_refill)
-                    .map(|(k, _)| *k)
-                {
-                    guard.buckets.remove(&oldest_ip);
-                }
-            }
-        }
-        let capacity = self.capacity;
-        let refill_per_sec = self.refill_per_sec;
-        let bucket = guard
-            .buckets
-            .entry(key)
-            .or_insert_with(|| CostBucket::new_at(capacity, refill_per_sec, now));
-        if !bucket.can_afford_at(cost, now) {
-            return false;
-        }
-        let _ = bucket.try_consume_at(cost, now);
-        let _ = guard.global.try_consume_at(cost, now);
-        true
-    }
-
-    pub(crate) fn debit_at(&self, ip: IpAddr, cost: f64, now: Instant) {
-        if cost <= 0.0 {
-            return;
-        }
-        let key = rate_limit_ip_key(ip);
-        let Ok(mut guard) = self.state.lock() else {
-            return;
-        };
-        guard.global.debit_at(cost, now);
-        let capacity = self.capacity;
-        let refill_per_sec = self.refill_per_sec;
-        let bucket = guard
-            .buckets
-            .entry(key)
-            .or_insert_with(|| CostBucket::new_at(capacity, refill_per_sec, now));
-        bucket.debit_at(cost, now);
-    }
-}
-
-fn consume_request_cost(
-    conn_bucket: &mut CostBucket,
-    ip_tracker: &PerIpCostTracker,
-    client_ip: IpAddr,
-    cost: f64,
-) -> bool {
-    let now = Instant::now();
-    if !conn_bucket.can_afford_at(cost, now) {
-        return false;
-    }
-    if !ip_tracker.try_consume_at(client_ip, cost, now) {
-        return false;
-    }
-    conn_bucket.try_consume_at(cost, now)
-}
-
-fn response_byte_cost(response_bytes: usize) -> f64 {
-    if response_bytes <= 4096 {
-        0.0
-    } else {
-        ((response_bytes - 4096) as f64) / 8192.0
-    }
-}
-
-fn charge_response_byte_cost(
-    conn_bucket: &mut CostBucket,
-    ip_tracker: &PerIpCostTracker,
-    client_ip: IpAddr,
-    response_bytes: usize,
-) {
-    let extra = response_byte_cost(response_bytes);
-    if extra > 0.0 {
-        let now = Instant::now();
-        conn_bucket.debit_at(extra, now);
-        ip_tracker.debit_at(client_ip, extra, now);
-    }
-}
-
-fn cp_height_extra_cost(cp_height: i64) -> f64 {
-    if cp_height <= 0 {
-        0.0
-    } else {
-        let bounded = cp_height.min(i64::from(MAX_HEADER_CP_HEIGHT));
-        10.0 + ((bounded as f64) / 2000.0).ceil()
-    }
-}
-
-fn electrum_method_cost(method: &str, params: &[Value]) -> f64 {
-    match method {
-        "server.ping"
-        | "server.version"
-        | "server.banner"
-        | "server.donation_address"
-        | "server.features"
-        | "blockchain.relayfee"
-        | "blockchain.scripthash.unsubscribe" => 1.0,
-        "blockchain.headers.subscribe" | "blockchain.estimatefee" => 2.0,
-        "blockchain.block.header" => {
-            let cp = params.get(1).and_then(Value::as_i64).unwrap_or(0);
-            if cp > 0 {
-                2.0 + cp_height_extra_cost(cp)
-            } else {
-                2.0
-            }
-        }
-        "blockchain.block.headers" => {
-            let count = params
-                .get(1)
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .min(MAX_BLOCK_HEADERS_COUNT as u64);
-            let cp = params.get(2).and_then(Value::as_i64).unwrap_or(0);
-            let base = 3.0 + (count as f64 / 200.0).ceil();
-            base + cp_height_extra_cost(cp)
-        }
-        "blockchain.transaction.get" => {
-            let verbose = params.get(1).and_then(Value::as_bool).unwrap_or(false);
-            if verbose {
-                5.0
-            } else {
-                2.0
-            }
-        }
-        "blockchain.transaction.get_merkle"
-        | "blockchain.scripthash.get_balance"
-        | "blockchain.scripthash.listunspent"
-        | "blockchain.scripthash.get_history"
-        | "blockchain.scripthash.subscribe"
-        | "mempool.get_fee_histogram" => 5.0,
-        "blockchain.transaction.broadcast" => 10.0,
-        _ => 1.0,
-    }
-}
-
-pub(crate) fn esplora_route_cost(method: &str, path: &str) -> f64 {
-    if method.eq_ignore_ascii_case("POST") {
-        return 10.0;
-    }
-    if (path.contains("/address/") || path.contains("/scripthash/")) && path.contains("/txs") {
-        25.0
-    } else if path.contains("/address/") || path.contains("/scripthash/") {
-        5.0
-    } else if path.contains("/tx/") && !path.ends_with("/hex") && !path.ends_with("/status") {
-        8.0
-    } else if path.contains("/tx/") || path.contains("/block/") || path.contains("/mempool") {
-        3.0
-    } else {
-        1.0
-    }
-}
+pub use fluxd_lightserver::*;
+pub use fluxd_p2p::service::{non_loopback_tor_warning, validate_tor_service_bind};
+pub use fluxd_primitives::hash::scripthash_from_script_pubkey;
 
 /// Shared node context used by both the Electrum TCP server and the Esplora REST API.
 pub struct ElectrumContext<S> {
@@ -862,234 +529,6 @@ pub struct ElectrumContext<S> {
     pub block_announce: broadcast::Sender<Hash256>,
     pub header_cp_cache: Arc<HeaderCheckpointCache>,
     pub touched_cache: Arc<TouchedScripthashCache>,
-}
-
-/// HTTP response returned by [`handle_esplora_route`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EsploraResponse {
-    pub status: &'static str,
-    pub content_type: &'static str,
-    pub body: String,
-}
-
-impl EsploraResponse {
-    fn ok_text(body: impl Into<String>) -> Self {
-        Self {
-            status: "200 OK",
-            content_type: "text/plain; charset=utf-8",
-            body: body.into(),
-        }
-    }
-
-    fn ok_json(value: &Value) -> Self {
-        match serde_json::to_string(value) {
-            Ok(body) => Self {
-                status: "200 OK",
-                content_type: "application/json",
-                body,
-            },
-            Err(err) => Self::internal_error(format!("json encode failed: {err}")),
-        }
-    }
-
-    fn bad_request(message: impl Into<String>) -> Self {
-        Self {
-            status: "400 Bad Request",
-            content_type: "text/plain; charset=utf-8",
-            body: message.into(),
-        }
-    }
-
-    fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: "404 Not Found",
-            content_type: "text/plain; charset=utf-8",
-            body: message.into(),
-        }
-    }
-
-    fn method_not_allowed(message: impl Into<String>) -> Self {
-        Self {
-            status: "405 Method Not Allowed",
-            content_type: "text/plain; charset=utf-8",
-            body: message.into(),
-        }
-    }
-
-    fn payload_too_large(message: impl Into<String>) -> Self {
-        Self {
-            status: "413 Payload Too Large",
-            content_type: "text/plain; charset=utf-8",
-            body: message.into(),
-        }
-    }
-
-    fn too_many_requests(message: impl Into<String>) -> Self {
-        Self {
-            status: "429 Too Many Requests",
-            content_type: "text/plain; charset=utf-8",
-            body: message.into(),
-        }
-    }
-
-    fn service_unavailable(message: impl Into<String>) -> Self {
-        Self {
-            status: "503 Service Unavailable",
-            content_type: "text/plain; charset=utf-8",
-            body: message.into(),
-        }
-    }
-
-    fn internal_error(message: impl Into<String>) -> Self {
-        Self {
-            status: "500 Internal Server Error",
-            content_type: "text/plain; charset=utf-8",
-            body: message.into(),
-        }
-    }
-}
-
-/// Returns a warning string if a light-wallet service is bound to a non-loopback address
-/// while `--tor` privacy mode is active.
-pub fn non_loopback_tor_warning(service: &str, addr: SocketAddr, tor_mode: bool) -> Option<String> {
-    if !tor_mode || addr.ip().is_loopback() {
-        return None;
-    }
-    Some(format!(
-        "Warning: {service} is bound to non-loopback address {addr} while --tor/--proxy privacy mode is active; bind to 127.0.0.1 to avoid exposing light-wallet queries on clearnet"
-    ))
-}
-
-/// Enforces loopback-only binds for unauthenticated HTTP/light-wallet services (`--dashboard-addr`,
-/// `--electrum-addr`, `--esplora-addr`) while `--tor` or `--proxy` privacy mode is active, unless
-/// `allow_non_loopback` (`--allow-non-loopback-in-tor`) is explicitly set.
-pub fn validate_tor_service_bind(
-    service: &str,
-    addr: SocketAddr,
-    privacy_mode: bool,
-    allow_non_loopback: bool,
-) -> Result<Option<String>, String> {
-    if !privacy_mode || addr.ip().is_loopback() {
-        return Ok(None);
-    }
-    if allow_non_loopback {
-        return Ok(Some(format!(
-            "Warning: {service} is bound to non-loopback address {addr} while --tor/--proxy privacy mode is active (--allow-non-loopback-in-tor override enabled); clearnet observers may correlate traffic"
-        )));
-    }
-    Err(format!(
-        "Refusing to bind {service} to non-loopback address {addr} while --tor/--proxy privacy mode is active; \
-         bind to 127.0.0.1 / [::1] or pass --allow-non-loopback-in-tor (allownonloopbackintor=1) to explicitly override"
-    ))
-}
-
-/// Computes the Electrum 1.4 scripthash for a raw `scriptPubKey`:
-/// SHA-256 of the raw script bytes, byte-reversed so direct hex encoding yields the
-/// canonical lowercase 64-character Electrum scripthash string.
-pub fn scripthash_from_script_pubkey(script: &[u8]) -> [u8; 32] {
-    let mut hash = sha256(script);
-    hash.reverse();
-    hash
-}
-
-/// Computes the lowercase 64-character Electrum scripthash hex string for `script`.
-pub fn scripthash_hex_from_script_pubkey(script: &[u8]) -> String {
-    encode_hex(&scripthash_from_script_pubkey(script))
-}
-
-/// Converts an Electrum wire-order scripthash (`reversed(sha256(spk))`) back into the
-/// internal `sha256(spk)` key used by `Column::AddressOutpoint` and `Column::AddressDelta`.
-fn index_key_from_scripthash(scripthash: &[u8; 32]) -> Hash256 {
-    let mut key = *scripthash;
-    key.reverse();
-    key
-}
-
-/// Parses a strict 64-hex-character Electrum scripthash into its 32-byte representation.
-pub fn parse_electrum_scripthash(input: &str) -> Result<[u8; 32], String> {
-    let bytes = decode_strict_32_hex(input).ok_or_else(|| "invalid scripthash".to_string())?;
-    Ok(bytes)
-}
-
-/// Parses a strict 64-hex-character big-endian display hash (txid/block hash) into
-/// internal little-endian `Hash256`.
-pub fn parse_strict_hash256(input: &str) -> Result<Hash256, String> {
-    let mut bytes = decode_strict_32_hex(input).ok_or_else(|| "invalid hash".to_string())?;
-    bytes.reverse();
-    Ok(bytes)
-}
-
-fn decode_strict_32_hex(input: &str) -> Option<[u8; 32]> {
-    if input.len() != 64 || !input.is_ascii() {
-        return None;
-    }
-    let raw = input.as_bytes();
-    let mut out = [0u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(raw[idx * 2])?;
-        let lo = hex_nibble(raw[idx * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-pub fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub fn decode_hex(input: &str) -> Option<Vec<u8>> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) || !trimmed.is_ascii() {
-        return None;
-    }
-    let raw = trimmed.as_bytes();
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    for &[hi_b, lo_b] in raw.as_chunks::<2>().0 {
-        let hi = hex_nibble(hi_b)?;
-        let lo = hex_nibble(lo_b)?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
-/// Computes the Bitcoin/Flux SHA-256d merkle proof branch and root for leaf index `pos`.
-pub fn compute_merkle_branch(hashes: &[Hash256], pos: usize) -> Option<(Vec<Hash256>, Hash256)> {
-    if hashes.is_empty() || pos >= hashes.len() {
-        return None;
-    }
-    let mut level = hashes.to_vec();
-    let mut idx = pos;
-    let mut branch = Vec::new();
-    while level.len() > 1 {
-        if !level.len().is_multiple_of(2) {
-            if let Some(&last) = level.last() {
-                level.push(last);
-            }
-        }
-        branch.push(level[idx ^ 1]);
-        let mut next = Vec::with_capacity(level.len() / 2);
-        for [left, right] in level.as_chunks::<2>().0 {
-            next.push(sha256d_chunks(&[left, right]));
-        }
-        level = next;
-        idx /= 2;
-    }
-    Some((branch, level[0]))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1223,9 +662,9 @@ struct MempoolScripthashView {
 }
 
 fn require_address_index<S: KeyValueStore>(chainstate: &ChainState<S>) -> Result<(), QueryError> {
-    if !chainstate.options().index_address {
+    if !chainstate.index_ready(SecondaryIndex::Address) {
         return Err(QueryError::IndexDisabled(
-            "addressindex is not enabled; start fluxd with --addressindex or --explorer"
+            "addressindex unavailable. Enable --addressindex and rebuild missing history with --reindex-txindex --reindex-addressindex."
                 .to_string(),
         ));
     }
@@ -1642,9 +1081,9 @@ fn lookup_transaction<S: KeyValueStore>(
         .tx_location(txid)
         .map_err(|err| QueryError::Internal(err.to_string()))?
     else {
-        if !ctx.chainstate.options().index_tx {
+        if !ctx.chainstate.index_ready(SecondaryIndex::Tx) {
             return Err(QueryError::IndexDisabled(
-                "txindex is not enabled; start fluxd with --txindex or --explorer (tx not in mempool)"
+                "txindex unavailable. Enable --txindex and rebuild missing history with --reindex-txindex."
                     .to_string(),
             ));
         }
@@ -3575,9 +3014,6 @@ fn resolve_input_prevout<S: KeyValueStore>(
             return Some((prev.script_pubkey, prev.value));
         }
     }
-    if !ctx.chainstate.options().index_tx {
-        return None;
-    }
     let location = ctx.chainstate.tx_location(&outpoint.hash).ok()??;
     let cache_key = location.block.encode();
     if let std::collections::hash_map::Entry::Vacant(slot) = block_cache.entry(cache_key) {
@@ -4356,58 +3792,39 @@ pub(crate) async fn read_http_request_bounded(
     max_body_bytes: usize,
     timeout: Duration,
 ) -> Result<HttpReadOutcome, String> {
-    let mut buffer = Vec::with_capacity(1024);
+    use crate::http_server::{self, BodyError, HeadError};
+
     let mut chunk = [0u8; 2048];
     let deadline = tokio::time::Instant::now() + timeout;
-
-    let header_end = loop {
-        if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            if pos > max_header_bytes {
-                return Ok(HttpReadOutcome::Error(EsploraResponse {
-                    status: "431 Request Header Fields Too Large",
-                    content_type: "text/plain; charset=utf-8",
-                    body: "headers too large".to_string(),
-                }));
-            }
-            break pos;
-        }
-        if buffer.len() >= max_header_bytes + 4 {
+    // Esplora's header limit excludes the terminating CRLF CRLF.
+    let head = match http_server::read_head(
+        stream,
+        deadline,
+        max_header_bytes.saturating_add(4),
+        &mut chunk,
+    )
+    .await
+    {
+        Ok(head) => head,
+        Err(HeadError::TooLarge) => {
             return Ok(HttpReadOutcome::Error(EsploraResponse {
                 status: "431 Request Header Fields Too Large",
                 content_type: "text/plain; charset=utf-8",
                 body: "headers too large".to_string(),
             }));
         }
-        let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
-            .await
-            .map_err(|_| "http read timed out".to_string())?
-            .map_err(|err| err.to_string())?;
-        if read == 0 {
-            if buffer.is_empty() {
-                return Ok(HttpReadOutcome::Empty);
-            }
+        Err(HeadError::Empty) => return Ok(HttpReadOutcome::Empty),
+        Err(HeadError::Incomplete) => {
             return Ok(HttpReadOutcome::Error(EsploraResponse::bad_request(
                 "incomplete HTTP request",
             )));
         }
-        let max_initial_buf = max_header_bytes
-            .saturating_add(4)
-            .saturating_add(max_body_bytes.min(chunk.len()));
-        let allowed = max_initial_buf.saturating_sub(buffer.len());
-        buffer.extend_from_slice(&chunk[..read.min(allowed)]);
+        Err(HeadError::Timeout) => return Err("http read timed out".to_string()),
+        Err(HeadError::Io(err)) => return Err(err.to_string()),
     };
-
-    let header_bytes = &buffer[..header_end];
-    let header_text = String::from_utf8_lossy(header_bytes);
+    let header_text = String::from_utf8_lossy(head.headers());
     let mut lines = header_text.lines();
-    let request_line = lines.next().unwrap_or_default();
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_string();
-    let raw_path = parts.next().unwrap_or("/");
-    let (path, query) = match raw_path.split_once('?') {
-        Some((p, q)) => (p.to_string(), Some(q.to_string())),
-        None => (raw_path.to_string(), None),
-    };
+    let (method, path, query) = http_server::request_line(lines.next().unwrap_or_default());
 
     let mut host: Option<String> = None;
     let mut origin: Option<String> = None;
@@ -4443,58 +3860,45 @@ pub(crate) async fn read_http_request_bounded(
         }
     }
 
-    let body_start = header_end + 4;
-    let mut body = Vec::new();
-    if let Some(expected_len) = content_length {
-        if expected_len > max_body_bytes {
-            return Ok(HttpReadOutcome::Error(EsploraResponse {
-                status: "413 Payload Too Large",
-                content_type: "text/plain; charset=utf-8",
-                body: format!("request body exceeds {max_body_bytes} byte limit"),
-            }));
-        }
-        body.reserve(expected_len);
-        let already = &buffer[body_start..];
-        let take = already.len().min(expected_len);
-        body.extend_from_slice(&already[..take]);
-
-        while body.len() < expected_len {
-            let remaining = expected_len - body.len();
-            let to_read = remaining.min(chunk.len());
-            let read = tokio::time::timeout_at(deadline, stream.read(&mut chunk[..to_read]))
-                .await
-                .map_err(|_| "http body read timed out".to_string())?
-                .map_err(|err| err.to_string())?;
-            if read == 0 {
-                return Ok(HttpReadOutcome::Error(EsploraResponse::bad_request(
-                    "truncated HTTP request body",
-                )));
+    let length = match content_length {
+        Some(len) => len,
+        None if method.eq_ignore_ascii_case("POST") => {
+            if head.buffered_body().is_empty() {
+                return Ok(HttpReadOutcome::Error(EsploraResponse {
+                    status: "411 Length Required",
+                    content_type: "text/plain; charset=utf-8",
+                    body: "Content-Length header is required".to_string(),
+                }));
             }
-            body.extend_from_slice(&chunk[..read]);
+            head.buffered_body().len()
         }
-    } else if method.eq_ignore_ascii_case("POST") {
-        let already = &buffer[body_start..];
-        if already.len() > max_body_bytes {
+        None => 0,
+    };
+    let body = match head
+        .read_body(stream, deadline, length, max_body_bytes, &mut chunk)
+        .await
+    {
+        Ok(body) => body,
+        Err(BodyError::TooLarge) => {
             return Ok(HttpReadOutcome::Error(EsploraResponse {
                 status: "413 Payload Too Large",
                 content_type: "text/plain; charset=utf-8",
                 body: format!("request body exceeds {max_body_bytes} byte limit"),
             }));
         }
-        if already.is_empty() {
-            return Ok(HttpReadOutcome::Error(EsploraResponse {
-                status: "411 Length Required",
-                content_type: "text/plain; charset=utf-8",
-                body: "Content-Length header is required".to_string(),
-            }));
+        Err(BodyError::Truncated) => {
+            return Ok(HttpReadOutcome::Error(EsploraResponse::bad_request(
+                "truncated HTTP request body",
+            )));
         }
-        body.extend_from_slice(already);
-    }
+        Err(BodyError::Timeout) => return Err("http body read timed out".to_string()),
+        Err(BodyError::Io(err)) => return Err(err.to_string()),
+    };
 
     Ok(HttpReadOutcome::Request(ParsedHttpRequest {
-        method,
-        path,
-        query,
+        method: method.to_string(),
+        path: path.to_string(),
+        query: query.map(str::to_string),
         host,
         origin,
         sec_fetch_site,
@@ -4504,19 +3908,15 @@ pub(crate) async fn read_http_request_bounded(
 }
 
 fn format_http_response(resp: &EsploraResponse) -> Vec<u8> {
-    let mut header = String::new();
-    header.push_str("HTTP/1.1 ");
-    header.push_str(resp.status);
-    header.push_str("\r\nContent-Type: ");
-    header.push_str(resp.content_type);
-    header.push_str(
-        "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nContent-Length: ",
-    );
-    header.push_str(&resp.body.len().to_string());
-    header.push_str("\r\n\r\n");
-    let mut bytes = header.into_bytes();
-    bytes.extend_from_slice(resp.body.as_bytes());
-    bytes
+    crate::http_server::response(
+        resp.status,
+        [
+            ("Content-Type", resp.content_type),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ],
+        &resp.body,
+    )
 }
 
 #[cfg(test)]
@@ -4947,92 +4347,6 @@ mod tests {
             block2_hash,
             coinbase_value,
         }
-    }
-
-    #[test]
-    fn electrum_scripthash_matches_protocol_test_vectors() {
-        // Satoshi genesis P2PKH scriptPubKey (1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa).
-        let genesis_p2pkh =
-            decode_hex("76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac").expect("decode p2pkh");
-        assert_eq!(
-            scripthash_hex_from_script_pubkey(&genesis_p2pkh),
-            "8b01df4e368ea28f8dc0423bcf7a4923e3a12d307c875e47a0cfbf90b5c39161"
-        );
-
-        // Standard ElectrumX documentation P2PKH vector.
-        let doc_p2pkh = decode_hex("76a91412ab8dc588ca9d5787dde7eb29569da63c3a238c88ac")
-            .expect("decode doc p2pkh");
-        assert_eq!(
-            scripthash_hex_from_script_pubkey(&doc_p2pkh),
-            "d71ed039e053a393120487d7526b4416c00f38cbaf43716de918b435c629112c"
-        );
-
-        // Standard P2SH scriptPubKey (OP_HASH160 <20 zero bytes> OP_EQUAL).
-        let p2sh_zeros =
-            decode_hex("a914000000000000000000000000000000000000000087").expect("decode p2sh");
-        assert_eq!(
-            scripthash_hex_from_script_pubkey(&p2sh_zeros),
-            "b9901801e6435ab955aaa1951eb893427b547122992a2348b953ad414bc7ad7f"
-        );
-
-        // Round-trip from Electrum scripthash back to AddressIndex internal sha256 key.
-        let sh = scripthash_from_script_pubkey(&genesis_p2pkh);
-        assert_eq!(index_key_from_scripthash(&sh), sha256(&genesis_p2pkh));
-    }
-
-    #[test]
-    fn merkle_branch_verifies_for_odd_and_even_tx_counts() {
-        for count in [1usize, 2, 3, 4, 5, 7] {
-            let leaves: Vec<Hash256> = (0..count).map(|i| sha256(&[i as u8])).collect();
-            for pos in 0..count {
-                let (branch, root) = compute_merkle_branch(&leaves, pos).expect("merkle branch");
-                let mut cur = leaves[pos];
-                let mut idx = pos;
-                for sibling in &branch {
-                    cur = if idx.is_multiple_of(2) {
-                        sha256d_chunks(&[&cur, sibling])
-                    } else {
-                        sha256d_chunks(&[sibling, &cur])
-                    };
-                    idx /= 2;
-                }
-                assert_eq!(cur, root, "mismatch for count={count}, pos={pos}");
-            }
-        }
-    }
-
-    #[test]
-    fn non_loopback_tor_warning_triggers_only_when_needed() {
-        let loopback: SocketAddr = "127.0.0.1:50001".parse().unwrap();
-        let any: SocketAddr = "0.0.0.0:50001".parse().unwrap();
-        assert!(non_loopback_tor_warning("--electrum-addr", loopback, true).is_none());
-        assert!(non_loopback_tor_warning("--electrum-addr", any, false).is_none());
-        let warn = non_loopback_tor_warning("--electrum-addr", any, true)
-            .expect("should warn for non-loopback in tor mode");
-        assert!(warn.contains("0.0.0.0:50001"));
-        assert!(warn.contains("--tor"));
-
-        // Strict bind validation refuses non-loopback in Tor/proxy mode unless explicitly overridden.
-        let loopback_v6: SocketAddr = "[::1]:50001".parse().unwrap();
-        assert_eq!(
-            validate_tor_service_bind("--electrum-addr", loopback, true, false).unwrap(),
-            None
-        );
-        assert_eq!(
-            validate_tor_service_bind("--electrum-addr", loopback_v6, true, false).unwrap(),
-            None
-        );
-        assert_eq!(
-            validate_tor_service_bind("--electrum-addr", any, false, false).unwrap(),
-            None
-        );
-        let refused = validate_tor_service_bind("--dashboard-addr", any, true, false)
-            .expect_err("non-loopback bind must be refused in Tor/proxy mode");
-        assert!(refused.contains("--allow-non-loopback-in-tor"));
-        let override_warn = validate_tor_service_bind("--dashboard-addr", any, true, true)
-            .expect("explicit override must allow non-loopback bind")
-            .expect("explicit override must emit warning");
-        assert!(override_warn.contains("0.0.0.0:50001"));
     }
 
     fn seed_fee_estimator(fee_estimator: &Mutex<FeeEstimator>) {
@@ -5535,8 +4849,23 @@ mod tests {
 
     #[test]
     fn electrum_and_esplora_report_disabled_indexes_cleanly() {
-        let fixture = build_regtest_fixture(ChainStateOptions::standard());
+        assert_index_services_unavailable(build_regtest_fixture(ChainStateOptions::standard()));
+    }
 
+    #[test]
+    fn index_readiness_electrum_and_esplora_reject_populated_incomplete_indexes() {
+        let fixture = build_regtest_fixture(ChainStateOptions::full());
+        let chain = &fixture.ctx.chainstate;
+        fluxd_chainstate::index_readiness::IndexCoverage::invalidate(
+            chain.store(),
+            &chain.best_block().unwrap().unwrap(),
+            &[SecondaryIndex::Tx, SecondaryIndex::Address],
+        )
+        .unwrap();
+        assert_index_services_unavailable(fixture);
+    }
+
+    fn assert_index_services_unavailable(fixture: TestFixture) {
         let sh_err = execute_electrum_method(
             fixture.ctx.as_ref(),
             "blockchain.scripthash.get_balance",

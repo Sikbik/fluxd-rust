@@ -10,7 +10,7 @@
 //!   bounded request sizes (256 KiB), RA-4 signature verification, and live-sync takeover protection.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream as StdTcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +21,7 @@ use rand::RngCore;
 use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 
@@ -480,99 +480,6 @@ pub fn ensure_relay_allowed_under_proxy(base_url: &str) -> Result<(), String> {
 // SSP Relay Client (works with https://relay.sspwallet.io OR custom/local relay)
 // ---------------------------------------------------------------------------
 
-fn read_response_body_bounded<R: Read>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(out),
-            Ok(n) => {
-                if out.len().saturating_add(n) > max_bytes {
-                    return Err(format!(
-                        "SSP relay response exceeded maximum size of {max_bytes} bytes"
-                    ));
-                }
-                out.extend_from_slice(&buf[..n]);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("failed reading SSP relay response body: {err}")),
-        }
-    }
-}
-
-fn read_line_bounded<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-    label: &str,
-) -> Result<String, String> {
-    let mut buf = Vec::new();
-    loop {
-        let available = reader
-            .fill_buf()
-            .map_err(|e| format!("failed reading SSP relay {label}: {e}"))?;
-        if available.is_empty() {
-            break;
-        }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if buf.len().saturating_add(take) > max_bytes {
-                return Err(format!(
-                    "SSP relay {label} exceeded maximum size of {max_bytes} bytes"
-                ));
-            }
-            buf.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            break;
-        }
-        let n = available.len();
-        if buf.len().saturating_add(n) > max_bytes {
-            return Err(format!(
-                "SSP relay {label} exceeded maximum size of {max_bytes} bytes"
-            ));
-        }
-        buf.extend_from_slice(available);
-        reader.consume(n);
-    }
-    String::from_utf8(buf).map_err(|_| format!("SSP relay {label} is not valid UTF-8"))
-}
-
-fn read_chunked_body_bounded<R: BufRead>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let size_line = read_line_bounded(reader, 1024, "chunk header")?;
-        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| "SSP relay returned malformed chunked encoding".to_string())?;
-        if chunk_len == 0 {
-            break;
-        }
-        if out.len().saturating_add(chunk_len) > max_bytes {
-            return Err(format!(
-                "SSP relay response exceeded maximum size of {max_bytes} bytes"
-            ));
-        }
-        let start = out.len();
-        out.resize(start + chunk_len, 0);
-        reader
-            .read_exact(&mut out[start..])
-            .map_err(|e| format!("failed reading SSP relay chunked body: {e}"))?;
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .map_err(|e| format!("failed reading SSP relay chunk trailer: {e}"))?;
-        if &crlf != b"\r\n" {
-            return Err("SSP relay returned malformed chunk terminator".to_string());
-        }
-    }
-    Ok(out)
-}
-
 fn send_loopback_http_request(
     sock_addr: SocketAddr,
     host_header: &str,
@@ -611,72 +518,23 @@ fn send_loopback_http_request(
     let _ = stream.flush();
 
     let mut reader = BufReader::new(stream);
-    let status_line = read_line_bounded(&mut reader, MAX_RELAY_STATUS_LINE_BYTES, "status line")?;
-    let mut status_parts = status_line.split_whitespace();
-    let http_ver = status_parts.next().unwrap_or("");
-    if !http_ver.starts_with("HTTP/1.") {
-        return Err(format!(
-            "SSP relay {method} {url} returned invalid HTTP status line"
-        ));
-    }
-    let status_code = status_parts
-        .next()
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("SSP relay {method} {url} returned invalid status code"))?;
-
-    let mut total_header_bytes = 0usize;
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    loop {
-        let line = read_line_bounded(
-            &mut reader,
-            MAX_RELAY_RESPONSE_HEADERS_BYTES,
-            "response header",
-        )?;
-        if line.is_empty() || line == "\r\n" || line == "\n" {
-            break;
-        }
-        total_header_bytes = total_header_bytes.saturating_add(line.len());
-        if total_header_bytes > MAX_RELAY_RESPONSE_HEADERS_BYTES {
-            return Err(format!(
-                "SSP relay response headers exceeded maximum size of {MAX_RELAY_RESPONSE_HEADERS_BYTES} bytes"
-            ));
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                let parsed = val
-                    .parse::<usize>()
-                    .map_err(|_| "SSP relay returned invalid Content-Length header".to_string())?;
-                if parsed > MAX_RELAY_RESPONSE_BYTES {
-                    return Err(format!(
-                        "SSP relay response Content-Length ({parsed}) exceeded maximum size of {MAX_RELAY_RESPONSE_BYTES} bytes"
-                    ));
-                }
-                content_length = Some(parsed);
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
-        }
-    }
-
+    let limits = crate::http_client::ResponseLimits {
+        status_line: MAX_RELAY_STATUS_LINE_BYTES,
+        headers: MAX_RELAY_RESPONSE_HEADERS_BYTES,
+        chunk_line: 1024,
+        body: MAX_RELAY_RESPONSE_BYTES,
+        count_blank_line: false,
+        require_crlf: false,
+    };
+    let head = crate::http_client::read_head(&mut reader, limits)
+        .map_err(|err| format!("SSP relay {err}"))?;
+    let status_code = head.status_code;
     if (300..=399).contains(&status_code) || status_code == 204 {
         return Ok((status_code, Vec::new()));
     }
-    let resp_body = if chunked {
-        read_chunked_body_bounded(&mut reader, MAX_RELAY_RESPONSE_BYTES)?
-    } else if let Some(cl) = content_length {
-        let mut exact = vec![0u8; cl];
-        reader
-            .read_exact(&mut exact)
-            .map_err(|e| format!("failed reading SSP relay response body: {e}"))?;
-        exact
-    } else {
-        read_response_body_bounded(&mut reader, MAX_RELAY_RESPONSE_BYTES)?
-    };
+    let resp_body = head
+        .read_body(&mut reader)
+        .map_err(|err| format!("SSP relay {err}"))?;
     Ok((status_code, resp_body))
 }
 
@@ -750,7 +608,8 @@ fn send_relay_request_bounded(
             }
         }
     }
-    let body = read_response_body_bounded(&mut resp, MAX_RELAY_RESPONSE_BYTES)?;
+    let body = crate::http_client::read_to_end_capped(&mut resp, MAX_RELAY_RESPONSE_BYTES)
+        .map_err(|err| format!("SSP relay {err}"))?;
     Ok((status_code, body))
 }
 
@@ -1807,23 +1666,65 @@ async fn handle_relay_connection(
     peer_ip: IpAddr,
     store: Arc<Mutex<RelayStore>>,
 ) -> Result<(), ()> {
-    let deadline = tokio::time::Instant::now() + RELAY_REQUEST_DEADLINE;
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    let mut header_end = None;
-    let mut header_scan_offset = 0usize;
-    let mut content_len = 0usize;
+    use crate::http_server::{self, BodyError, HeadError};
 
-    loop {
-        let n = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
-        if n == 0 {
-            break;
+    let deadline = tokio::time::Instant::now() + RELAY_REQUEST_DEADLINE;
+    let mut chunk = [0u8; 4096];
+    let head = match http_server::read_head(
+        &mut stream,
+        deadline,
+        MAX_RELAY_REQUEST_HEADERS_BYTES + 4,
+        &mut chunk,
+    )
+    .await
+    {
+        Ok(head) => head,
+        Err(HeadError::Empty | HeadError::Incomplete) => return Ok(()),
+        Err(HeadError::TooLarge) => {
+            let _ = send_json_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                json!({"status": "error", "message": "request headers too large"}),
+            )
+            .await;
+            return Ok(());
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.len() > MAX_RELAY_HTTP_BYTES {
+        Err(HeadError::Io(_) | HeadError::Timeout) => return Err(()),
+    };
+
+    let head_str = String::from_utf8_lossy(head.headers());
+    let mut lines = head_str.lines();
+    let (method, path, _) = http_server::request_line(lines.next().unwrap_or_default());
+    let mut headers = HashMap::new();
+    let mut content_len = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let value = v.trim();
+            if key == "content-length" {
+                content_len = value.parse::<usize>().unwrap_or(usize::MAX);
+                if content_len > MAX_RELAY_HTTP_BYTES {
+                    break;
+                }
+            }
+            headers.insert(key, value.to_string());
+        }
+    }
+
+    // The relay's cap covers the entire wire request, including the headers.
+    let body_bytes = match head
+        .read_body(
+            &mut stream,
+            deadline,
+            content_len,
+            MAX_RELAY_HTTP_BYTES.saturating_sub(head.body_start),
+            &mut chunk,
+        )
+        .await
+    {
+        Ok(body) => body,
+        Err(BodyError::TooLarge) => {
             let _ = send_json_response(
                 &mut stream,
                 413,
@@ -1833,102 +1734,8 @@ async fn handle_relay_connection(
             .await;
             return Ok(());
         }
-        if header_end.is_none() {
-            if let Some(rel_pos) = buf[header_scan_offset..]
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-            {
-                let pos = header_scan_offset + rel_pos;
-                if pos > MAX_RELAY_REQUEST_HEADERS_BYTES {
-                    let _ = send_json_response(
-                        &mut stream,
-                        431,
-                        "Request Header Fields Too Large",
-                        json!({"status": "error", "message": "request headers too large"}),
-                    )
-                    .await;
-                    return Ok(());
-                }
-                header_end = Some(pos + 4);
-                let head = String::from_utf8_lossy(&buf[..pos]);
-                for line in head.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            let parsed = v.trim().parse::<usize>().unwrap_or(usize::MAX);
-                            if parsed > MAX_RELAY_HTTP_BYTES {
-                                let _ = send_json_response(
-                                    &mut stream,
-                                    413,
-                                    "Payload Too Large",
-                                    json!({"status": "error", "message": "payload too large"}),
-                                )
-                                .await;
-                                return Ok(());
-                            }
-                            content_len = parsed;
-                        }
-                    }
-                }
-            } else {
-                header_scan_offset = buf.len().saturating_sub(3);
-                if buf.len() > MAX_RELAY_REQUEST_HEADERS_BYTES {
-                    let _ = send_json_response(
-                        &mut stream,
-                        431,
-                        "Request Header Fields Too Large",
-                        json!({"status": "error", "message": "request headers too large"}),
-                    )
-                    .await;
-                    return Ok(());
-                }
-            }
-        }
-        if let Some(end) = header_end {
-            let Some(expected_total) = end.checked_add(content_len) else {
-                let _ = send_json_response(
-                    &mut stream,
-                    413,
-                    "Payload Too Large",
-                    json!({"status": "error", "message": "invalid content-length"}),
-                )
-                .await;
-                return Ok(());
-            };
-            if expected_total > MAX_RELAY_HTTP_BYTES {
-                let _ = send_json_response(
-                    &mut stream,
-                    413,
-                    "Payload Too Large",
-                    json!({"status": "error", "message": "payload too large"}),
-                )
-                .await;
-                return Ok(());
-            }
-            if buf.len() >= expected_total {
-                break;
-            }
-        }
-    }
-
-    let Some(end) = header_end else {
-        return Ok(());
+        Err(BodyError::Io(_) | BodyError::Timeout | BodyError::Truncated) => return Err(()),
     };
-    let head_str = String::from_utf8_lossy(&buf[..end - 4]);
-    let mut lines = head_str.lines();
-    let req_line = lines.next().unwrap_or("");
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_target = parts.next().unwrap_or("/");
-    let path = raw_target.split('?').next().unwrap_or(raw_target);
-
-    let mut headers: HashMap<String, String> = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-    let body_end = end.saturating_add(content_len).min(buf.len());
-    let body_bytes = &buf[end..body_end];
 
     if method == "OPTIONS" {
         let resp =
@@ -1938,7 +1745,7 @@ async fn handle_relay_connection(
     }
 
     let (status_code, status_text, body) =
-        route_relay_request(peer_ip, method, path, &headers, body_bytes, &store);
+        route_relay_request(peer_ip, method, path, &headers, &body_bytes, &store);
     let _ = send_json_response(&mut stream, status_code, status_text, body).await;
     Ok(())
 }
@@ -1949,13 +1756,12 @@ async fn send_json_response(
     reason: &str,
     body: Value,
 ) -> Result<(), ()> {
-    let payload = body.to_string();
-    let resp = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        payload.len(),
-        payload
+    let resp = crate::http_server::response(
+        &format!("{code} {reason}"),
+        [("Content-Type", "application/json")],
+        &body.to_string(),
     );
-    tokio::time::timeout(RELAY_WRITE_TIMEOUT, stream.write_all(resp.as_bytes()))
+    tokio::time::timeout(RELAY_WRITE_TIMEOUT, stream.write_all(&resp))
         .await
         .map_err(|_| ())?
         .map_err(|_| ())
@@ -2482,6 +2288,47 @@ fn route_relay_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn relay_http_caps_include_headers_in_total_and_reject_truncated_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = Arc::new(Mutex::new(RelayStore::default()));
+        for (request, status) in [
+            (
+                format!("POST / HTTP/1.1\r\nContent-Length: {MAX_RELAY_HTTP_BYTES}\r\n\r\n"),
+                Some("HTTP/1.1 413"),
+            ),
+            (
+                format!(
+                    "GET / HTTP/1.1\r\nX: {}\r\n\r\n",
+                    "x".repeat(MAX_RELAY_REQUEST_HEADERS_BYTES)
+                ),
+                Some("HTTP/1.1 431"),
+            ),
+            (
+                "OPTIONS / HTTP/1.1\r\nContent-Length: 3\r\n\r\nab".to_string(),
+                None,
+            ),
+        ] {
+            let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let mut client = client.unwrap();
+            let (stream, peer) = server.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            client.shutdown().await.unwrap();
+            let result = handle_relay_connection(stream, peer.ip(), Arc::clone(&store)).await;
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).await.unwrap();
+            if let Some(prefix) = status {
+                assert!(result.is_ok());
+                assert!(reply.starts_with(prefix), "{reply}");
+            } else {
+                assert!(result.is_err());
+                assert!(reply.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn built_in_ssp_relay_roundtrip_sync_action_auth_and_takeover_guard() {

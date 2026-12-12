@@ -1,5 +1,7 @@
 use fluxd_primitives::transaction::Transaction;
-use fluxd_script::sighash::{signature_hash, SighashType};
+use fluxd_script::sighash::{
+    signature_hash, signature_hash_with_precomputed, PrecomputedTransactionData, SighashType,
+};
 
 fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
     if !hex.len().is_multiple_of(2) {
@@ -64,7 +66,21 @@ fn sighash_vectors_match_cpp() {
             branch_id,
         )
         .expect("signature hash");
-        assert_eq!(hash256_to_hex(&sighash), expected_hex.to_ascii_lowercase(),);
+        assert_eq!(hash256_to_hex(&sighash), expected_hex.to_ascii_lowercase());
+        if tx.f_overwintered {
+            let precomputed = PrecomputedTransactionData::new(&tx).expect("precompute");
+            let cached = signature_hash_with_precomputed(
+                &tx,
+                Some(input_index),
+                &script_code,
+                0,
+                SighashType(hash_type),
+                branch_id,
+                Some(&precomputed),
+            )
+            .expect("cached signature hash");
+            assert_eq!(cached, sighash, "cached hash for vector {exercised}");
+        }
         exercised += 1;
     }
 

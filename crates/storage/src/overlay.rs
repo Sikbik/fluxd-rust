@@ -6,17 +6,18 @@
 //! a single atomic [`WriteBatch`] on [`WriteOverlayStore::flush`].
 //!
 //! When buffering is inactive and no dirty entries remain, every read and write passes straight
-//! through to the inner store after a single `AtomicBool` check with zero locking overhead.
+//! through to the inner store, subject to the same publication barrier as a flush.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use smallvec::SmallVec;
 
 use crate::{
-    Column, KeyValueStore, PrefixVisitor, ReadSnapshot, ScanResult, StoreError, WriteBatch, WriteOp,
+    Column, Durability, KeyValueStore, PrefixVisitor, ReadSnapshot, ScanResult, StoreError,
+    WriteBatch, WriteOp,
 };
 
 const COLUMN_COUNT: usize = Column::ALL.len();
@@ -116,7 +117,7 @@ impl OverlayState {
         }
     }
 
-    fn build_flush_batch(&self) -> WriteBatch {
+    fn build_flush_batch(&self, base: &impl KeyValueStore) -> Result<WriteBatch, StoreError> {
         let mut batch = WriteBatch::new();
         batch.reserve(self.dirty_ops);
         for column in Column::ALL {
@@ -124,11 +125,16 @@ impl OverlayState {
             for (key, value) in map {
                 match value {
                     Some(bytes) => batch.put(column, key.as_slice(), bytes.as_slice()),
+                    // Short-lived IBD undo often expires before its first
+                    // flush. A reconnect can overwrite an older row, so only
+                    // omit the delete after checking the stable base.
+                    None if column == Column::BlockUndo
+                        && base.get(column, key.as_slice())?.is_none() => {}
                     None => batch.delete(column, key.as_slice()),
                 }
             }
         }
-        batch
+        Ok(batch)
     }
 
     fn clear_after_flush(&mut self, flushed_ops: u64) -> OverlayFlushStats {
@@ -219,6 +225,7 @@ where
 
 pub struct WriteOverlayStore<S> {
     inner: S,
+    durability: Arc<Durability>,
     buffering: AtomicBool,
     has_dirty: AtomicBool,
     overlay: RwLock<OverlayState>,
@@ -228,6 +235,7 @@ impl<S> WriteOverlayStore<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
+            durability: Arc::default(),
             buffering: AtomicBool::new(false),
             has_dirty: AtomicBool::new(false),
             overlay: RwLock::new(OverlayState::default()),
@@ -236,6 +244,28 @@ impl<S> WriteOverlayStore<S> {
 
     pub fn inner(&self) -> &S {
         &self.inner
+    }
+
+    pub fn durability(&self) -> &Arc<Durability> {
+        &self.durability
+    }
+
+    fn poisoned(&self) -> StoreError {
+        self.durability.fail("overlay lock poisoned");
+        StoreError::Backend("overlay lock poisoned".into())
+    }
+
+    fn read_state(&self) -> Result<RwLockReadGuard<'_, OverlayState>, StoreError> {
+        let state = self.overlay.read().map_err(|_| self.poisoned())?;
+        // A reader may have waited behind a failed flush.
+        self.durability.check()?;
+        Ok(state)
+    }
+
+    fn write_state(&self) -> Result<RwLockWriteGuard<'_, OverlayState>, StoreError> {
+        let state = self.overlay.write().map_err(|_| self.poisoned())?;
+        self.durability.check()?;
+        Ok(state)
     }
 
     pub fn is_buffering(&self) -> bool {
@@ -250,10 +280,7 @@ impl<S> WriteOverlayStore<S> {
         if !self.has_dirty.load(Ordering::Acquire) {
             return 0;
         }
-        self.overlay
-            .read()
-            .map(|state| state.dirty_bytes)
-            .unwrap_or(0)
+        self.read_state().map_or(0, |state| state.dirty_bytes)
     }
 
     pub fn metrics(&self) -> OverlayMetrics {
@@ -276,28 +303,74 @@ impl<S> WriteOverlayStore<S> {
     }
 
     /// Enables write-back buffering into the in-memory overlay.
-    pub fn enable_buffering(&self) {
-        self.buffering.store(true, Ordering::Release);
+    pub fn enable_buffering(&self) -> Result<(), StoreError> {
+        let _state = self.write_state()?;
+        self.durability.check()?;
+        if self.buffering.swap(true, Ordering::AcqRel) {
+            return Err(StoreError::Backend("overlapping write-back batches".into()));
+        }
+        Ok(())
+    }
+
+    /// Leave write-back mode only after a successful, ordered sync. A racing
+    /// write must never trigger an implicit second flush during deactivation.
+    pub fn disable_if_clean(&self) -> Result<(), StoreError> {
+        let state = self.write_state()?;
+        if state.dirty_ops != 0 {
+            self.durability
+                .fail("unsynced writes during overlay deactivation");
+            return self.durability.check();
+        }
+        self.buffering.store(false, Ordering::Release);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "fjall")]
+impl WriteOverlayStore<crate::fjall::FjallStore> {
+    /// Rotate only already published memtables. Hold the read lock to exclude
+    /// entry into write-back mode and never flush or deactivate the overlay.
+    pub fn trim_idle_memtables(&self) -> Result<usize, StoreError> {
+        use std::sync::TryLockError;
+
+        let state = match self.overlay.try_read() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return Ok(0),
+            Err(TryLockError::Poisoned(_)) => return Err(self.poisoned()),
+        };
+        self.durability.check()?;
+        if self.is_buffering() || state.dirty_ops != 0 {
+            return Ok(0);
+        }
+        self.inner
+            .trim_idle_memtables()
+            .inspect_err(|err| self.durability.fail(err))
     }
 }
 
 impl<S: KeyValueStore> WriteOverlayStore<S> {
     /// Atomically flushes all buffered overlay writes into the inner store as one [`WriteBatch`].
     pub fn flush(&self) -> Result<OverlayFlushStats, StoreError> {
+        self.durability.check()?;
         if !self.has_dirty.load(Ordering::Acquire) {
             return Ok(OverlayFlushStats::default());
         }
-        let mut state = self
-            .overlay
-            .write()
-            .map_err(|_| StoreError::Backend("overlay lock poisoned".to_string()))?;
+        let mut state = self.write_state()?;
+        self.flush_locked(&mut state)
+    }
+
+    fn flush_locked(&self, state: &mut OverlayState) -> Result<OverlayFlushStats, StoreError> {
         if state.dirty_ops == 0 {
             self.has_dirty.store(false, Ordering::Release);
             return Ok(OverlayFlushStats::default());
         }
-        let batch = state.build_flush_batch();
+        let batch = state
+            .build_flush_batch(&self.inner)
+            .inspect_err(|e| self.durability.fail(e))?;
         let flushed_ops = batch.len() as u64;
-        self.inner.write_batch(&batch)?;
+        // Keep the write lock across the barrier and commit. No later references
+        // can enter this batch after the files they depend on were synced.
+        self.durability.publish(|| self.inner.write_batch(&batch))?;
         let stats = state.clear_after_flush(flushed_ops);
         self.has_dirty.store(false, Ordering::Release);
         Ok(stats)
@@ -308,6 +381,7 @@ impl<S: KeyValueStore> WriteOverlayStore<S> {
         &self,
         threshold_bytes: usize,
     ) -> Result<Option<OverlayFlushStats>, StoreError> {
+        self.durability.check()?;
         if !self.has_dirty.load(Ordering::Acquire) || threshold_bytes == 0 {
             return Ok(None);
         }
@@ -319,14 +393,39 @@ impl<S: KeyValueStore> WriteOverlayStore<S> {
 
     /// Disables write-back buffering and flushes any remaining buffered mutations atomically.
     pub fn disable_and_flush(&self) -> Result<OverlayFlushStats, StoreError> {
+        let mut state = self.write_state()?;
+        let stats = self.flush_locked(&mut state)?;
         self.buffering.store(false, Ordering::Release);
-        self.flush()
+        Ok(stats)
     }
 }
 
 struct OverlaySnapshot {
     base: Box<dyn ReadSnapshot>,
     columns: [BTreeMap<OverlayKey, Option<OverlayValue>>; COLUMN_COUNT],
+}
+
+// The snapshot constructor is infallible. Surface a latched failure on every
+// read instead of exposing a pending batch while the node shuts down.
+struct FailedSnapshot(StoreError);
+
+impl ReadSnapshot for FailedSnapshot {
+    fn get(&self, _: Column, _: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Err(StoreError::Backend(self.0.to_string()))
+    }
+
+    fn scan_prefix(&self, _: Column, _: &[u8]) -> Result<ScanResult, StoreError> {
+        Err(StoreError::Backend(self.0.to_string()))
+    }
+
+    fn for_each_prefix<'a>(
+        &self,
+        _: Column,
+        _: &[u8],
+        _: &mut PrefixVisitor<'a>,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Backend(self.0.to_string()))
+    }
 }
 
 impl ReadSnapshot for OverlaySnapshot {
@@ -363,14 +462,17 @@ impl ReadSnapshot for OverlaySnapshot {
 }
 
 impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
+    #[inline]
+    fn check_health(&self) -> Result<(), StoreError> {
+        self.durability.check()
+    }
+
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.durability.check()?;
         if !self.has_dirty.load(Ordering::Acquire) {
             return self.inner.get(column, key);
         }
-        let state = self
-            .overlay
-            .read()
-            .map_err(|_| StoreError::Backend("overlay lock poisoned".to_string()))?;
+        let state = self.read_state()?;
         if let Some(entry) = state.columns[column.index()].get(key) {
             return Ok(entry.as_ref().map(|v| v.to_vec()));
         }
@@ -378,15 +480,12 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
     }
 
     fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
-        if !self.buffering.load(Ordering::Acquire) && !self.has_dirty.load(Ordering::Acquire) {
-            return self.inner.put(column, key, value);
-        }
-        let mut state = self
-            .overlay
-            .write()
-            .map_err(|_| StoreError::Backend("overlay lock poisoned".to_string()))?;
+        let mut state = self.write_state()?;
+        self.durability.check()?;
         if !self.buffering.load(Ordering::Acquire) && state.dirty_ops == 0 {
-            return self.inner.put(column, key, value);
+            return self
+                .durability
+                .publish(|| self.inner.put(column, key, value));
         }
         state.apply_put(
             column,
@@ -398,15 +497,10 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
     }
 
     fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
-        if !self.buffering.load(Ordering::Acquire) && !self.has_dirty.load(Ordering::Acquire) {
-            return self.inner.delete(column, key);
-        }
-        let mut state = self
-            .overlay
-            .write()
-            .map_err(|_| StoreError::Backend("overlay lock poisoned".to_string()))?;
+        let mut state = self.write_state()?;
+        self.durability.check()?;
         if !self.buffering.load(Ordering::Acquire) && state.dirty_ops == 0 {
-            return self.inner.delete(column, key);
+            return self.durability.publish(|| self.inner.delete(column, key));
         }
         state.apply_delete(column, OverlayKey::from_slice(key));
         self.has_dirty.store(true, Ordering::Release);
@@ -414,6 +508,7 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
     }
 
     fn scan_prefix(&self, column: Column, prefix: &[u8]) -> Result<ScanResult, StoreError> {
+        self.durability.check()?;
         if !self.has_dirty.load(Ordering::Acquire) {
             return self.inner.scan_prefix(column, prefix);
         }
@@ -432,13 +527,11 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
         prefix: &[u8],
         visitor: &mut PrefixVisitor<'a>,
     ) -> Result<(), StoreError> {
+        self.durability.check()?;
         if !self.has_dirty.load(Ordering::Acquire) {
             return self.inner.for_each_prefix(column, prefix, visitor);
         }
-        let state = self
-            .overlay
-            .read()
-            .map_err(|_| StoreError::Backend("overlay lock poisoned".to_string()))?;
+        let state = self.read_state()?;
         merge_for_each_prefix(
             &state.columns[column.index()],
             prefix,
@@ -448,13 +541,11 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
     }
 
     fn has_prefix(&self, column: Column, prefix: &[u8]) -> Result<bool, StoreError> {
+        self.durability.check()?;
         if !self.has_dirty.load(Ordering::Acquire) {
             return self.inner.has_prefix(column, prefix);
         }
-        let state = self
-            .overlay
-            .read()
-            .map_err(|_| StoreError::Backend("overlay lock poisoned".to_string()))?;
+        let state = self.read_state()?;
         let map = &state.columns[column.index()];
         if !overlay_touches_prefix(map, prefix) {
             return self.inner.has_prefix(column, prefix);
@@ -483,10 +574,16 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
     }
 
     fn snapshot(&self) -> Box<dyn ReadSnapshot> {
+        if let Err(err) = self.durability.check() {
+            return Box::new(FailedSnapshot(err));
+        }
         if !self.has_dirty.load(Ordering::Acquire) {
             return self.inner.snapshot();
         }
-        let state = self.overlay.read().expect("overlay lock");
+        let state = match self.read_state() {
+            Ok(state) => state,
+            Err(err) => return Box::new(FailedSnapshot(err)),
+        };
         if state.dirty_ops == 0 {
             return self.inner.snapshot();
         }
@@ -496,23 +593,24 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
     }
 
     fn sync(&self) -> Result<(), StoreError> {
-        self.flush()?;
-        self.inner.sync()
+        let flushed = self.flush()?;
+        self.durability.check()?;
+        if flushed.flushed_ops > 0 && self.inner.batch_is_durable() {
+            return Ok(());
+        }
+        self.inner
+            .sync()
+            .inspect_err(|err| self.durability.fail(err))
     }
 
     fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
         if batch.is_empty() {
-            return Ok(());
+            return self.durability.check();
         }
-        if !self.buffering.load(Ordering::Acquire) && !self.has_dirty.load(Ordering::Acquire) {
-            return self.inner.write_batch(batch);
-        }
-        let mut state = self
-            .overlay
-            .write()
-            .map_err(|_| StoreError::Backend("overlay lock poisoned".to_string()))?;
+        let mut state = self.write_state()?;
+        self.durability.check()?;
         if !self.buffering.load(Ordering::Acquire) && state.dirty_ops == 0 {
-            return self.inner.write_batch(batch);
+            return self.durability.publish(|| self.inner.write_batch(batch));
         }
         for op in batch.iter() {
             match op {
@@ -537,6 +635,176 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
 mod tests {
     use super::*;
     use crate::memory::MemoryStore;
+    use std::sync::atomic::AtomicUsize;
+
+    struct UncertainStore {
+        data: MemoryStore,
+        fail_commit: bool,
+        writes: AtomicUsize,
+        syncs: AtomicUsize,
+    }
+
+    impl KeyValueStore for UncertainStore {
+        fn write_batch(&self, batch: &WriteBatch) -> Result<(), StoreError> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.data.write_batch(batch)?;
+            if self.fail_commit {
+                return Err(StoreError::Backend("lost commit acknowledgement".into()));
+            }
+            Ok(())
+        }
+        fn sync(&self) -> Result<(), StoreError> {
+            self.syncs.fetch_add(1, Ordering::Relaxed);
+            Err(StoreError::Backend("journal sync failed".into()))
+        }
+        fn get(&self, col: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.data.get(col, key)
+        }
+        fn put(&self, col: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+            self.data.put(col, key, value)
+        }
+        fn delete(&self, col: Column, key: &[u8]) -> Result<(), StoreError> {
+            self.data.delete(col, key)
+        }
+        fn scan_prefix(&self, col: Column, prefix: &[u8]) -> Result<ScanResult, StoreError> {
+            self.data.scan_prefix(col, prefix)
+        }
+        fn for_each_prefix<'a>(
+            &self,
+            col: Column,
+            prefix: &[u8],
+            visitor: &mut PrefixVisitor<'a>,
+        ) -> Result<(), StoreError> {
+            self.data.for_each_prefix(col, prefix, visitor)
+        }
+        fn snapshot(&self) -> Box<dyn ReadSnapshot> {
+            self.data.snapshot()
+        }
+    }
+
+    #[test]
+    fn uncertain_commit_or_journal_sync_never_replays_an_accepted_batch() {
+        for fail_commit in [true, false] {
+            let store = WriteOverlayStore::new(UncertainStore {
+                data: MemoryStore::new(),
+                fail_commit,
+                writes: AtomicUsize::new(0),
+                syncs: AtomicUsize::new(0),
+            });
+            store.enable_buffering().unwrap();
+            store.put(Column::Meta, b"tip", b"accepted").unwrap();
+            assert!(store.sync().is_err());
+            assert!(store.sync().is_err());
+            assert!(store.disable_and_flush().is_err());
+            assert!(store.disable_if_clean().is_err());
+            assert!(store.put(Column::Meta, b"tip", b"next").is_err());
+            assert_eq!(store.inner().writes.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                store.inner().syncs.load(Ordering::Relaxed),
+                usize::from(!fail_commit)
+            );
+            assert_eq!(
+                store.inner().get(Column::Meta, b"tip").unwrap(),
+                Some(b"accepted".to_vec())
+            );
+        }
+    }
+
+    #[test]
+    fn failed_publication_barrier_is_sticky_for_tip_flush_and_deactivation() {
+        for mode in ["tip", "threshold", "disable", "sync"] {
+            let store = WriteOverlayStore::new(MemoryStore::new());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&calls);
+            let notifications = Arc::new(AtomicUsize::new(0));
+            let notices = Arc::clone(&notifications);
+            store.durability().configure(
+                move || {
+                    if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                        return Err(StoreError::Backend("injected file sync failure".into()));
+                    }
+                    Ok(())
+                },
+                move |_| {
+                    notices.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+            let mut batch = WriteBatch::new();
+            batch.put(Column::BlockIndex, b"hash", b"new location");
+            batch.put(Column::Meta, b"tip", b"new tip");
+            if mode == "tip" {
+                assert!(store.write_batch(&batch).is_err());
+            } else {
+                store.enable_buffering().unwrap();
+                store.write_batch(&batch).unwrap();
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+                match mode {
+                    "threshold" => assert!(store.flush_if_above(1).is_err()),
+                    "disable" => assert!(store.disable_and_flush().is_err()),
+                    _ => assert!(store.sync().is_err()),
+                }
+                assert!(store.is_buffering());
+            }
+            assert!(store.sync().is_err());
+            assert!(store.disable_if_clean().is_err());
+            assert!(store.disable_and_flush().is_err());
+            assert!(store.write_batch(&batch).is_err());
+            assert!(store.delete(Column::Meta, b"tip").is_err());
+            assert!(store.get(Column::Meta, b"tip").is_err());
+            assert!(store.snapshot().get(Column::Meta, b"tip").is_err());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(notifications.load(Ordering::Relaxed), 1);
+            assert_eq!(store.inner().get(Column::Meta, b"tip").unwrap(), None);
+            assert_eq!(
+                store.inner().get(Column::BlockIndex, b"hash").unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn writes_racing_deactivation_cannot_trigger_a_second_flush() {
+        let store = WriteOverlayStore::new(MemoryStore::new());
+        store.enable_buffering().unwrap();
+        store.put(Column::Meta, b"tip", b"durable").unwrap();
+        store.sync().unwrap();
+        store.put(Column::Meta, b"tip", b"late").unwrap();
+        assert!(store.disable_if_clean().is_err());
+        assert!(store.is_buffering());
+        assert!(store.sync().is_err());
+        assert_eq!(store.metrics().flush_count, 1);
+        assert_eq!(
+            store.inner().get(Column::Meta, b"tip").unwrap(),
+            Some(b"durable".to_vec())
+        );
+    }
+
+    #[test]
+    fn expired_inline_undo_never_creates_a_tombstone_but_reconnect_deletes_existing_data() {
+        let overlay = WriteOverlayStore::new(MemoryStore::new());
+        overlay
+            .put(Column::BlockUndo, &[1; 32], b"previous")
+            .unwrap();
+        overlay.enable_buffering().unwrap();
+        assert!(overlay.enable_buffering().is_err());
+        for i in 0..64u8 {
+            overlay
+                .put(Column::BlockUndo, &[i; 32], b"transient")
+                .unwrap();
+            overlay.delete(Column::BlockUndo, &[i; 32]).unwrap();
+        }
+        let result = overlay.flush().unwrap();
+        assert_eq!(result.absorbed_ops, 128);
+        assert_eq!(result.flushed_ops, 1);
+        assert!(overlay
+            .inner()
+            .scan_prefix(Column::BlockUndo, &[])
+            .unwrap()
+            .is_empty());
+        overlay.disable_if_clean().unwrap();
+        overlay.durability().fail("injected");
+        assert!(overlay.enable_buffering().is_err());
+    }
 
     #[test]
     fn passthrough_writes_directly_when_inactive() {
@@ -562,7 +830,7 @@ mod tests {
         base.put(Column::Utxo, b"b:0", b"base-b0").unwrap();
 
         let overlay = WriteOverlayStore::new(base);
-        overlay.enable_buffering();
+        overlay.enable_buffering().unwrap();
 
         let mut batch1 = WriteBatch::new();
         batch1.put(Column::Utxo, b"a:1".as_slice(), b"ov-a1".as_slice());
@@ -639,7 +907,7 @@ mod tests {
         base.put(Column::Utxo, b"p:2", b"v2").unwrap();
 
         let overlay = WriteOverlayStore::new(base);
-        overlay.enable_buffering();
+        overlay.enable_buffering().unwrap();
         overlay.delete(Column::Utxo, b"p:1").unwrap();
         assert!(overlay.has_prefix(Column::Utxo, b"p:").unwrap());
 
