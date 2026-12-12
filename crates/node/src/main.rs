@@ -1,4 +1,5 @@
 use fluxd_log as logging;
+#[cfg(feature = "operator")]
 use fluxd_tui::{sixel, splash, tui_visuals};
 
 macro_rules! log_at {
@@ -40,50 +41,79 @@ macro_rules! log_trace {
     }};
 }
 
+#[cfg(all(test, unix))]
+mod crash_harness;
+mod display_path;
+mod private_file;
+#[cfg(not(feature = "operator"))]
+mod validator;
+const RPC_COOKIE_FILE: &str = "rpc.cookie";
+
 mod active_fluxnode;
+#[cfg(feature = "operator")]
 pub use fluxd_cold::airgap_qr;
 mod assumeutxo_bg;
+#[cfg(feature = "operator")]
 mod cli;
+#[cfg(feature = "operator")]
 pub mod coin_control;
 use fluxd_crypto as crypto;
 pub use fluxd_crypto::crypto_rng;
+#[cfg(feature = "operator")]
 mod dashboard;
 mod db_info;
+#[cfg(feature = "operator")]
 pub mod electrum;
+#[cfg(feature = "operator")]
 pub mod explorer_ui;
 mod fee_estimator;
 pub use fluxd_p2p::{flux_v2, flux_v2_transport};
+#[cfg(feature = "operator")]
 pub mod fluxnode_manager;
+#[cfg(feature = "operator")]
 pub mod fusion;
+#[cfg(feature = "operator")]
 pub mod hd_wallet;
 #[cfg(test)]
 mod historical_validation;
+#[cfg(feature = "operator")]
 use fluxd_rpc::{http_client, http_server};
 mod mempool;
 mod p2p;
 mod p2p_server;
 mod peer_book;
 mod pon_minter;
+#[cfg(feature = "operator")]
 pub mod pq_timelock;
+#[cfg(feature = "operator")]
 pub mod pq_vault;
+#[cfg(feature = "operator")]
 mod proving;
 mod regtest;
 mod reorg;
+#[cfg(feature = "operator")]
 mod rpc;
 mod secondary_indexes;
 use fluxd_p2p::socks5;
+#[cfg(feature = "operator")]
 pub mod ssp;
+#[cfg(feature = "operator")]
 pub mod ssp_relay;
 mod stats;
 mod sync_gate;
 mod sync_pacing;
 mod tor_control;
+#[cfg(feature = "operator")]
 mod tui;
+#[cfg(feature = "operator")]
 mod tui_features;
 mod tx_relay;
+#[cfg(feature = "operator")]
 pub mod tx_sim;
 mod verify_chain;
+#[cfg(feature = "operator")]
 mod wallet;
+#[cfg(feature = "operator")]
 pub mod watchtower;
 mod zmq;
 
@@ -368,6 +398,7 @@ enum SnapshotAction {
 struct Config {
     backend: Backend,
     data_dir: PathBuf,
+    #[cfg(feature = "operator")]
     conf_path: PathBuf,
     node_mode: NodeMode,
     profile: RunProfile,
@@ -449,8 +480,10 @@ struct Config {
     fee_estimates_persist_interval_secs: u64,
     status_interval_secs: u64,
     tui: bool,
+    #[cfg(feature = "operator")]
     tui_auto_attach: bool,
     tui_start_in_setup: bool,
+    #[cfg(feature = "operator")]
     tui_privacy: bool,
     dashboard_addr: Option<SocketAddr>,
     electrum_addr: Option<SocketAddr>,
@@ -471,21 +504,31 @@ struct Config {
     ibd_batch_mb: u64,
     zmq: zmq::ZmqConfig,
     active_fluxnode: active_fluxnode::ActiveFluxnodeConfig,
+    #[cfg(feature = "operator")]
     watchtower_targets: Vec<watchtower::WatchTarget>,
+    #[cfg(feature = "operator")]
     watchtower_webhook: Option<watchtower::WebhookConfig>,
+    #[cfg(feature = "operator")]
     watchtower_confirm_warn_blocks: u32,
+    #[cfg(feature = "operator")]
     ssp_relay_url: String,
+    #[cfg(feature = "operator")]
     ssp_relay_server: Option<SocketAddr>,
+    #[cfg(feature = "operator")]
     fusion_api_url: String,
 }
 
 static ZMQ_PUBLISHER: std::sync::OnceLock<Arc<zmq::ZmqPublisher>> = std::sync::OnceLock::new();
 static ACTIVE_FLUXNODE: std::sync::OnceLock<Arc<active_fluxnode::ActiveFluxnodeIdentity>> =
     std::sync::OnceLock::new();
+#[cfg(feature = "operator")]
 static WATCHTOWER: std::sync::OnceLock<Arc<watchtower::WatchtowerEngine>> =
     std::sync::OnceLock::new();
+#[cfg(feature = "operator")]
 static SSP_RELAY_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+#[cfg(feature = "operator")]
 static SSP_RELAY_SERVER_ADDR: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
+#[cfg(feature = "operator")]
 static FUSION_API_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static P2P_PROXY: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
 static P2P_PROXY_IS_TOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -506,6 +549,7 @@ static ASSUMEUTXO_CHECKPOINTS: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 static ASSUMEUTXO_ACTIVATE_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
 
+#[cfg(feature = "operator")]
 pub(crate) fn configured_assumeutxo_checkpoints(
 ) -> &'static [fluxd_chainstate::assumeutxo::AssumeUtxoCheckpoint] {
     ASSUMEUTXO_CHECKPOINTS
@@ -514,6 +558,7 @@ pub(crate) fn configured_assumeutxo_checkpoints(
         .unwrap_or(&[])
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn notify_assumeutxo_activated() {
     if let Some(notify) = ASSUMEUTXO_ACTIVATE_NOTIFY.get() {
         notify.notify_one();
@@ -687,6 +732,7 @@ pub(crate) fn register_onion_addnode(host: String, port: u16) {
     }
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn unregister_onion_addnode(host: &str, port: u16) {
     if let Some(lock) = ONION_ADDNODES.get() {
         if let Ok(mut list) = lock.lock() {
@@ -735,6 +781,7 @@ fn record_observed_external_ip(peer_ip: IpAddr, observed_local_ip: IpAddr) {
     }
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn configured_ssp_relay_url() -> String {
     SSP_RELAY_URL
         .get()
@@ -742,6 +789,7 @@ pub(crate) fn configured_ssp_relay_url() -> String {
         .unwrap_or_else(|| ssp::DEFAULT_SSP_RELAY_URL.to_string())
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn configured_fusion_api_url() -> String {
     FUSION_API_URL
         .get()
@@ -749,10 +797,12 @@ pub(crate) fn configured_fusion_api_url() -> String {
         .unwrap_or_else(|| fusion::DEFAULT_FUSION_API_URL.to_string())
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn built_in_ssp_relay_addr() -> Option<SocketAddr> {
     SSP_RELAY_SERVER_ADDR.get().copied()
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn built_in_ssp_relay_client_url() -> Option<String> {
     built_in_ssp_relay_addr().map(|addr| {
         let port = addr.port();
@@ -776,6 +826,7 @@ pub(crate) fn active_fluxnode() -> Option<&'static Arc<active_fluxnode::ActiveFl
 }
 
 #[allow(dead_code)]
+#[cfg(feature = "operator")]
 pub(crate) fn watchtower_engine() -> Option<&'static Arc<watchtower::WatchtowerEngine>> {
     WATCHTOWER.get()
 }
@@ -805,6 +856,7 @@ fn announce_near_tip<S: KeyValueStore>(chainstate: &ChainState<S>, hash: Hash256
 
 enum CliAction {
     Run(Config),
+    #[cfg(feature = "operator")]
     TuiAttach {
         endpoint: String,
         data_dir: PathBuf,
@@ -812,6 +864,7 @@ enum CliAction {
         proxy: Option<SocketAddr>,
         tui_privacy: bool,
     },
+    #[cfg(feature = "operator")]
     Simple(cli::SimpleCommand),
     SnapshotInspect(PathBuf),
     PrintHelp,
@@ -2172,11 +2225,13 @@ struct DataDirLock {
     _file: File,
 }
 
+#[cfg(feature = "operator")]
 struct TuiThreadGuard {
     shutdown_tx: watch::Sender<bool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(feature = "operator")]
 impl TuiThreadGuard {
     fn new(shutdown_tx: watch::Sender<bool>) -> Self {
         Self {
@@ -2186,6 +2241,7 @@ impl TuiThreadGuard {
     }
 }
 
+#[cfg(feature = "operator")]
 impl Drop for TuiThreadGuard {
     fn drop(&mut self) {
         let Some(handle) = self.handle.take() else {
@@ -2303,14 +2359,18 @@ fn set_restrictive_umask() {
     }
 }
 
+#[cfg(feature = "operator")]
 const DASHBOARD_ADDR_FILE_NAME: &str = "dashboard.addr";
+#[cfg(feature = "operator")]
 const DASHBOARD_TOKEN_FILE_NAME: &str = "dashboard.token";
 
+#[cfg(feature = "operator")]
 struct DashboardFilesGuard {
     addr_path: PathBuf,
     token_path: PathBuf,
 }
 
+#[cfg(feature = "operator")]
 impl Drop for DashboardFilesGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.addr_path);
@@ -2318,6 +2378,7 @@ impl Drop for DashboardFilesGuard {
     }
 }
 
+#[cfg(feature = "operator")]
 fn generate_dashboard_attach_token() -> zeroize::Zeroizing<String> {
     use rand::RngCore;
     let mut raw = zeroize::Zeroizing::new([0u8; 32]);
@@ -2329,6 +2390,7 @@ fn generate_dashboard_attach_token() -> zeroize::Zeroizing<String> {
     hex
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn is_data_dir_locked(data_dir: &Path) -> bool {
     let lock_path = data_dir.join(DATA_DIR_LOCK_FILE_NAME);
     let Ok(meta) = fs::symlink_metadata(&lock_path) else {
@@ -2350,6 +2412,7 @@ pub(crate) fn is_data_dir_locked(data_dir: &Path) -> bool {
     }
 }
 
+#[cfg(feature = "operator")]
 fn read_dashboard_attach_token(data_dir: &Path) -> Option<zeroize::Zeroizing<String>> {
     let token_path = data_dir.join(DASHBOARD_TOKEN_FILE_NAME);
     let meta = fs::symlink_metadata(&token_path).ok()?;
@@ -2364,6 +2427,7 @@ fn read_dashboard_attach_token(data_dir: &Path) -> Option<zeroize::Zeroizing<Str
     Some(zeroize::Zeroizing::new(trimmed.to_string()))
 }
 
+#[cfg(feature = "operator")]
 fn probe_fluxd_dashboard_healthz(
     addr: SocketAddr,
     attach_token: Option<&str>,
@@ -2416,6 +2480,7 @@ fn probe_fluxd_dashboard_healthz(
     }
 }
 
+#[cfg(feature = "operator")]
 fn normalize_local_dashboard_probe_addr(addr: SocketAddr) -> Option<SocketAddr> {
     if addr.ip().is_loopback() {
         Some(addr)
@@ -2430,6 +2495,7 @@ fn normalize_local_dashboard_probe_addr(addr: SocketAddr) -> Option<SocketAddr> 
     }
 }
 
+#[cfg(feature = "operator")]
 fn resolve_tui_auto_attach(
     tui_explicit: bool,
     default_tui: bool,
@@ -2441,6 +2507,7 @@ fn resolve_tui_auto_attach(
     tui_explicit || (default_tui && tui && raw_args_empty && !background && !headless_set)
 }
 
+#[cfg(feature = "operator")]
 fn discover_local_dashboard_addr(
     data_dir: &Path,
     explicit: Option<SocketAddr>,
@@ -2483,6 +2550,7 @@ fn discover_local_dashboard_addr(
         .then_some(fallback)
 }
 
+#[cfg(feature = "operator")]
 fn resolve_tui_attach_proxy(
     conf_path: &Path,
     cli_proxy: Option<SocketAddr>,
@@ -2540,7 +2608,10 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
     let cli = parse_args(default_tui)?;
     match cli {
         CliAction::PrintHelp => {
+            #[cfg(feature = "operator")]
             println!("{}", cli::short_usage());
+            #[cfg(not(feature = "operator"))]
+            println!("{}", usage());
             Ok(())
         }
         CliAction::PrintAdvancedHelp => {
@@ -2551,6 +2622,7 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             println!("fluxd-rust {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        #[cfg(feature = "operator")]
         CliAction::Simple(cli::SimpleCommand::Wallet {
             opts,
             subcommand,
@@ -2558,6 +2630,7 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
         }) if subcommand.eq_ignore_ascii_case("restore-bundle") => {
             wallet::recovery::restore_cli(&opts, &args)
         }
+        #[cfg(feature = "operator")]
         CliAction::Simple(cmd) => {
             let wallet_note = match &cmd {
                 cli::SimpleCommand::Wallet { subcommand, .. } => match subcommand.as_str() {
@@ -2593,6 +2666,7 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             );
             Ok(())
         }
+        #[cfg(feature = "operator")]
         CliAction::TuiAttach {
             endpoint,
             data_dir,
@@ -2612,6 +2686,9 @@ pub async fn run_entry(default_tui: bool) -> Result<(), String> {
             Ok(())
         }
         CliAction::Run(config) => {
+            #[cfg(not(feature = "operator"))]
+            validator::check(&config)?;
+            #[cfg(feature = "operator")]
             if config.tui_auto_attach {
                 if let Some(probe_addr) =
                     discover_local_dashboard_addr(&config.data_dir, config.dashboard_addr)
@@ -2674,12 +2751,13 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         config.network,
         config.node_mode.as_str(),
         config.profile.as_str(),
-        tui_features::abbreviate_home_path(&config.data_dir)
+        display_path::abbreviate_home_path(&config.data_dir)
     );
     let params = Arc::new(regtest::params(config.network, config.regtest_pon)?);
     let network = config.network;
     let backend = config.backend;
     let status_interval_secs = config.status_interval_secs;
+    #[cfg(feature = "operator")]
     let dashboard_addr = config.dashboard_addr;
     let getdata_batch = config.getdata_batch;
     let block_peers_target = config.block_peers;
@@ -2716,22 +2794,16 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         log_info!("Flux v2 encrypted P2P transport: disabled (--no-v2transport)");
     }
 
+    #[cfg(feature = "operator")]
     let mut tui_thread = TuiThreadGuard::new(shutdown_tx.clone());
-    let mut tui_init_tx: Option<crossbeam_channel::Sender<tui::TuiInit>> = None;
-    let mut mempool_flags_tx: Option<crossbeam_channel::Sender<ValidationFlags>> = None;
-    let mut mempool_flags_rx: Option<crossbeam_channel::Receiver<ValidationFlags>> = None;
-
-    if spawn_tui {
+    #[cfg(feature = "operator")]
+    let tui_channels = if spawn_tui {
         log_info!(
             "Startup: spawning TUI bootstrap at {}ms",
             start_time.elapsed().as_millis()
         );
         let (init_tx, init_rx) = bounded::<tui::TuiInit>(1);
         let (flags_tx, flags_rx) = bounded::<ValidationFlags>(1);
-        tui_init_tx = Some(init_tx);
-        mempool_flags_tx = Some(flags_tx);
-        mempool_flags_rx = Some(flags_rx);
-
         let tui_data_dir = config.data_dir.clone();
         let tui_conf_path = config.conf_path.clone();
         let tui_start_in_setup = config.tui_start_in_setup;
@@ -2762,7 +2834,10 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                 log_error!("{err}");
             }
         }));
-    }
+        Some((init_tx, flags_tx, flags_rx))
+    } else {
+        None
+    };
 
     let mut reindex_from_flatfiles = false;
     if matches!(config.snapshot_action, Some(SnapshotAction::Serve))
@@ -2937,6 +3012,9 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     if let Some(action) = &config.snapshot_action {
         let started = Instant::now();
         match action {
+            #[cfg(not(feature = "operator"))]
+            SnapshotAction::Serve => return Err(validator::REQUIRES_OPERATOR.into()),
+            #[cfg(feature = "operator")]
             SnapshotAction::Serve => {
                 let addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
                 if !addr.ip().is_loopback() {
@@ -3395,35 +3473,48 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     {
         let _ = ZMQ_PUBLISHER.set(publisher);
     }
-    if let Some(bind_addr) = config.ssp_relay_server {
-        let bound = ssp_relay::spawn_ssp_relay_server(bind_addr, shutdown_rx.clone()).await?;
-        let _ = SSP_RELAY_SERVER_ADDR.set(bound);
-        let effective_url = if config.ssp_relay_url == ssp::DEFAULT_SSP_RELAY_URL {
-            built_in_ssp_relay_client_url().unwrap_or_else(|| format!("http://{bound}"))
+    #[cfg(feature = "operator")]
+    let (rpc_addr, rpc_auth, rpc_allowlist, _rpc_info_guard, _rpc_cookie_guard) = {
+        if let Some(bind_addr) = config.ssp_relay_server {
+            let bound = ssp_relay::spawn_ssp_relay_server(bind_addr, shutdown_rx.clone()).await?;
+            let _ = SSP_RELAY_SERVER_ADDR.set(bound);
+            let effective_url = if config.ssp_relay_url == ssp::DEFAULT_SSP_RELAY_URL {
+                built_in_ssp_relay_client_url().unwrap_or_else(|| format!("http://{bound}"))
+            } else {
+                config.ssp_relay_url.clone()
+            };
+            let _ = SSP_RELAY_URL.set(effective_url.clone());
+            log_info!(
+                "Built-in SSP Relay listening on http://{bound} (active relay: {effective_url})"
+            );
         } else {
-            config.ssp_relay_url.clone()
-        };
-        let _ = SSP_RELAY_URL.set(effective_url.clone());
-        log_info!("Built-in SSP Relay listening on http://{bound} (active relay: {effective_url})");
-    } else {
-        let _ = SSP_RELAY_URL.set(config.ssp_relay_url.clone());
-    }
-    let _ = FUSION_API_URL.set(config.fusion_api_url.clone());
+            let _ = SSP_RELAY_URL.set(config.ssp_relay_url.clone());
+        }
+        let _ = FUSION_API_URL.set(config.fusion_api_url.clone());
 
-    let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
-    let (rpc_auth, _rpc_cookie_guard) = rpc::load_or_create_auth(
-        config.rpc_user.clone(),
-        config.rpc_pass.clone(),
-        data_dir,
-        config.rpc_cookie_file.as_deref(),
-        network,
-    )?;
-    let _rpc_info_guard = match config.rpc_info_file.as_deref() {
-        Some(info_path) => Some(rpc::write_rpc_info_file(info_path, data_dir, rpc_addr)?),
-        None => None,
+        let rpc_addr = config.rpc_addr.unwrap_or_else(|| default_rpc_addr(network));
+        let (rpc_auth, _rpc_cookie_guard) = rpc::load_or_create_auth(
+            config.rpc_user.clone(),
+            config.rpc_pass.clone(),
+            data_dir,
+            config.rpc_cookie_file.as_deref(),
+            network,
+        )?;
+        let _rpc_info_guard = match config.rpc_info_file.as_deref() {
+            Some(info_path) => Some(rpc::write_rpc_info_file(info_path, data_dir, rpc_addr)?),
+            None => None,
+        };
+        let rpc_allowlist = rpc::RpcAllowList::from_allow_ips(&config.rpc_allow_ips)
+            .map_err(|err| err.to_string())?;
+        (
+            rpc_addr,
+            rpc_auth,
+            rpc_allowlist,
+            _rpc_info_guard,
+            _rpc_cookie_guard,
+        )
     };
-    let rpc_allowlist =
-        rpc::RpcAllowList::from_allow_ips(&config.rpc_allow_ips).map_err(|err| err.to_string())?;
+
     {
         let shutdown_tx = shutdown_tx.clone();
         tokio::spawn(async move {
@@ -3454,6 +3545,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         });
     }
 
+    #[cfg(feature = "operator")]
     if !rpc_addr.ip().is_loopback() && config.rpc_allow_ips.is_empty() {
         log_warn!(
             "Warning: RPC is bound to {} but no rpcallowip is set; only localhost connections will be permitted",
@@ -3492,57 +3584,60 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     let (block_announce, _) = broadcast::channel::<Hash256>(256);
     let _ = BLOCK_ANNOUNCE.set(block_announce.clone());
 
-    let wallet_start = Instant::now();
-    let wallet =
-        wallet::Wallet::load_or_create(data_dir, config.network).map_err(|err| err.to_string())?;
-    log_info!(
-        "Startup: loaded wallet in {}ms",
-        wallet_start.elapsed().as_millis()
-    );
-    let wallet = Arc::new(Mutex::new(wallet));
-
-    let watchtower_engine = Arc::new(watchtower::WatchtowerEngine::load_or_new(
-        data_dir.to_path_buf(),
-        watchtower::WatchtowerConfig {
-            initial_targets: config.watchtower_targets.clone(),
-            webhook: config.watchtower_webhook.clone(),
-            confirm_warn_blocks: config.watchtower_confirm_warn_blocks,
-            alert_cooldown_secs: watchtower::DEFAULT_ALERT_COOLDOWN_SECS,
-        },
-    ));
-    let _ = WATCHTOWER.set(Arc::clone(&watchtower_engine));
-    if watchtower_engine.has_targets() {
+    #[cfg(feature = "operator")]
+    let (wallet, watchtower_engine) = {
+        let wallet_start = Instant::now();
+        let wallet = wallet::Wallet::load_or_create(data_dir, config.network)
+            .map_err(|err| err.to_string())?;
         log_info!(
+            "Startup: loaded wallet in {}ms",
+            wallet_start.elapsed().as_millis()
+        );
+        let wallet = Arc::new(Mutex::new(wallet));
+
+        let watchtower_engine = Arc::new(watchtower::WatchtowerEngine::load_or_new(
+            data_dir.to_path_buf(),
+            watchtower::WatchtowerConfig {
+                initial_targets: config.watchtower_targets.clone(),
+                webhook: config.watchtower_webhook.clone(),
+                confirm_warn_blocks: config.watchtower_confirm_warn_blocks,
+                alert_cooldown_secs: watchtower::DEFAULT_ALERT_COOLDOWN_SECS,
+            },
+        ));
+        let _ = WATCHTOWER.set(Arc::clone(&watchtower_engine));
+        if watchtower_engine.has_targets() {
+            log_info!(
             "FluxNode Watchtower initialized with {} watched target(s) (confirm_warn_blocks={})",
             watchtower_engine.list_targets().len(),
             config.watchtower_confirm_warn_blocks
         );
-    }
-
-    if spawn_tui {
-        if let (Some(tui_init_tx), Some(mempool_flags_rx)) =
-            (tui_init_tx.as_ref(), mempool_flags_rx.take())
-        {
-            let _ = tui_init_tx.send(tui::TuiInit {
-                chainstate: Arc::clone(&chainstate),
-                store: Arc::clone(&store),
-                sync_metrics: Arc::clone(&sync_metrics),
-                header_metrics: Arc::clone(&header_metrics),
-                validation_metrics: Arc::clone(&validation_metrics),
-                connect_metrics: Arc::clone(&connect_metrics),
-                mempool: Arc::clone(&mempool),
-                mempool_policy: Arc::clone(&mempool_policy),
-                mempool_metrics: Arc::clone(&mempool_metrics),
-                fee_estimator: Arc::clone(&fee_estimator),
-                tx_confirm_target: config.tx_confirm_target,
-                mempool_flags_rx,
-                wallet: Arc::clone(&wallet),
-                tx_announce: tx_announce.clone(),
-                watchtower: Arc::clone(&watchtower_engine),
-            });
         }
-    }
+        (wallet, watchtower_engine)
+    };
 
+    #[cfg(feature = "operator")]
+    let mempool_flags_tx = tui_channels.map(|(tui_init_tx, flags_tx, mempool_flags_rx)| {
+        let _ = tui_init_tx.send(tui::TuiInit {
+            chainstate: Arc::clone(&chainstate),
+            store: Arc::clone(&store),
+            sync_metrics: Arc::clone(&sync_metrics),
+            header_metrics: Arc::clone(&header_metrics),
+            validation_metrics: Arc::clone(&validation_metrics),
+            connect_metrics: Arc::clone(&connect_metrics),
+            mempool: Arc::clone(&mempool),
+            mempool_policy: Arc::clone(&mempool_policy),
+            mempool_metrics: Arc::clone(&mempool_metrics),
+            fee_estimator: Arc::clone(&fee_estimator),
+            tx_confirm_target: config.tx_confirm_target,
+            mempool_flags_rx,
+            wallet: Arc::clone(&wallet),
+            tx_announce: tx_announce.clone(),
+            watchtower: Arc::clone(&watchtower_engine),
+        });
+        flags_tx
+    });
+
+    #[cfg(feature = "operator")]
     proving::prepare(&config, fluxd_shielded::fetch_params)?;
     let params_start = Instant::now();
     // Consensus proof verification always uses compiled-in embedded verifying keys.
@@ -3558,6 +3653,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         config.assume_valid_checkpoints,
         Some(Arc::clone(&validation_metrics)),
     );
+    #[cfg(feature = "operator")]
     if let Some(tx) = mempool_flags_tx.as_ref() {
         let _ = tx.send(flags.clone());
     }
@@ -3611,6 +3707,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         peer_registry.track_filter_index(&chainstate);
     }
 
+    #[cfg(feature = "operator")]
     {
         let chainstate = Arc::clone(&chainstate);
         let store = Arc::clone(&store);
@@ -3819,64 +3916,69 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         status_interval_secs,
     );
 
-    let electrum_ctx = Arc::new(electrum::ElectrumContext {
-        chainstate: Arc::clone(&chainstate),
-        mempool: Arc::clone(&mempool),
-        mempool_policy: Arc::clone(&mempool_policy),
-        mempool_metrics: Arc::clone(&mempool_metrics),
-        fee_estimator: Arc::clone(&fee_estimator),
-        mempool_flags: flags.clone(),
-        chain_params: Arc::clone(&params),
-        tx_announce: tx_announce.clone(),
-        block_announce: block_announce.clone(),
-        header_cp_cache: Arc::new(electrum::HeaderCheckpointCache::default()),
-        touched_cache: Arc::new(electrum::TouchedScripthashCache::default()),
-    });
+    #[cfg(feature = "operator")]
+    let _dashboard_files_guard = {
+        let electrum_ctx = Arc::new(electrum::ElectrumContext {
+            chainstate: Arc::clone(&chainstate),
+            mempool: Arc::clone(&mempool),
+            mempool_policy: Arc::clone(&mempool_policy),
+            mempool_metrics: Arc::clone(&mempool_metrics),
+            fee_estimator: Arc::clone(&fee_estimator),
+            mempool_flags: flags.clone(),
+            chain_params: Arc::clone(&params),
+            tx_announce: tx_announce.clone(),
+            block_announce: block_announce.clone(),
+            header_cp_cache: Arc::new(electrum::HeaderCheckpointCache::default()),
+            touched_cache: Arc::new(electrum::TouchedScripthashCache::default()),
+        });
 
-    let privacy_mode = config.tor || active_proxy.is_some();
-    for (flag, addr_opt) in [
-        ("--dashboard-addr", dashboard_addr),
-        ("--electrum-addr", config.electrum_addr),
-        ("--esplora-addr", config.esplora_addr),
-    ] {
-        if let Some(addr) = addr_opt {
-            if let Some(warn) = fluxd_p2p::service::validate_tor_service_bind(
-                flag,
-                addr,
-                privacy_mode,
-                config.allow_non_loopback_in_tor,
-            )? {
-                log_warn!("{warn}");
+        let privacy_mode = config.tor || active_proxy.is_some();
+        for (flag, addr_opt) in [
+            ("--dashboard-addr", dashboard_addr),
+            ("--electrum-addr", config.electrum_addr),
+            ("--esplora-addr", config.esplora_addr),
+        ] {
+            if let Some(addr) = addr_opt {
+                if let Some(warn) = fluxd_p2p::service::validate_tor_service_bind(
+                    flag,
+                    addr,
+                    privacy_mode,
+                    config.allow_non_loopback_in_tor,
+                )? {
+                    log_warn!("{warn}");
+                }
             }
         }
-    }
-    if (config.electrum_addr.is_some()
-        || config.esplora_addr.is_some()
-        || (dashboard_addr.is_some() && config.esplora_enabled))
-        && (!chainstate.index_ready(SecondaryIndex::Tx)
-            || !chainstate.index_ready(SecondaryIndex::Address))
-    {
-        log_warn!(
+        if (config.electrum_addr.is_some()
+            || config.esplora_addr.is_some()
+            || (dashboard_addr.is_some() && config.esplora_enabled))
+            && (!chainstate.index_ready(SecondaryIndex::Tx)
+                || !chainstate.index_ready(SecondaryIndex::Address))
+        {
+            log_warn!(
             "Electrum/Esplora queries require complete txindex and addressindex. Enable both and rebuild missing history."
         );
-    }
+        }
 
-    let _dashboard_files_guard = if let Some(addr) = dashboard_addr {
-        let _ = DASHBOARD_ADDR.set(addr);
-        if config.esplora_enabled {
-            ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
-        }
-        let dash_addr_path = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
-        if let Err(err) =
-            wallet::write_private_file_atomic(&dash_addr_path, format!("{addr}\n").as_bytes())
-        {
-            log_warn!("failed to write {}: {err}", dash_addr_path.display());
-        }
-        let dash_token_path = data_dir.join(DASHBOARD_TOKEN_FILE_NAME);
-        let attach_token = Arc::new(generate_dashboard_attach_token());
-        let token_payload = zeroize::Zeroizing::new(format!("{}\n", attach_token.as_str()));
-        let serve_attach_token =
-            match wallet::write_private_file_atomic(&dash_token_path, token_payload.as_bytes()) {
+        let dashboard_files = if let Some(addr) = dashboard_addr {
+            let _ = DASHBOARD_ADDR.set(addr);
+            if config.esplora_enabled {
+                ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
+            }
+            let dash_addr_path = data_dir.join(DASHBOARD_ADDR_FILE_NAME);
+            if let Err(err) = private_file::write_private_file_atomic(
+                &dash_addr_path,
+                format!("{addr}\n").as_bytes(),
+            ) {
+                log_warn!("failed to write {}: {err}", dash_addr_path.display());
+            }
+            let dash_token_path = data_dir.join(DASHBOARD_TOKEN_FILE_NAME);
+            let attach_token = Arc::new(generate_dashboard_attach_token());
+            let token_payload = zeroize::Zeroizing::new(format!("{}\n", attach_token.as_str()));
+            let serve_attach_token = match private_file::write_private_file_atomic(
+                &dash_token_path,
+                token_payload.as_bytes(),
+            ) {
                 Ok(()) => Some(Arc::clone(&attach_token)),
                 Err(err) => {
                     log_warn!(
@@ -3886,81 +3988,83 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
                     None
                 }
             };
-        let chainstate = Arc::clone(&chainstate);
-        let store = Arc::clone(&store);
-        let sync_metrics = Arc::clone(&sync_metrics);
-        let header_metrics = Arc::clone(&header_metrics);
-        let validation_metrics = Arc::clone(&validation_metrics);
-        let connect_metrics = Arc::clone(&connect_metrics);
-        let mempool = Arc::clone(&mempool);
-        let mempool_metrics = Arc::clone(&mempool_metrics);
-        let net_totals = Arc::clone(&net_totals);
-        let peer_registry = Arc::clone(&peer_registry);
-        let esplora_ctx = Arc::clone(&electrum_ctx);
-        let esplora_enabled = config.esplora_enabled;
-        let dash_shutdown = shutdown_rx.clone();
-        thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("dashboard runtime");
-            runtime.block_on(async move {
-                if let Err(err) = dashboard::serve_dashboard(
-                    addr,
-                    chainstate,
-                    store,
-                    sync_metrics,
-                    header_metrics,
-                    validation_metrics,
-                    connect_metrics,
-                    mempool,
-                    mempool_metrics,
-                    net_totals,
-                    peer_registry,
-                    network,
-                    backend,
-                    start_time,
-                    esplora_ctx,
-                    esplora_enabled,
-                    serve_attach_token,
-                    dash_shutdown,
-                )
-                .await
-                {
+            let chainstate = Arc::clone(&chainstate);
+            let store = Arc::clone(&store);
+            let sync_metrics = Arc::clone(&sync_metrics);
+            let header_metrics = Arc::clone(&header_metrics);
+            let validation_metrics = Arc::clone(&validation_metrics);
+            let connect_metrics = Arc::clone(&connect_metrics);
+            let mempool = Arc::clone(&mempool);
+            let mempool_metrics = Arc::clone(&mempool_metrics);
+            let net_totals = Arc::clone(&net_totals);
+            let peer_registry = Arc::clone(&peer_registry);
+            let esplora_ctx = Arc::clone(&electrum_ctx);
+            let esplora_enabled = config.esplora_enabled;
+            let dash_shutdown = shutdown_rx.clone();
+            thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("dashboard runtime");
+                runtime.block_on(async move {
+                    if let Err(err) = dashboard::serve_dashboard(
+                        addr,
+                        chainstate,
+                        store,
+                        sync_metrics,
+                        header_metrics,
+                        validation_metrics,
+                        connect_metrics,
+                        mempool,
+                        mempool_metrics,
+                        net_totals,
+                        peer_registry,
+                        network,
+                        backend,
+                        start_time,
+                        esplora_ctx,
+                        esplora_enabled,
+                        serve_attach_token,
+                        dash_shutdown,
+                    )
+                    .await
+                    {
+                        log_error!("{err}");
+                    }
+                });
+            });
+            Some(DashboardFilesGuard {
+                addr_path: dash_addr_path,
+                token_path: dash_token_path,
+            })
+        } else {
+            None
+        };
+
+        if let Some(addr) = config.electrum_addr {
+            let _ = ELECTRUM_ADDR.set(addr);
+            let ctx = Arc::clone(&electrum_ctx);
+            let electrum_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                if let Err(err) = electrum::serve_electrum(addr, ctx, electrum_shutdown).await {
                     log_error!("{err}");
                 }
             });
-        });
-        Some(DashboardFilesGuard {
-            addr_path: dash_addr_path,
-            token_path: dash_token_path,
-        })
-    } else {
-        None
+        }
+
+        if let Some(addr) = config.esplora_addr {
+            let _ = ESPLORA_ADDR.set(addr);
+            ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
+            let ctx = Arc::clone(&electrum_ctx);
+            let esplora_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                if let Err(err) = electrum::serve_esplora(addr, ctx, esplora_shutdown).await {
+                    log_error!("{err}");
+                }
+            });
+        }
+        dashboard_files
     };
-
-    if let Some(addr) = config.electrum_addr {
-        let _ = ELECTRUM_ADDR.set(addr);
-        let ctx = Arc::clone(&electrum_ctx);
-        let electrum_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            if let Err(err) = electrum::serve_electrum(addr, ctx, electrum_shutdown).await {
-                log_error!("{err}");
-            }
-        });
-    }
-
-    if let Some(addr) = config.esplora_addr {
-        let _ = ESPLORA_ADDR.set(addr);
-        ESPLORA_ENABLED.store(true, AtomicOrdering::Relaxed);
-        let ctx = Arc::clone(&electrum_ctx);
-        let esplora_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            if let Err(err) = electrum::serve_esplora(addr, ctx, esplora_shutdown).await {
-                log_error!("{err}");
-            }
-        });
-    }
 
     let mut tor_hidden_service_handle: Option<tokio::task::JoinHandle<()>> = None;
     if config.tor_listen && active_proxy.is_some() {
@@ -4419,22 +4523,14 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     let block_notify = Arc::new(Notify::new());
     let _ = BLOCK_NOTIFY.set(Arc::clone(&block_notify));
 
-    let wt_engine = Arc::clone(&watchtower_engine);
-    let wt_chainstate = Arc::clone(&chainstate);
-    let wt_params = Arc::clone(&params);
-    let wt_block_notify = Arc::clone(&block_notify);
-    let wt_shutdown = shutdown_rx.clone();
-    let mut watchtower_handle: Option<tokio::task::JoinHandle<()>> =
-        Some(tokio::spawn(async move {
-            watchtower::watchtower_loop(
-                wt_engine,
-                wt_chainstate,
-                wt_params,
-                wt_block_notify,
-                wt_shutdown,
-            )
-            .await;
-        }));
+    #[cfg(feature = "operator")]
+    let watchtower_handle = tokio::spawn(watchtower::watchtower_loop(
+        watchtower_engine,
+        Arc::clone(&chainstate),
+        Arc::clone(&params),
+        Arc::clone(&block_notify),
+        shutdown_rx.clone(),
+    ));
 
     let mut active_fluxnode_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut pon_minter_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -4576,9 +4672,8 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         if let Some(handle) = assumeutxo_bg_handle.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
-        if let Some(handle) = watchtower_handle.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        }
+        #[cfg(feature = "operator")]
+        let _ = tokio::time::timeout(Duration::from_secs(2), watchtower_handle).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
@@ -5356,10 +5451,11 @@ fn mark_snapshot_pruned(data_dir: &Path, height: i32) -> Result<(), String> {
     if marker.is_file() {
         return Ok(());
     }
-    wallet::write_private_file_atomic(&marker, format!("snapshot_height={height}\n").as_bytes())
-        .map_err(|err| {
-            format!("snapshot is active but the reindex guard could not be saved: {err}")
-        })
+    private_file::write_private_file_atomic(
+        &marker,
+        format!("snapshot_height={height}\n").as_bytes(),
+    )
+    .map_err(|err| format!("snapshot is active but the reindex guard could not be saved: {err}"))
 }
 
 fn validate_reindex_allowed(
@@ -5875,7 +5971,7 @@ fn save_mempool_file(path: &Path, entries: &[(Hash256, Vec<u8>)]) -> Result<usiz
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    wallet::write_private_file_atomic(path, bytes).map_err(|err| err.to_string())
+    private_file::write_private_file_atomic(path, bytes).map_err(|err| err.to_string())
 }
 
 const MAX_MEMPOOL_RELOAD_PASSES: usize = 64;
@@ -13161,6 +13257,7 @@ fn xdg_config_home() -> Option<std::ffi::OsString> {
     std::env::var_os("XDG_CONFIG_HOME")
 }
 
+#[cfg(feature = "operator")]
 pub(crate) fn user_datadir_pointer_path() -> Option<PathBuf> {
     if let Some(xdg) = xdg_config_home() {
         let xdg_path = PathBuf::from(&xdg);
@@ -13610,12 +13707,14 @@ where
     I: IntoIterator<Item = String>,
 {
     let raw_vec: Vec<String> = raw_args.into_iter().collect();
+    #[cfg(feature = "operator")]
     if raw_vec.first().map(String::as_str) == Some("cold") {
         if let Some(simple_cmd) = cli::try_parse_simple_command(&raw_vec)? {
             return Ok(CliAction::Simple(simple_cmd));
         }
     }
     let normalized_args = normalize_cli_args(&raw_vec)?;
+    #[cfg(feature = "operator")]
     if let Some(simple_cmd) = cli::try_parse_simple_command(&normalized_args)? {
         return Ok(CliAction::Simple(simple_cmd));
     }
@@ -13629,8 +13728,11 @@ where
     let mut params_dir: Option<PathBuf> = None;
     let mut fetch_params = false;
     let mut no_fetch_params = false;
+    #[cfg(feature = "operator")]
     let mut background = false;
+    #[cfg(feature = "operator")]
     let mut daemon_disabled = false;
+    #[cfg(feature = "operator")]
     let mut headless_set = false;
     let mut reindex = false;
     let mut resync = false;
@@ -13760,9 +13862,15 @@ where
     let mut fee_estimates_persist_interval_set = false;
     let mut status_interval_secs: u64 = 15;
     let mut status_interval_set = false;
-    let mut tui = default_tui && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut tui = cfg!(feature = "operator")
+        && default_tui
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    #[cfg(feature = "operator")]
     let mut tui_explicit = false;
+    #[cfg(feature = "operator")]
     let mut tui_privacy = false;
+    #[cfg(feature = "operator")]
     let mut tui_attach: Option<String> = None;
     let mut dashboard_addr: Option<SocketAddr> = None;
     let mut electrum_addr: Option<SocketAddr> = None;
@@ -13803,20 +13911,35 @@ where
     let mut active_fluxnode_enabled_set = false;
     let mut active_fluxnode_arcane_set = false;
     let mut active_fluxnode_pon_minter_set = false;
+    #[cfg(feature = "operator")]
     let mut ssp_relay_url = ssp::DEFAULT_SSP_RELAY_URL.to_string();
+    #[cfg(feature = "operator")]
     let mut ssp_relay_url_set = false;
+    #[cfg(feature = "operator")]
     let mut ssp_relay_server: Option<SocketAddr> = None;
+    #[cfg(feature = "operator")]
     let mut ssp_relay_server_set = false;
+    #[cfg(feature = "operator")]
     let mut fusion_api_url = fusion::DEFAULT_FUSION_API_URL.to_string();
+    #[cfg(feature = "operator")]
     let mut fusion_api_url_set = false;
+    #[cfg(feature = "operator")]
     let mut watchtower_targets: Vec<watchtower::WatchTarget> = Vec::new();
+    #[cfg(feature = "operator")]
     let mut watchtower_target_keys: HashSet<String> = HashSet::new();
+    #[cfg(feature = "operator")]
     let mut watchtower_webhook_url: Option<String> = None;
+    #[cfg(feature = "operator")]
     let mut watchtower_webhook_url_set = false;
+    #[cfg(feature = "operator")]
     let mut watchtower_webhook_format = watchtower::WebhookFormat::Auto;
+    #[cfg(feature = "operator")]
     let mut watchtower_webhook_format_set = false;
+    #[cfg(feature = "operator")]
     let mut watchtower_confirm_warn_blocks: u32 = watchtower::DEFAULT_CONFIRM_WARN_BLOCKS;
+    #[cfg(feature = "operator")]
     let mut watchtower_confirm_warn_blocks_set = false;
+    #[cfg(feature = "operator")]
     let normalized_for_forward = normalized_args.clone();
     let mut args = normalized_args.into_iter().peekable();
 
@@ -13841,6 +13964,7 @@ where
                 node_mode_set = true;
                 let _ = args.next();
             }
+            #[cfg(feature = "operator")]
             "tui" => {
                 tui = true;
                 tui_explicit = true;
@@ -13909,6 +14033,8 @@ where
         }
     }
     while let Some(arg) = args.next() {
+        #[cfg(not(feature = "operator"))]
+        validator::check_option(&arg)?;
         match arg.as_str() {
             "--backend" => {
                 let value = args
@@ -14032,18 +14158,23 @@ where
             "--no-fetch-params" => {
                 no_fetch_params = true;
             }
+            #[cfg(feature = "operator")]
             "-d" | "--daemon" | "--background" => {
                 background = true;
                 daemon_disabled = false;
                 tui = false;
             }
+            #[cfg(feature = "operator")]
             "--no-daemon" => {
                 background = false;
                 daemon_disabled = true;
             }
             "--headless" | "--no-tui" => {
                 tui = false;
-                headless_set = true;
+                #[cfg(feature = "operator")]
+                {
+                    headless_set = true;
+                }
             }
             "--testnet" => {
                 network = Network::Testnet;
@@ -14531,6 +14662,7 @@ where
                 })?;
                 zmq_config.set(zmq::ZmqTopic::FluxnodeStatus, value);
             }
+            #[cfg(feature = "operator")]
             "--ssp-relay" => {
                 let value = args
                     .next()
@@ -14538,6 +14670,7 @@ where
                 ssp_relay_url = value.trim().trim_end_matches('/').to_string();
                 ssp_relay_url_set = true;
             }
+            #[cfg(feature = "operator")]
             "--ssp-relay-server" => {
                 let value = args
                     .next()
@@ -14551,6 +14684,7 @@ where
                 ssp_relay_server = Some(parsed);
                 ssp_relay_server_set = true;
             }
+            #[cfg(feature = "operator")]
             "--fusion-api" => {
                 let value = args
                     .next()
@@ -14561,6 +14695,7 @@ where
                 fusion_api_url = trimmed.to_string();
                 fusion_api_url_set = true;
             }
+            #[cfg(feature = "operator")]
             "--watch-fluxnode" => {
                 let value = args
                     .next()
@@ -14575,6 +14710,7 @@ where
                     watchtower_targets.push(parsed);
                 }
             }
+            #[cfg(feature = "operator")]
             "--watch-webhook" => {
                 let value = args
                     .next()
@@ -14586,6 +14722,7 @@ where
                 watchtower_webhook_url = Some(trimmed.to_string());
                 watchtower_webhook_url_set = true;
             }
+            #[cfg(feature = "operator")]
             "--watch-webhook-format" => {
                 let value = args.next().ok_or_else(|| {
                     format!("missing value for --watch-webhook-format\n{}", usage())
@@ -14594,6 +14731,7 @@ where
                     .map_err(|err| format!("{err}\n{}", usage()))?;
                 watchtower_webhook_format_set = true;
             }
+            #[cfg(feature = "operator")]
             "--watch-confirm-warn-blocks" => {
                 let value = args.next().ok_or_else(|| {
                     format!("missing value for --watch-confirm-warn-blocks\n{}", usage())
@@ -14773,13 +14911,16 @@ where
                     .map_err(|_| format!("invalid status interval '{value}'\n{}", usage()))?;
                 status_interval_set = true;
             }
+            #[cfg(feature = "operator")]
             "--tui" => {
                 tui = true;
                 tui_explicit = true;
             }
+            #[cfg(feature = "operator")]
             "--tui-privacy" => {
                 tui_privacy = true;
             }
+            #[cfg(feature = "operator")]
             "--tui-attach" | "--attach" => {
                 let value = args.next().ok_or_else(|| {
                     format!("missing value for --tui-attach\n{}", cli::short_usage())
@@ -15031,6 +15172,7 @@ where
         }
     }
 
+    #[cfg(feature = "operator")]
     if background {
         let resolved_dir = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
         let forward_args: Vec<String> = normalized_for_forward
@@ -15049,7 +15191,9 @@ where
             forward_args,
         }));
     }
+    #[cfg(feature = "operator")]
     let data_dir_for_attach = data_dir.clone().unwrap_or_else(resolve_default_data_dir);
+    #[cfg(feature = "operator")]
     if let Some(endpoint) = tui_attach {
         let attach_conf = conf_path
             .clone()
@@ -15080,6 +15224,8 @@ where
     let conf_exists = conf_file.exists();
     let mut unsupported_conf_keys: Vec<String> = Vec::new();
     if let Some(conf) = load_flux_conf(&conf_file)? {
+        #[cfg(not(feature = "operator"))]
+        validator::check_file(&conf)?;
         if !network_set {
             if let Some(values) = conf.get("regtest") {
                 if let Some(raw) = values.last() {
@@ -15181,6 +15327,7 @@ where
             }
         }
 
+        #[cfg(feature = "operator")]
         if !ssp_relay_url_set {
             if let Some(raw) = conf.get("ssprelay").and_then(|v| v.last()) {
                 let trimmed = raw.trim().trim_end_matches('/');
@@ -15189,6 +15336,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if !ssp_relay_server_set {
             if let Some(raw) = conf.get("ssprelayserver").and_then(|v| v.last()) {
                 let trimmed = raw.trim();
@@ -15203,6 +15351,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if !fusion_api_url_set {
             if let Some(raw) = conf.get("fusionapi").and_then(|v| v.last()) {
                 let trimmed = raw.trim().trim_end_matches('/');
@@ -15260,6 +15409,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if let Some(values) = conf.get("watchfluxnode") {
             for raw in values {
                 let trimmed = raw.trim();
@@ -15280,6 +15430,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if !watchtower_webhook_url_set {
             if let Some(raw) = conf.get("watchwebhook").and_then(|v| v.last()) {
                 let trimmed = raw.trim();
@@ -15294,6 +15445,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if !watchtower_webhook_format_set {
             if let Some(raw) = conf.get("watchwebhookformat").and_then(|v| v.last()) {
                 let trimmed = raw.trim();
@@ -15308,6 +15460,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         if !watchtower_confirm_warn_blocks_set {
             if let Some(raw) = conf.get("watchconfirmwarnblocks").and_then(|v| v.last()) {
                 let trimmed = raw.trim();
@@ -15597,6 +15750,7 @@ where
                 }
             }
         }
+        #[cfg(feature = "operator")]
         let is_maintenance_cmd = reindex
             || resync
             || reindex_txindex
@@ -15613,6 +15767,7 @@ where
             || debug_fluxnode_payee_script.is_some()
             || debug_fluxnode_payout_height.is_some()
             || debug_fluxnode_payee_candidates.is_some();
+        #[cfg(feature = "operator")]
         if !headless_set && !daemon_disabled && !tui_explicit && !is_maintenance_cmd {
             if let Some(raw) = conf.get("daemon").and_then(|v| v.last()) {
                 match parse_conf_bool(raw) {
@@ -16459,6 +16614,7 @@ where
         assumeutxo_checkpoints.push(cp);
     }
 
+    #[cfg(feature = "operator")]
     let watchtower_webhook = watchtower_webhook_url.map(|url| watchtower::WebhookConfig {
         url,
         format: watchtower_webhook_format,
@@ -16467,6 +16623,7 @@ where
     Ok(CliAction::Run(Config {
         backend,
         data_dir,
+        #[cfg(feature = "operator")]
         conf_path: conf_file,
         node_mode,
         profile: active_profile,
@@ -16548,6 +16705,7 @@ where
         fee_estimates_persist_interval_secs,
         status_interval_secs,
         tui,
+        #[cfg(feature = "operator")]
         tui_auto_attach: resolve_tui_auto_attach(
             tui_explicit,
             default_tui,
@@ -16557,6 +16715,7 @@ where
             headless_set,
         ),
         tui_start_in_setup,
+        #[cfg(feature = "operator")]
         tui_privacy,
         dashboard_addr,
         electrum_addr,
@@ -16577,11 +16736,17 @@ where
         ibd_batch_mb,
         zmq: zmq_config,
         active_fluxnode,
+        #[cfg(feature = "operator")]
         watchtower_targets,
+        #[cfg(feature = "operator")]
         watchtower_webhook,
+        #[cfg(feature = "operator")]
         watchtower_confirm_warn_blocks,
+        #[cfg(feature = "operator")]
         ssp_relay_url,
+        #[cfg(feature = "operator")]
         ssp_relay_server,
+        #[cfg(feature = "operator")]
         fusion_api_url,
     }))
 }
@@ -16904,6 +17069,12 @@ fn resolve_header_verify_workers(config: &Config) -> usize {
     compute_hardware_workers(cores, config.profile).header_verify_workers
 }
 
+#[cfg(not(feature = "operator"))]
+fn usage() -> String {
+    validator::HELP.into()
+}
+
+#[cfg(feature = "operator")]
 fn usage() -> String {
     [
         "Usage:",
@@ -18170,6 +18341,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn simple_cli_subcommands_route_cleanly() {
         assert_eq!(
             resolve_default_data_dir(),
@@ -19127,6 +19299,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn background_daemon_flag_variants_strip_daemon_from_child_forward_args() {
         for flag in ["-daemon", "-daemon=1", "--daemon", "--daemon=1", "-d"] {
             let action = parse_args_from(
@@ -19229,6 +19402,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn cpp_single_dash_flags_and_flux_conf_parity_work_across_simple_and_daemon_cli() {
         let simple = parse_args_from(
             vec![
@@ -19565,60 +19739,63 @@ mod tests {
             _ => panic!("expected CliAction::Run"),
         }
 
-        // 2. Non-loopback --dashboard-addr / --electrum-addr / --esplora-addr refused under --tor and --proxy.
-        for (privacy_args, bind_flag, bind_addr) in [
-            (vec!["--tor"], "--dashboard-addr", "0.0.0.0:8080"),
-            (vec!["--tor"], "--electrum-addr", "0.0.0.0:50001"),
-            (vec!["--tor"], "--esplora-addr", "0.0.0.0:3000"),
-            (
-                vec!["--proxy=127.0.0.1:9050"],
-                "--dashboard-addr",
-                "192.168.1.10:8080",
-            ),
-            (
-                vec!["--proxy=127.0.0.1:9050"],
-                "--electrum-addr",
-                "192.168.1.10:50001",
-            ),
-        ] {
-            let mut argv = vec!["start".to_string(), dir_arg.clone()];
-            argv.extend(privacy_args.iter().map(|s| s.to_string()));
-            argv.push(format!("{bind_flag}={bind_addr}"));
-            let err = parse_args_from(argv.clone(), false)
-                .err()
-                .expect("non-loopback service bind in Tor/proxy mode must fail closed");
-            assert!(
-                err.contains("--allow-non-loopback-in-tor"),
-                "unexpected error for {bind_flag}={bind_addr}: {err}"
-            );
+        #[cfg(feature = "operator")]
+        {
+            // 2. Non-loopback --dashboard-addr / --electrum-addr / --esplora-addr refused under --tor and --proxy.
+            for (privacy_args, bind_flag, bind_addr) in [
+                (vec!["--tor"], "--dashboard-addr", "0.0.0.0:8080"),
+                (vec!["--tor"], "--electrum-addr", "0.0.0.0:50001"),
+                (vec!["--tor"], "--esplora-addr", "0.0.0.0:3000"),
+                (
+                    vec!["--proxy=127.0.0.1:9050"],
+                    "--dashboard-addr",
+                    "192.168.1.10:8080",
+                ),
+                (
+                    vec!["--proxy=127.0.0.1:9050"],
+                    "--electrum-addr",
+                    "192.168.1.10:50001",
+                ),
+            ] {
+                let mut argv = vec!["start".to_string(), dir_arg.clone()];
+                argv.extend(privacy_args.iter().map(|s| s.to_string()));
+                argv.push(format!("{bind_flag}={bind_addr}"));
+                let err = parse_args_from(argv.clone(), false)
+                    .err()
+                    .expect("non-loopback service bind in Tor/proxy mode must fail closed");
+                assert!(
+                    err.contains("--allow-non-loopback-in-tor"),
+                    "unexpected error for {bind_flag}={bind_addr}: {err}"
+                );
 
-            // Explicit override allows starting.
-            argv.push("--allow-non-loopback-in-tor".to_string());
-            match parse_args_from(argv, false).expect("override must succeed") {
-                CliAction::Run(cfg) => assert!(cfg.allow_non_loopback_in_tor),
-                _ => panic!("expected CliAction::Run"),
+                // Explicit override allows starting.
+                argv.push("--allow-non-loopback-in-tor".to_string());
+                match parse_args_from(argv, false).expect("override must succeed") {
+                    CliAction::Run(cfg) => assert!(cfg.allow_non_loopback_in_tor),
+                    _ => panic!("expected CliAction::Run"),
+                }
             }
+
+            // Loopback binds remain allowed under --tor without override.
+            assert!(parse_args_from(
+                vec![
+                    "start".to_string(),
+                    dir_arg.clone(),
+                    "--tor".to_string(),
+                    "--dashboard-addr=127.0.0.1:8080".to_string(),
+                    "--electrum-addr=[::1]:50001".to_string(),
+                ],
+                false,
+            )
+            .is_ok());
         }
 
-        // Loopback binds remain allowed under --tor without override.
-        assert!(parse_args_from(
-            vec![
-                "start".to_string(),
-                dir_arg.clone(),
-                "--tor".to_string(),
-                "--dashboard-addr=127.0.0.1:8080".to_string(),
-                "--electrum-addr=[::1]:50001".to_string(),
-            ],
-            false,
-        )
-        .is_ok());
-
         // 3. flux.conf keys parity (`allowremotetorcontrol`, `torallownullauth`, `torpasswordfile`, `allownonloopbackintor`).
-        fs::write(
-            empty_dir.join("flux.conf"),
-            "tor=1\ntorcontrol=10.0.0.2:9051\nallowremotetorcontrol=1\ntorallownullauth=1\ntorpasswordfile=/etc/tor/pw\nelectrumaddr=0.0.0.0:50001\nallownonloopbackintor=1\n",
-        )
-        .unwrap();
+        let mut contents = String::from("tor=1\ntorcontrol=10.0.0.2:9051\nallowremotetorcontrol=1\ntorallownullauth=1\ntorpasswordfile=/etc/tor/pw\nallownonloopbackintor=1\n");
+        if cfg!(feature = "operator") {
+            contents.push_str("electrumaddr=0.0.0.0:50001\n");
+        }
+        fs::write(empty_dir.join("flux.conf"), contents).unwrap();
         match parse_args_from(vec!["start".to_string(), dir_arg], false)
             .expect("flux.conf override keys must parse cleanly")
         {
@@ -19627,6 +19804,7 @@ mod tests {
                 assert!(cfg.tor_allow_null_auth);
                 assert!(cfg.allow_non_loopback_in_tor);
                 assert_eq!(cfg.tor_password_file, Some(PathBuf::from("/etc/tor/pw")));
+                #[cfg(feature = "operator")]
                 assert_eq!(cfg.electrum_addr, Some("0.0.0.0:50001".parse().unwrap()));
             }
             _ => panic!("expected CliAction::Run"),
@@ -19739,6 +19917,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn electrum_and_esplora_addr_cli_and_conf_parsing() {
         let dir =
             std::env::temp_dir().join(format!("fluxd-electrum-conf-test-{}", std::process::id()));
@@ -19890,6 +20069,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn watchtower_cli_and_flux_conf_flags_parse_and_validate() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -20059,6 +20239,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn bare_fluxd_rust_tui_auto_attach_and_loopback_probe_guard() {
         // Bare `fluxd-rust` in an interactive TTY enables TUI auto-attach.
         assert!(resolve_tui_auto_attach(
@@ -20106,6 +20287,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn auto_attach_requires_live_lock_and_verified_dashboard_token_d_l11() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -20180,10 +20362,13 @@ mod tests {
 
         let addr_path = dir.join(DASHBOARD_ADDR_FILE_NAME);
         let token_path = dir.join(DASHBOARD_TOKEN_FILE_NAME);
-        wallet::write_private_file_atomic(&addr_path, format!("{addr}\n").as_bytes())
+        private_file::write_private_file_atomic(&addr_path, format!("{addr}\n").as_bytes())
             .expect("write addr");
-        wallet::write_private_file_atomic(&token_path, format!("{}\n", token.as_str()).as_bytes())
-            .expect("write token");
+        private_file::write_private_file_atomic(
+            &token_path,
+            format!("{}\n", token.as_str()).as_bytes(),
+        )
+        .expect("write token");
 
         #[cfg(unix)]
         {
@@ -20213,7 +20398,8 @@ mod tests {
         assert_eq!(discover_local_dashboard_addr(&dir, None), Some(addr));
 
         // 4. With wrong token, auto-attach MUST fail.
-        wallet::write_private_file_atomic(&token_path, b"deadbeef\n").expect("write wrong token");
+        private_file::write_private_file_atomic(&token_path, b"deadbeef\n")
+            .expect("write wrong token");
         assert_eq!(
             discover_local_dashboard_addr(&dir, Some(addr)),
             None,
@@ -20229,8 +20415,11 @@ mod tests {
         );
 
         // 6. Guard removes both dashboard.addr and dashboard.token on clean shutdown drop.
-        wallet::write_private_file_atomic(&token_path, format!("{}\n", token.as_str()).as_bytes())
-            .expect("rewrite token");
+        private_file::write_private_file_atomic(
+            &token_path,
+            format!("{}\n", token.as_str()).as_bytes(),
+        )
+        .expect("rewrite token");
         {
             let _guard = DashboardFilesGuard {
                 addr_path: addr_path.clone(),
@@ -20247,6 +20436,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "operator")]
     fn tui_attach_tor_policy_fails_closed_on_conf_errors_and_malformed_proxy_d_l12() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -21066,74 +21256,77 @@ mod tests {
             );
         }
 
-        // D-L3: empty rpcuser= or rpcpassword= in flux.conf or CLI must be rejected at startup.
-        let conf = dir.join("flux.conf");
-        fs::write(&conf, "rpcuser=\nrpcpassword=secret\n").expect("write empty user conf");
-        let err = match parse_args_from(
-            vec!["--datadir".to_string(), dir.display().to_string()],
-            false,
-        ) {
-            Err(err) => err,
-            Ok(_) => panic!("empty rpcuser= must fail"),
-        };
-        assert!(err.contains("rpcuser must not be empty"), "err={err}");
+        #[cfg(feature = "operator")]
+        {
+            // D-L3: empty rpcuser= or rpcpassword= in flux.conf or CLI must be rejected at startup.
+            let conf = dir.join("flux.conf");
+            fs::write(&conf, "rpcuser=\nrpcpassword=secret\n").expect("write empty user conf");
+            let err = match parse_args_from(
+                vec!["--datadir".to_string(), dir.display().to_string()],
+                false,
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("empty rpcuser= must fail"),
+            };
+            assert!(err.contains("rpcuser must not be empty"), "err={err}");
 
-        fs::write(&conf, "rpcuser=alice\nrpcpassword=   \n").expect("write empty pass conf");
-        let err = match parse_args_from(
-            vec!["--datadir".to_string(), dir.display().to_string()],
-            false,
-        ) {
-            Err(err) => err,
-            Ok(_) => panic!("empty rpcpassword= must fail"),
-        };
-        assert!(err.contains("rpcpassword must not be empty"), "err={err}");
+            fs::write(&conf, "rpcuser=alice\nrpcpassword=   \n").expect("write empty pass conf");
+            let err = match parse_args_from(
+                vec!["--datadir".to_string(), dir.display().to_string()],
+                false,
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("empty rpcpassword= must fail"),
+            };
+            assert!(err.contains("rpcpassword must not be empty"), "err={err}");
 
-        // CLI empty credentials also rejected.
-        fs::write(&conf, "mainnet=1\n").expect("write clean conf");
-        let err = match parse_args_from(
-            vec![
-                "--datadir".to_string(),
-                dir.display().to_string(),
-                "--rpc-user".to_string(),
-                "alice".to_string(),
-                "--rpc-pass".to_string(),
-                "".to_string(),
-            ],
-            false,
-        ) {
-            Err(err) => err,
-            Ok(_) => panic!("empty --rpc-pass must fail"),
-        };
-        assert!(err.contains("rpcpassword must not be empty"), "err={err}");
+            // CLI empty credentials also rejected.
+            fs::write(&conf, "mainnet=1\n").expect("write clean conf");
+            let err = match parse_args_from(
+                vec![
+                    "--datadir".to_string(),
+                    dir.display().to_string(),
+                    "--rpc-user".to_string(),
+                    "alice".to_string(),
+                    "--rpc-pass".to_string(),
+                    "".to_string(),
+                ],
+                false,
+            ) {
+                Err(err) => err,
+                Ok(_) => panic!("empty --rpc-pass must fail"),
+            };
+            assert!(err.contains("rpcpassword must not be empty"), "err={err}");
 
-        // M22: exportdir= in flux.conf and --export-dir on CLI parse cleanly.
-        let export_path = dir.join("exports");
-        fs::write(&conf, format!("exportdir={}\n", export_path.display()))
-            .expect("write exportdir conf");
-        let action = parse_args_from(
-            vec!["--datadir".to_string(), dir.display().to_string()],
-            false,
-        )
-        .expect("parse exportdir conf");
-        match action {
-            CliAction::Run(cfg) => assert_eq!(cfg.export_dir, Some(export_path.clone())),
-            _ => panic!("expected CliAction::Run"),
-        }
+            // M22: exportdir= in flux.conf and --export-dir on CLI parse cleanly.
+            let export_path = dir.join("exports");
+            fs::write(&conf, format!("exportdir={}\n", export_path.display()))
+                .expect("write exportdir conf");
+            let action = parse_args_from(
+                vec!["--datadir".to_string(), dir.display().to_string()],
+                false,
+            )
+            .expect("parse exportdir conf");
+            match action {
+                CliAction::Run(cfg) => assert_eq!(cfg.export_dir, Some(export_path.clone())),
+                _ => panic!("expected CliAction::Run"),
+            }
 
-        let cli_export = dir.join("cli-exports");
-        let action = parse_args_from(
-            vec![
-                "--datadir".to_string(),
-                dir.display().to_string(),
-                "--export-dir".to_string(),
-                cli_export.display().to_string(),
-            ],
-            false,
-        )
-        .expect("parse --export-dir");
-        match action {
-            CliAction::Run(cfg) => assert_eq!(cfg.export_dir, Some(cli_export)),
-            _ => panic!("expected CliAction::Run"),
+            let cli_export = dir.join("cli-exports");
+            let action = parse_args_from(
+                vec![
+                    "--datadir".to_string(),
+                    dir.display().to_string(),
+                    "--export-dir".to_string(),
+                    cli_export.display().to_string(),
+                ],
+                false,
+            )
+            .expect("parse --export-dir");
+            match action {
+                CliAction::Run(cfg) => assert_eq!(cfg.export_dir, Some(cli_export)),
+                _ => panic!("expected CliAction::Run"),
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);

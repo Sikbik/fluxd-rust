@@ -1,4 +1,5 @@
 use super::*;
+use crate::crash_harness;
 use crate::pq_vault::{pq_vault_backup_paths, PqVaultStore, PQ_VAULT_FILE_NAME};
 use crate::ssp::SspVaultState;
 use std::cell::Cell;

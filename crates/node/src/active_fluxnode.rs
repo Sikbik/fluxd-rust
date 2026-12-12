@@ -263,10 +263,12 @@ impl ActiveFluxnodeIdentity {
         self.pon_minter_halt.get().copied()
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn is_pon_minter_halted(&self) -> bool {
         self.pon_minter_halt_reason().is_some()
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn is_pon_minter_running(&self) -> bool {
         self.pon_minter_running.load(Ordering::Acquire) && !self.is_pon_minter_halted()
     }
@@ -1221,6 +1223,7 @@ pub fn try_manage_active_fluxnode<S: KeyValueStore>(
     Ok(Some(txid))
 }
 
+#[cfg(feature = "operator")]
 #[derive(Clone, Debug)]
 pub struct ConfirmTxBroadcastOutcome {
     pub txid: Hash256,
@@ -1231,6 +1234,7 @@ pub struct ConfirmTxBroadcastOutcome {
 /// broadcasts a deterministic FluxNode confirmation transaction (backing the
 /// `createconfirmationtransaction` RPC used by FluxOS).
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "operator")]
 pub fn create_and_broadcast_confirm_tx<S: KeyValueStore>(
     identity: &ActiveFluxnodeIdentity,
     chainstate: &ChainState<S>,

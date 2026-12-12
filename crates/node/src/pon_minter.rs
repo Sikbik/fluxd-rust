@@ -136,7 +136,7 @@ fn save_persisted_pon_slot(
         last_minted_hash: last_minted_block.map(|(_, hash)| hash256_to_hex(&hash)),
     };
     let json = serde_json::to_vec_pretty(&state).map_err(|err| err.to_string())?;
-    crate::wallet::write_private_file_atomic(path, &json).map_err(|err| err.to_string())
+    crate::private_file::write_private_file_atomic(path, &json).map_err(|err| err.to_string())
 }
 
 /// Delay multiplier per 1-based eligibility rank, matching C++ `PONMinter` (`rank * 4` seconds).
@@ -219,15 +219,20 @@ pub fn node_rank(eligible: &[EligibleNodeInfo], collateral: &OutPoint) -> Option
 pub struct SelectedTemplateTx {
     pub txid: Hash256,
     pub tx: Transaction,
+    #[cfg(feature = "operator")]
     pub raw: Vec<u8>,
+    #[cfg(feature = "operator")]
     pub fee: i64,
+    #[cfg(any(feature = "operator", test))]
     pub sigops: u32,
+    #[cfg(feature = "operator")]
     pub parents: Vec<Hash256>,
 }
 
 /// Result of CPFP ancestor-package transaction selection from the mempool.
 #[derive(Clone, Debug)]
 pub struct CpfpSelection {
+    #[cfg(feature = "operator")]
     pub mempool_revision: u64,
     pub transactions: Vec<SelectedTemplateTx>,
     pub total_fees: i64,
@@ -262,6 +267,7 @@ pub fn select_mempool_txs_cpfp(
     priority_bytes_budget: usize,
 ) -> Result<CpfpSelection, String> {
     const ALLOW_FREE_THRESHOLD: f64 = (fluxd_consensus::money::COIN * 144 / 250) as f64;
+    #[cfg(feature = "operator")]
     let mempool_revision = mempool.revision();
 
     // Step 1: Collect candidate transactions that are final and unexpired for `next_height`.
@@ -476,19 +482,25 @@ pub fn select_mempool_txs_cpfp(
     let mut transactions = Vec::with_capacity(selected_ids.len());
     for txid in selected_ids {
         if let Some(entry) = mempool.get(&txid) {
+            #[cfg(any(feature = "operator", test))]
             let sigops = raw_nodes.get(&txid).map(|n| n.sigops).unwrap_or(0);
             transactions.push(SelectedTemplateTx {
                 txid,
                 tx: entry.tx.clone(),
+                #[cfg(feature = "operator")]
                 raw: entry.raw.clone(),
+                #[cfg(feature = "operator")]
                 fee: entry.fee,
+                #[cfg(any(feature = "operator", test))]
                 sigops,
+                #[cfg(feature = "operator")]
                 parents: entry.parents.clone(),
             });
         }
     }
 
     Ok(CpfpSelection {
+        #[cfg(feature = "operator")]
         mempool_revision,
         transactions,
         total_fees,
@@ -662,6 +674,7 @@ fn build_unsigned_pon_block<S: KeyValueStore>(
         )?
     } else {
         CpfpSelection {
+            #[cfg(feature = "operator")]
             mempool_revision: 0,
             transactions: Vec::new(),
             total_fees: 0,

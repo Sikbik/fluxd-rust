@@ -76,6 +76,7 @@ impl AssumeUtxoBgHealth {
         }
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub(crate) fn last_alert(&self) -> Option<String> {
         self.last_alert.lock().ok().and_then(|guard| guard.clone())
     }

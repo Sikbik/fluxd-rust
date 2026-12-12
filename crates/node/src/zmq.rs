@@ -65,6 +65,7 @@ impl ZmqTopic {
     }
 }
 
+#[cfg(feature = "operator")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ZmqNotificationInfo {
     pub notification_type: &'static str,
@@ -245,6 +246,7 @@ impl Drop for ZmqSubscriberRx {
 pub struct ZmqPublisher {
     senders: HashMap<ZmqTopic, Arc<ZmqTopicBus>>,
     sequences: HashMap<ZmqTopic, AtomicU32>,
+    #[cfg(feature = "operator")]
     notifications: Vec<ZmqNotificationInfo>,
 }
 
@@ -293,6 +295,7 @@ impl ZmqPublisher {
 
         let mut senders = HashMap::new();
         let mut sequences = HashMap::new();
+        #[cfg(feature = "operator")]
         let mut notifications = Vec::new();
 
         for (addr, topics) in by_addr {
@@ -305,6 +308,7 @@ impl ZmqPublisher {
             for topic in &topics {
                 senders.insert(*topic, Arc::clone(&bus));
                 sequences.insert(*topic, AtomicU32::new(0));
+                #[cfg(feature = "operator")]
                 notifications.push(ZmqNotificationInfo {
                     notification_type: topic.rpc_type_name(),
                     address: address_str.clone(),
@@ -321,14 +325,17 @@ impl ZmqPublisher {
             });
         }
 
+        #[cfg(feature = "operator")]
         notifications.sort_by_key(|n| n.notification_type);
         Ok(Some(Arc::new(Self {
             senders,
             sequences,
+            #[cfg(feature = "operator")]
             notifications,
         })))
     }
 
+    #[cfg(feature = "operator")]
     pub fn notifications(&self) -> &[ZmqNotificationInfo] {
         &self.notifications
     }

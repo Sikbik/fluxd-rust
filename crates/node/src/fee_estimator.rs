@@ -640,6 +640,7 @@ impl FeeEstimator {
         self.revision = self.revision.saturating_add(1);
     }
 
+    #[cfg(feature = "operator")]
     pub fn estimate_fee_per_kb(&self, target_blocks: u32) -> Option<i64> {
         if target_blocks < 1 || target_blocks > self.fee_stats.max_confirms() {
             return None;
@@ -658,6 +659,7 @@ impl FeeEstimator {
         Some(median as i64)
     }
 
+    #[cfg(feature = "operator")]
     pub fn estimate_priority(&self, target_blocks: u32) -> Option<f64> {
         if target_blocks < 1 || target_blocks > self.pri_stats.max_confirms() {
             return None;

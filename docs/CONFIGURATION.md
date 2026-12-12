@@ -3,6 +3,27 @@
 This document describes CLI flags for the fluxd-rust daemon (binary `fluxd`)
 and how they affect behavior.
 
+## Validator-only build
+
+Build the `fluxd` package with `--no-default-features --bin fluxd-rust` to omit
+the default `operator` feature. This daemon runs in the foreground with the same
+consensus rules, indexes, peer transport, Tor support and storage formats as
+the full build. The historical script policy is unchanged. Use
+`--verify-all-scripts` to verify every transparent script. Shielded verification
+uses embedded keys in either build.
+
+The validator keeps the mempool, ZMQ notifications, FluxNode operation and PoN
+minting code. It has no wallet, local signing commands, TUI, remote dashboard,
+RPC, light-wallet servers, watchtower or snapshot server. Use a separate
+configuration without service credentials or bind settings for those features.
+The validator rejects requests to start them. Use an external process manager
+and SIGTERM for normal shutdown. To inspect a stopped database, run the same
+binary with the same network and data directory and `--db-integrity`. The JSON
+includes `chain.best_block_hash`, `chain.best_block_height`, `supply.txouts` when
+supply data is available, and the verification result under `verifychain`.
+Offline snapshot export, inspection and import remain available for supported
+networks.
+
 ## Storage and data
 
 - `--backend fjall|memory`
@@ -220,7 +241,7 @@ RPC defaults:
 - `--tor-password PASS` - Tor ControlPort `HASHEDPASSWORD` credential (optional; prefer `--tor-password-file` or `SAFECOOKIE` to avoid exposing credentials in process listings).
 - `--tor-cookie PATH` - explicit path to Tor's `SAFECOOKIE` authentication cookie file (optional).
 - `--allow-non-loopback-in-tor` - explicitly allow non-loopback `--dashboard-addr`, `--electrum-addr`, and `--esplora-addr` binds while `--tor` or `--proxy` is active (refused by default).
-- `--v2transport` / `--no-v2transport` toggle the experimental Flux v2 encrypted transport. It is enabled by default. The node tries encryption with peers advertising `FLUX_V2` (service bit 40) and permits plaintext v1 with legacy peers. The handshake uses 33-byte compressed secp256k1 keys, HKDF-SHA256 and Flux-specific ChaCha20-Poly1305 framing. It is incompatible with Bitcoin BIP 324. It neither hides traffic patterns nor authenticates a peer's identity.
+- `--v2transport` / `--no-v2transport` toggle the experimental Flux v2 encrypted transport. It is enabled by default. The node tries encryption with peers advertising `FLUX_V2` (service bit 40) and permits plaintext v1 with legacy peers. Outbound onion connections try Flux v2 even without a prior capability hint. The handshake uses 33-byte compressed secp256k1 keys, HKDF-SHA256 and Flux-specific ChaCha20-Poly1305 framing. It is incompatible with Bitcoin BIP 324. It neither hides traffic patterns nor authenticates a peer's identity.
 - `--v2-only` requires Flux v2 for all connections. This prevents cleartext fallback and excludes v1-only peers. Earlier releases advertised bit 11. It no longer signals support, so opportunistic connections to older versions can use v1. Peer RPCs report `transport_protocol_type` as `flux-v2` or `v1`. The `v2_session_id` field keeps its name.
 - `--proxy IP:PORT` routes outbound P2P through a SOCKS5 proxy. Generic proxies may select no authentication. The node warns in this case and the proxy can reuse a stream identity. Use `--tor` to require RFC 1929 stream isolation. Both modes refuse direct fallback.
 - `--addnode HOST[:PORT]` - add a manual peer (repeatable; can also be set via `flux.conf` `addnode=...`).

@@ -6,6 +6,35 @@ license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["operator"]
+operator = [
+  "dep:argon2",
+  "dep:bech32",
+  "dep:chacha20poly1305",
+  "dep:crossterm",
+  "dep:fluxd-cold",
+  "dep:fluxd-lightserver",
+  "dep:fluxd-rpc",
+  "dep:fluxd-tui",
+  "dep:fluxd-vaults",
+  "dep:fluxd-wallet",
+  "dep:jubjub",
+  "dep:minreq",
+  "dep:qrcode",
+  "dep:ratatui",
+  "dep:rustls",
+  "dep:sapling-crypto",
+  "dep:sha2",
+  "dep:transparent",
+  "dep:webpki-roots",
+  "dep:zcash_note_encryption",
+  "dep:zcash_primitives",
+  "dep:zcash_proofs",
+  "dep:zcash_protocol",
+  "dep:zip32",
+]
+
 [lib]
 path = "src/main.rs"
 
@@ -19,55 +48,56 @@ path = "src/fluxd.rs"
 
 [[bin]]
 name = "fluxd-cli"
+required-features = ["operator"]
 path = "src/fluxd_cli.rs"
 
 [dependencies]
 fluxd-chainstate = { path = "../chainstate" }
-fluxd-cold = { path = "../cold" }
+fluxd-cold = { optional = true, path = "../cold" }
 fluxd-consensus = { path = "../consensus" }
 fluxd-crypto = { path = "../crypto" }
 fluxd-fluxnode = { path = "../fluxnode" }
-fluxd-lightserver = { path = "../lightserver" }
+fluxd-lightserver = { optional = true, path = "../lightserver" }
 fluxd-log = { path = "../log" }
 fluxd-p2p = { path = "../p2p" }
 fluxd-pon = { path = "../pon" }
 fluxd-pow = { path = "../pow" }
 fluxd-primitives = { path = "../primitives" }
-fluxd-rpc = { path = "../rpc" }
+fluxd-rpc = { optional = true, path = "../rpc" }
 fluxd-script = { path = "../script" }
 fluxd-shielded = { path = "../shielded" }
 fluxd-storage = { path = "../storage", features = ["fjall"] }
-fluxd-tui = { path = "../tui" }
-fluxd-vaults = { path = "../vaults" }
-fluxd-wallet = { path = "../wallet" }
+fluxd-tui = { optional = true, path = "../tui" }
+fluxd-vaults = { optional = true, path = "../vaults" }
+fluxd-wallet = { optional = true, path = "../wallet" }
 rand.workspace = true
 rayon.workspace = true
-argon2.workspace = true
-chacha20poly1305.workspace = true
+argon2 = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
 zeroize.workspace = true
 tokio.workspace = true
 crossbeam-channel.workspace = true
 base64.workspace = true
-bech32.workspace = true
-minreq.workspace = true
-rustls.workspace = true
-webpki-roots.workspace = true
-sha2.workspace = true
-crossterm.workspace = true
-ratatui.workspace = true
-qrcode.workspace = true
+bech32 = { workspace = true, optional = true }
+minreq = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+crossterm = { workspace = true, optional = true }
+ratatui = { workspace = true, optional = true }
+qrcode = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 primitive-types.workspace = true
 secp256k1.workspace = true
-sapling-crypto.workspace = true
-jubjub.workspace = true
-zip32.workspace = true
-zcash_note_encryption.workspace = true
-zcash_primitives = { workspace = true, features = ["circuits", "non-standard-fees"] }
-zcash_protocol.workspace = true
-zcash_proofs = { workspace = true, features = ["local-prover"] }
-transparent.workspace = true
+sapling-crypto = { workspace = true, optional = true }
+jubjub = { workspace = true, optional = true }
+zip32 = { workspace = true, optional = true }
+zcash_note_encryption = { workspace = true, optional = true }
+zcash_primitives = { optional = true, workspace = true, features = ["circuits", "non-standard-fees"] }
+zcash_protocol = { workspace = true, optional = true }
+zcash_proofs = { optional = true, workspace = true, features = ["local-prover"] }
+transparent = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

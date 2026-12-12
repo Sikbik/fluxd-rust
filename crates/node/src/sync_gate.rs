@@ -6,10 +6,18 @@ use fluxd_consensus::{params::Network, ConsensusParams};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Activity {
-    Relay { tip_age: i64 },
-    Wallet { tip_age: i64 },
-    Mint { tip_age: i64 },
+    Relay {
+        tip_age: i64,
+    },
+    #[cfg(any(feature = "operator", test))]
+    Wallet {
+        tip_age: i64,
+    },
+    Mint {
+        tip_age: i64,
+    },
     Confirm,
+    #[cfg(any(feature = "operator", test))]
     Template,
     Status,
 }
@@ -33,11 +41,13 @@ impl Activity {
             Self::Relay { tip_age } => {
                 tip.is_none() || (!regtest && (height <= 0 || gap > 100 || tip_age > 86_400))
             }
+            #[cfg(any(feature = "operator", test))]
             Self::Wallet { tip_age } => {
                 gap > 6 || (!regtest && (height <= 0 || headers <= 0 || tip_age > 7200))
             }
             Self::Mint { tip_age } => tip.is_none() || (!regtest && (gap > 1 || tip_age > 86_400)),
             Self::Confirm => tip.is_none() || gap > 2,
+            #[cfg(any(feature = "operator", test))]
             Self::Template => false,
             Self::Status => tip.is_none() || gap > 0,
         }

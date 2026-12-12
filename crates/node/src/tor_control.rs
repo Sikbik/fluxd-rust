@@ -1412,7 +1412,7 @@ pub async fn start_tor_hidden_service_shared(
             "Tor ControlPort ADD_ONION NEW:ED25519-V3 did not return PrivateKey for persistence"
                 .to_string()
         })?;
-        crate::wallet::write_private_file_atomic(path, pk.as_bytes()).map_err(|err| {
+        crate::private_file::write_private_file_atomic(path, pk.as_bytes()).map_err(|err| {
             format!(
                 "failed to persist Tor v3 private key to {}: {err}",
                 path.display()
@@ -2130,7 +2130,8 @@ impl OnionAddrBook {
             peers,
         };
         let json = serde_json::to_vec_pretty(&file).map_err(|err| err.to_string())?;
-        crate::wallet::write_private_file_atomic(path, &json).map_err(|err| err.to_string())?;
+        crate::private_file::write_private_file_atomic(path, &json)
+            .map_err(|err| err.to_string())?;
         Ok(())
     }
 }

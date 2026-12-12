@@ -24,7 +24,8 @@ use crate::airgap_qr::{
     MAX_FXQR_CHUNK_BYTES, MAX_FXQR_PAYLOAD_BYTES, MIN_FXQR_CHUNK_BYTES,
 };
 
-use crate::rpc::{RPC_COOKIE_FILE, STANDARD_RPC_COOKIE_FILE};
+use crate::rpc::STANDARD_RPC_COOKIE_FILE;
+use crate::RPC_COOKIE_FILE;
 use crate::{
     default_rpc_addr, detect_host_ram_mb, load_flux_conf, resolve_default_data_dir, NodeMode,
     RunProfile, DATA_DIR_LOCK_FILE_NAME,

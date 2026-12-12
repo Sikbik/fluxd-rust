@@ -741,14 +741,17 @@ impl Mempool {
         self.spent.contains_key(outpoint)
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn spender(&self, outpoint: &OutPoint) -> Option<Hash256> {
         self.spent.get(outpoint).copied()
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn sprout_nullifier_spender(&self, nullifier: &Hash256) -> Option<Hash256> {
         self.sprout_nullifiers.get(nullifier).copied()
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn sapling_nullifier_spender(&self, nullifier: &Hash256) -> Option<Hash256> {
         self.sapling_nullifiers.get(nullifier).copied()
     }
@@ -761,10 +764,12 @@ impl Mempool {
         self.total_bytes
     }
 
+    #[cfg(feature = "operator")]
     pub fn usage(&self) -> usize {
         self.total_bytes
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn txids(&self) -> Vec<Hash256> {
         let mut out: Vec<_> = self.entries.keys().copied().collect();
         out.sort();
@@ -804,12 +809,14 @@ impl Mempool {
 
     /// Returns the set of mempool txids touching `scripthash` in outputs or unconfirmed
     /// parent prevouts in O(1), avoiding full mempool scans under the global mutex.
+    #[cfg(any(feature = "operator", test))]
     pub fn txids_for_scripthash(&self, scripthash: &[u8; 32]) -> Option<&HashSet<Hash256>> {
         self.scripthash_txs.get(scripthash)
     }
 
     /// Returns the indexed Electrum scripthashes touched by `txid` (outputs and unconfirmed
     /// mempool parent prevouts).
+    #[cfg(any(feature = "operator", test))]
     pub fn scripthashes_for_tx(&self, txid: &Hash256) -> Option<&[[u8; 32]]> {
         self.tx_scripthashes.get(txid).map(Vec::as_slice)
     }
@@ -860,10 +867,12 @@ impl Mempool {
         }
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn orphan_count(&self) -> usize {
         self.orphans.len()
     }
 
+    #[cfg(feature = "operator")]
     pub fn orphan_bytes(&self) -> usize {
         self.orphan_bytes
     }
@@ -1329,11 +1338,13 @@ impl Mempool {
 
     /// Returns `true` iff `tx` has at least one mempool conflict AND every direct conflict
     /// signals BIP 125 opt-in RBF (directly or via an unconfirmed ancestor).
+    #[cfg(any(feature = "operator", test))]
     pub fn can_replace_conflicts(&self, tx: &Transaction) -> bool {
         let conflicts = self.collect_conflicts(tx);
         !conflicts.is_empty() && conflicts.iter().all(|cid| self.is_replaceable(cid))
     }
 
+    #[cfg(any(feature = "operator", test))]
     fn restore_entry_directly(&mut self, entry: MempoolEntry) {
         let txid = entry.txid;
         for outpoint in &entry.spent_outpoints {
@@ -1453,6 +1464,7 @@ impl Mempool {
 
     /// Inserts `entry`, performing BIP 125 opt-in Replace-By-Fee if all conflicting
     /// mempool transactions signal replaceability and the fee/feerate/eviction rules pass.
+    #[cfg(any(feature = "operator", test))]
     pub fn insert_with_rbf(
         &mut self,
         entry: impl Into<ValidatedEntry>,

@@ -18,7 +18,15 @@
 | `crates/storage` | `KeyValueStore` trait, Fjall 3.1 backend, write-back IBD overlay, flatfile block/undo store |
 | `crates/chainstate` | UTXO set, block connect/disconnect, reorgs, snapshots, GCS block filters, secondary indexes |
 | `crates/log` | Zero-dependency structured logger with bounded ring buffer for TUI and `/logs` |
-| `crates/node` | P2P (`p2p.rs`, `p2p_server.rs`, `socks5.rs`, `bip324.rs`), mempool, JSON-RPC, wallet, SSP 2-of-2, PQ vaults, TUI, dashboard, `fluxd-cli` |
+| `crates/crypto` | Key derivation and system randomness |
+| `crates/p2p` | Peer messages, Flux v2 transport, service negotiation and SOCKS5 |
+| `crates/rpc` | Shared HTTP client and server framing |
+| `crates/wallet` | HD keys and mnemonic handling |
+| `crates/vaults` | Hash vaults, timelocks and SSP script and signing routines |
+| `crates/cold` | Offline transaction review, signing and QR framing |
+| `crates/lightserver` | Electrum and Esplora protocol helpers and request limits |
+| `crates/tui` | Terminal graphics and chart rendering |
+| `crates/node` | Chain sync, peer and mempool policy, service integration, wallet storage and command dispatch |
 | `tools/changelog` | Zero-dependency Python release versioning, changelog validator, and GitHub Release publisher |
 
 Keep new features modular: put substantive new logic in dedicated modules rather than growing `main.rs`, `rpc.rs`, or `tui.rs` unnecessarily.

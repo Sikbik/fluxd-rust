@@ -12,11 +12,24 @@ Key subsystems:
 - Header sync pipeline.
 - Block download and validation pipeline.
 - Chainstate storage and indexing.
-- RPC server and dashboard.
+- Optional operator services, including the RPC server and dashboard.
+
+The default `operator` feature links wallet, RPC, vault, cold signing, light
+server and terminal UI components. A validator-only build excludes these six
+crates and their node integrations. Both builds share the consensus, sync,
+network, storage, reorganization and mempool implementations.
 
 ## Crate map
 
-- `node` - top-level daemon, CLI, networking, RPC, dashboard.
+- `crypto` - Key derivation and system randomness.
+- `p2p` - Peer messages, Flux v2 transport, service negotiation and SOCKS5.
+- `rpc` - Shared HTTP client and server framing.
+- `wallet` - HD keys and mnemonic handling.
+- `vaults` - Hash vaults, timelocks and SSP script and signing routines.
+- `cold` - Offline transaction review, signing and QR framing.
+- `lightserver` - Electrum and Esplora protocol helpers and request limits.
+- `tui` - Terminal graphics and chart rendering.
+- `node` - Chain sync, peer and mempool policy, service integration, wallet storage and command dispatch.
 - `chainstate` - consensus validation and state updates.
 - `consensus` - network parameters, upgrades, monetary rules.
 - `pow` - PoW difficulty and header validation.

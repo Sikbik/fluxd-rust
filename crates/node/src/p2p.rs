@@ -52,6 +52,7 @@ pub enum PeerKind {
     Relay,
 }
 
+#[cfg(any(feature = "operator", test))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PeerTransportSummary {
     pub total: usize,
@@ -60,6 +61,13 @@ pub struct PeerTransportSummary {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(feature = "operator"),
+    expect(
+        dead_code,
+        reason = "The shared peer snapshot also carries RPC and TUI counters."
+    )
+)]
 pub struct PeerInfoSnapshot {
     pub addr: SocketAddr,
     pub remote_host: Option<String>,
@@ -383,6 +391,7 @@ impl PeerRegistry {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "operator")]
     pub fn register(&self, addr: SocketAddr, kind: PeerKind) -> u64 {
         self.register_internal(addr, None, kind, false, TransportVersion::V1, None)
     }
@@ -416,6 +425,7 @@ impl PeerRegistry {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "operator")]
     pub fn update_transport(
         &self,
         id: u64,
@@ -492,6 +502,7 @@ impl PeerRegistry {
         self.peers.lock().map(|peers| peers.len()).unwrap_or(0)
     }
 
+    #[cfg(any(feature = "operator", test))]
     pub fn transport_summary(&self) -> PeerTransportSummary {
         let Ok(peers) = self.peers.lock() else {
             return PeerTransportSummary::default();
@@ -540,6 +551,13 @@ impl PeerRegistry {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    not(feature = "operator"),
+    expect(
+        dead_code,
+        reason = "The shared peer snapshot also carries RPC and TUI counters."
+    )
+)]
 pub struct NetTotalsSnapshot {
     pub bytes_recv: u64,
     pub bytes_sent: u64,
@@ -691,7 +709,9 @@ fn synthetic_onion_socket_addr(onion_host: &str, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port)
 }
 
-pub use fluxd_log::{is_unsafe_terminal_char, sanitize_terminal_text};
+#[cfg(feature = "operator")]
+pub use fluxd_log::is_unsafe_terminal_char;
+pub use fluxd_log::sanitize_terminal_text;
 
 fn socks5_isolation_mode() -> crate::socks5::StreamIsolationMode {
     if crate::configured_p2p_proxy_is_tor() {

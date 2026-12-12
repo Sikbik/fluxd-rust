@@ -11,7 +11,8 @@ import time
 import unittest
 
 from shadow_sync_compare import total_amount_zat
-from test_daemon import REGTEST_GENESIS, RegtestCase
+from test_daemon import HOST, REGTEST_GENESIS, RegtestCase
+from test_validator import sync_validator
 
 
 class Differential(RegtestCase):
@@ -132,7 +133,10 @@ class Differential(RegtestCase):
                                   capture_output=True, timeout=20)
         self.assertNotEqual(mismatch.returncode, 0)
         self.assertIn(b"--regtest-pon", mismatch.stdout + mismatch.stderr)
-        reopened = self.start("rust", "--regtest-pon", "--verify-all-scripts",
+        # An optional independent validator must sync from this peer over P2P.
+        peer = f"{HOST}:{self.free_port()}" if os.environ.get("FLUXD_VALIDATOR_BIN") else None
+        listen = ["--p2p-addr", peer] if peer else []
+        reopened = self.start("rust", *listen, "--regtest-pon", "--verify-all-scripts",
                               "--no-v2transport", "--tx-peers", "0")
         self.assertEqual(self.cli("rust", "getbestblockhash").decode(), extension[-1])
         # Keyspace compaction changes allocation at shutdown. Every logical
@@ -142,6 +146,8 @@ class Differential(RegtestCase):
         for snapshot in (before, after):
             snapshot.pop("disk_size")
         self.assertEqual(after, before)
+        if peer:
+            sync_validator(self, 101, extension[-1], after["txouts"], peer, after["total_amount_zat"])
         self.stop(reopened, "rust")
         (self.root / "cpp.json").write_bytes(cpp_info)
         (self.root / "rust.json").write_bytes(rust_info)

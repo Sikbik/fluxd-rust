@@ -54,6 +54,22 @@ fluxd-cli -regtest -datadir=/path/to/temporary-directory -rpcport=26124 stop
 
 See the [quick start](docs/QUICKSTART.md) for service setup, node synchronization and command examples.
 
+### Validator-only build
+
+To sync and validate without the embedded wallet or operator services, build the
+daemon in a separate target directory. The standard installation above keeps all
+services available.
+
+```bash
+cargo build --locked --release -p fluxd --bin fluxd-rust --no-default-features --target-dir target/validator
+target/validator/release/fluxd-rust --regtest --data-dir "$(mktemp -d)" --no-p2p-listen
+```
+
+This binary runs in the foreground. Stop it with Ctrl+C or SIGTERM. Use
+`--db-integrity` on the stopped database to check the tip and local records.
+See the [configuration reference](docs/CONFIGURATION.md#validator-only-build)
+for supported operations and limitations.
+
 ## Node modes
 
 | Use | Example | What changes |
@@ -100,7 +116,15 @@ See [Docker and systemd setup](docs/OPERATIONS.md), the [Dockerfile](Dockerfile)
 | `fluxd-storage` | `KeyValueStore` trait, Fjall 3.1 backend, write-back IBD overlay, flatfile block/undo store |
 | `fluxd-chainstate` | UTXO set, reorgs, parallel pre-verification, undo pruning, AssumeUTXO, GCS filters, Insight indexes |
 | `fluxd-log` | Zero-dependency structured text/JSON logger with lock-bounded in-memory ring buffer for TUI & `/logs` |
-| `fluxd` (`crates/node`) | P2P (`170021`, Flux v2, Tor v3), Electrum/Esplora, Explorer UI, mempool, JSON-RPC, wallet, SSP 2-of-2, hash and timelock vaults, Watchtower, Cold Signer, VM Simulator, TUI, `fluxd-cli` |
+| `fluxd-crypto` | Key derivation and system randomness |
+| `fluxd-p2p` | Peer messages, Flux v2 transport, service negotiation and SOCKS5 |
+| `fluxd-rpc` | Shared HTTP client and server framing |
+| `fluxd-wallet` | HD keys and mnemonic handling |
+| `fluxd-vaults` | Hash vaults, timelocks and SSP script and signing routines |
+| `fluxd-cold` | Offline transaction review, signing and QR framing |
+| `fluxd-lightserver` | Electrum and Esplora protocol helpers and request limits |
+| `fluxd-tui` | Terminal graphics and chart rendering |
+| `fluxd` (`crates/node`) | Chain sync, peer and mempool policy, service integration, wallet storage and command dispatch |
 
 ---
 

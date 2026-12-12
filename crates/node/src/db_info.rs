@@ -70,7 +70,7 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
     let banlist_path = data_dir.join(crate::BANLIST_FILE_NAME);
     let mempool_path = data_dir.join(crate::MEMPOOL_FILE_NAME);
     let fee_estimates_path = data_dir.join(crate::FEE_ESTIMATES_FILE_NAME);
-    let cookie_path = data_dir.join(crate::rpc::RPC_COOKIE_FILE);
+    let cookie_path = data_dir.join(crate::RPC_COOKIE_FILE);
     let reindex_flag_path = data_dir.join(crate::REINDEX_REQUEST_FILE_NAME);
 
     let block_meta = scan_flatfile_meta_blocks(store)?;
@@ -134,6 +134,7 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
             .ok_or_else(|| "total supply overflow".to_string())?;
         json!({
             "available": true,
+            "txouts": utxo_stats.txouts,
             "transparent_zat": utxo_stats.total_amount,
             "sprout_zat": value_pools.sprout,
             "sapling_zat": value_pools.sapling,
@@ -221,6 +222,8 @@ pub(crate) fn collect_db_info<S: KeyValueStore>(
             "blocks_dir": blocks_dir.display().to_string(),
         },
         "chain": {
+            "best_header_hash": best_header.as_ref().map(|tip| crate::stats::hash256_to_hex(&tip.hash)),
+            "best_block_hash": best_block.as_ref().map(|tip| crate::stats::hash256_to_hex(&tip.hash)),
             "best_header_height": best_header.as_ref().map(|tip| tip.height).unwrap_or(-1).max(0),
             "best_block_height": best_block.as_ref().map(|tip| tip.height).unwrap_or(-1).max(0),
         },

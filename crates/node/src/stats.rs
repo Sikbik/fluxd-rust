@@ -180,6 +180,7 @@ pub struct StatsSnapshot {
     pub esplora_addr: Option<String>,
 }
 
+#[cfg(any(feature = "operator", test))]
 impl StatsSnapshot {
     pub fn to_json(&self) -> String {
         let best_header_hash = match &self.best_header_hash {
@@ -711,6 +712,7 @@ impl StatsSnapshot {
     }
 }
 
+#[cfg(any(feature = "operator", test))]
 fn push_json_u64_opt(json: &mut String, value: Option<u64>) {
     match value {
         Some(value) => json.push_str(&value.to_string()),
@@ -847,10 +849,12 @@ pub struct MempoolMetrics {
 }
 
 impl MempoolMetrics {
+    #[cfg(feature = "operator")]
     pub fn note_rpc_accept(&self) {
         self.rpc_accept.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "operator")]
     pub fn note_rpc_reject(&self) {
         self.rpc_reject.fetch_add(1, Ordering::Relaxed);
     }
@@ -1178,6 +1182,7 @@ pub fn process_rss_bytes() -> Option<u64> {
 
 pub use fluxd_primitives::hash::hash256_to_hex;
 
+#[cfg(any(feature = "operator", test))]
 fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -1195,6 +1200,7 @@ fn json_string(value: &str) -> String {
     out
 }
 
+#[cfg(any(feature = "operator", test))]
 fn json_i64_opt(value: Option<i64>) -> String {
     value
         .map(|value| value.to_string())

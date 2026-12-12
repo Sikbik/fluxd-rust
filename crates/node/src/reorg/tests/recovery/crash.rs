@@ -1,7 +1,7 @@
 //! Regtest reorganization with the same Fjall and flatfile durability barriers as node startup.
 
 use super::*;
-use crate::wallet::crash_harness;
+use crate::crash_harness;
 use crate::{configure_durability, FjallStore, Store};
 use std::cell::OnceCell;
 use std::fs;

@@ -17,6 +17,8 @@ impl Fixture {
         self.cs.recover_flatfiles_on_startup().unwrap();
     }
 
+    #[cfg(feature = "operator")]
+
     fn submit(&self, block: &Block) -> serde_json::Value {
         let hex = crate::bytes_to_hex(&block.consensus_encode().unwrap());
         crate::rpc::rpc_submitblock(
@@ -319,6 +321,7 @@ fn reorg_failed_descendants_cannot_reselect_the_rejected_header_path() {
 }
 
 #[test]
+#[cfg(feature = "operator")]
 fn reorg_submitblock_failure_rewinds_only_the_selected_path() {
     for selected in [true, false] {
         let f = Fixture::new();
@@ -346,6 +349,7 @@ fn reorg_submitblock_failure_rewinds_only_the_selected_path() {
 }
 
 #[test]
+#[cfg(feature = "operator")]
 fn reorg_submitblock_selects_competing_headers_under_the_writer() {
     let f = Fixture::new();
     f.mine(101, Vec::new());
@@ -368,6 +372,7 @@ fn reorg_submitblock_selects_competing_headers_under_the_writer() {
 }
 
 #[test]
+#[cfg(feature = "operator")]
 fn reorg_submitblock_direct_extension_of_trial_does_not_purge_residents() {
     let f = Fixture::new();
     f.mine(101, Vec::new());

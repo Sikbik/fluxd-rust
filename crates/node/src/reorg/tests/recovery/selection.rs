@@ -89,6 +89,7 @@ fn sync_rejection_persists_the_failure_and_header_rewind_together() {
     }
 }
 
+#[cfg(feature = "operator")]
 #[test]
 fn submitted_extensions_announce_only_within_two_headers() {
     let f = Fixture::new();

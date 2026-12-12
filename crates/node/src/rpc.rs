@@ -111,7 +111,7 @@ const BENCH_CLI_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BENCH_CLI_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_ZCBENCHMARK_SAMPLES: usize = 100;
 const RPC_REALM: &str = "fluxd";
-pub(crate) const RPC_COOKIE_FILE: &str = "rpc.cookie";
+use crate::RPC_COOKIE_FILE;
 pub(crate) const STANDARD_RPC_COOKIE_FILE: &str = ".cookie";
 const MAX_RPC_BATCH_SIZE: usize = 64;
 const DEPRECATION_HEIGHT: i64 = 4_706_640;

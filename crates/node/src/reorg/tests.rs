@@ -847,6 +847,7 @@ fn reorg_verified_pipeline_waits_for_stored_bodies_and_enforces_pool_bytes() {
 }
 
 #[test]
+#[cfg(feature = "operator")]
 fn reorg_submitblock_uses_configured_policy_and_keeps_valid_dependencies() {
     use std::fmt::Write;
     let f = Fixture::new();

@@ -278,6 +278,6 @@
     <text x="12" y="115" class="ax" fill="#fda4af">C++  0.73% · 29.2% pk</text>
   </g>
 
-  <text x="28" y="662" class="foot">Every curve plotted from recorded mainnet telemetry + simultaneous live /proc/&lt;pid&gt;/stat (Rust w/ TUI+Tor+BIP324+Esplora)</text>
+  <text x="28" y="662" class="foot">Every curve plotted from recorded mainnet telemetry + simultaneous live /proc/&lt;pid&gt;/stat (Rust w/ TUI+Tor+Flux v2+Esplora)</text>
   <text x="1172" y="662" text-anchor="end" class="tag" fill="#2eeaa6">fluxd-rust</text>
 </svg>
