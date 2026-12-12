@@ -4,6 +4,10 @@
 
 Version 0.4.0 makes the terminal easier to navigate on laptops and wide displays. Wallet actions now sit beside the balances, addresses and recovery information they affect.
 
+### Added
+
+- Select a wallet address and press `D` for details. Encrypted local wallets can reveal or copy a transparent private key or Sapling spending key after confirming the passphrase. Mobile multisig and hash vaults show recovery guidance.
+
 ### Updated
 
 - The startup screen shows the Flux logo and current startup step. Press any key to skip it.

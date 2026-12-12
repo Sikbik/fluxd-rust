@@ -80,6 +80,20 @@ Click a tab or press its number.
 - `Ctrl+F`: fee / max toggle, `Ctrl+U`: clear the field
 - Paste is supported (bracketed paste). Line breaks never reach the field: they are dropped in address and amount inputs and become single spaces in a pasted seed phrase.
 
+## Address details and key export
+
+In **Wallet → Standard**, select an address and press `D` or click **Details**. Check the full address and its type. Use `c` to copy the public address or `Enter` to show its receive QR code. The **Explorer** action opens public address history on mainnet and can disclose the address to the explorer.
+
+1. Choose **Export private key** or **Export spending key** with `e`. Confirm the selected address before proceeding.
+2. Enter the wallet passphrase, even if the wallet is already unlocked. An existing unlock keeps its original timer. If the wallet was locked, the daemon stays locked to other callers. Only the selected key is available in this dialog.
+3. The key starts hidden. Press `r` to reveal it and again to hide it. To copy without revealing, press `c`, read the clipboard warning, then press `Enter`. Press `n` to cancel copying or `Esc` to close.
+
+The authorization expires after 30 seconds or sooner if you lock the wallet. Resizing hides the key. On terminals that report focus changes, switching away clears a partially entered passphrase or closes an authorized export. Terminal recording, screenshots and clipboard managers can retain a key. Only export on a trusted device and clear clipboard history after use.
+
+Transparent keys use Wallet Import Format (WIF). A Sapling extended spending key may control several shielded addresses. Keep a separate backup of imported keys. For a complete wallet file backup, press `W` in Standard.
+
+Export requires an encrypted local wallet with Privacy Mode off and no active integrity alert. Watch-only addresses have no spending key here. On a paired mobile multisig address or a hash vault, `D` explains recovery and `B` opens the existing backup screen. Both mobile signers need separate backups.
+
 ## Wallet Modes (`6:Wallet`)
 
 Click a wallet mode or use `[` and `]` to switch.
