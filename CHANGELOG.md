@@ -9,6 +9,10 @@ Version 0.6.0 lets you manage inheritance and clawback vaults from the terminal 
 - Create a timelocked vault and save both recovery kits to a private folder on offline storage.
 - Import a recovery kit for monitoring or review a withdrawal with the exact destination, amount and fee before broadcasting.
 
+### Fixed
+
+- Monitor now averages only the visible bars in each chart and shows the average block interval to one decimal place.
+
 ## [0.5.1] - 2026-12-12 - Wallet Responsiveness and FluxNode Controls
 
 Version 0.5.1 shows receiving addresses sooner and makes key and delegate choices explicit when managing FluxNodes.

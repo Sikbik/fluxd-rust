@@ -15484,21 +15484,22 @@ fn draw_block_bar_chart(
     frame: Frame<'_, '_>,
     plots: &mut Plots,
     area: Rect,
-    title: String,
+    title: impl FnOnce(f64) -> String,
     blocks: &[RecentBlock],
     value_of: impl Fn(&RecentBlock) -> u64,
     accent: Color,
     flag_outliers: bool,
-) {
-    let block = panel_block_accent(title, accent);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.width < 4 || inner.height < 3 || blocks.is_empty() {
-        return;
-    }
+) -> f64 {
+    // Size the plot before building the title so it uses exactly the bars we draw.
+    let inner = panel_block_accent("", accent).inner(area);
     let capacity = tui_visuals::bar_capacity(inner.width);
     let shown = &blocks[blocks.len().saturating_sub(capacity)..];
-    let values: Vec<u64> = shown.iter().map(&value_of).collect();
+    let values: Vec<u64> = shown.iter().map(value_of).collect();
+    let average = values.iter().sum::<u64>() as f64 / values.len() as f64;
+    frame.render_widget(panel_block_accent(title(average), accent), area);
+    if inner.width < 4 || inner.height < 3 {
+        return average;
+    }
     let mut sorted = values.clone();
     sorted.sort_unstable();
     let median = sorted[sorted.len() / 2].max(1);
@@ -15547,10 +15548,16 @@ fn draw_block_bar_chart(
         rgb,
     );
     plots.bars(plot, &items, max, target_guide, high_rgb);
+    average
 }
 
-/// Near-tip view: block interval and transactions-per-block bar charts.
-fn draw_recent_blocks(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState, area: Rect) {
+/// Return the visible interval average for the Block time tile.
+fn draw_recent_blocks(
+    frame: Frame<'_, '_>,
+    plots: &mut Plots,
+    state: &TuiState,
+    area: Rect,
+) -> Option<f64> {
     let theme = th();
     let blocks: Vec<RecentBlock> = state.recent_blocks.iter().cloned().collect();
     if blocks.is_empty() {
@@ -15568,91 +15575,48 @@ fn draw_recent_blocks(frame: Frame<'_, '_>, plots: &mut Plots, state: &TuiState,
             vec![Line::from(Span::styled(hint, style_muted()))],
             style_panel(),
         );
-        return;
+        return None;
     }
 
-    let avg_interval = blocks
-        .iter()
-        .map(|entry| u64::from(entry.interval_secs))
-        .sum::<u64>()
-        / blocks.len() as u64;
-    let interval_title = format!("Block Interval · avg {avg_interval}s");
     let has_tx = blocks.iter().all(|entry| entry.tx_count.is_some());
-    let tx_title = || {
-        let total: u64 = blocks
-            .iter()
-            .map(|entry| u64::from(entry.tx_count.unwrap_or(0)))
-            .sum();
-        format!(
-            "Tx per Block · avg {:.1}",
-            total as f64 / blocks.len() as f64
-        )
-    };
-    let tx_of = |entry: &RecentBlock| u64::from(entry.tx_count.unwrap_or(0));
-    let interval_of = |entry: &RecentBlock| u64::from(entry.interval_secs);
-
-    if has_tx && area.width >= 72 {
+    let (interval_area, tx_area) = if has_tx && area.width >= 72 {
         let [left, _gap, right] = Layout::horizontal([
             Constraint::Fill(1),
             Constraint::Length(1),
             Constraint::Fill(1),
         ])
         .areas(area);
-        draw_block_bar_chart(
-            frame,
-            plots,
-            left,
-            interval_title,
-            &blocks,
-            interval_of,
-            theme.accent,
-            true,
-        );
-        draw_block_bar_chart(
-            frame,
-            plots,
-            right,
-            tx_title(),
-            &blocks,
-            tx_of,
-            theme.violet,
-            false,
-        );
+        (left, Some(right))
     } else if has_tx && area.height >= 14 {
         let [top, bottom] =
             Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
-        draw_block_bar_chart(
-            frame,
-            plots,
-            top,
-            interval_title,
-            &blocks,
-            interval_of,
-            theme.accent,
-            true,
-        );
-        draw_block_bar_chart(
-            frame,
-            plots,
-            bottom,
-            tx_title(),
-            &blocks,
-            tx_of,
-            theme.violet,
-            false,
-        );
+        (top, Some(bottom))
     } else {
+        (area, None)
+    };
+    let interval = draw_block_bar_chart(
+        frame,
+        plots,
+        interval_area,
+        |avg| format!("Block Interval · avg {avg:.1}s"),
+        &blocks,
+        |entry| u64::from(entry.interval_secs),
+        theme.accent,
+        true,
+    );
+    if let Some(area) = tx_area {
         draw_block_bar_chart(
             frame,
             plots,
             area,
-            interval_title,
+            |avg| format!("Tx per Block · avg {avg:.1}"),
             &blocks,
-            interval_of,
-            theme.accent,
-            true,
+            |entry| u64::from(entry.tx_count.unwrap_or(0)),
+            theme.violet,
+            false,
         );
     }
+    Some(interval)
 }
 
 /// Four-tile interactive emerald KPI strip on the Monitor tab. Each tile highlights on mouse
@@ -15663,6 +15627,7 @@ fn draw_monitor_kpi_strip(
     state: &mut TuiState,
     summary: &PeerSummary,
     area: Rect,
+    interval_avg: Option<f64>,
 ) {
     let theme = th();
     let cols = Layout::horizontal([
@@ -15686,15 +15651,18 @@ fn draw_monitor_kpi_strip(
     let hov1 = state.is_hovered(tile1, action1);
     let inner_w1 = tile1.width.saturating_sub(4) as usize;
     let (title1, hero1, sub1) = if near_tip {
-        let avg_s = if !state.recent_blocks.is_empty() {
-            let sum: u64 = state
-                .recent_blocks
-                .iter()
-                .map(|b| u64::from(b.interval_secs))
-                .sum();
-            format!("{}s avg / 30s", sum / state.recent_blocks.len() as u64)
-        } else {
-            "Awaiting block".to_string()
+        let avg_s = match interval_avg {
+            Some(avg) => {
+                let mut value = format!("{avg:.1}s");
+                for suffix in [" avg / 30s", " / 30s"] {
+                    if value.len() + suffix.len() <= inner_w1 {
+                        value.push_str(suffix);
+                        break;
+                    }
+                }
+                value
+            }
+            None => "Awaiting block".to_string(),
         };
         let elapsed_slot = (unix_seconds() % 30) as f64;
         let slot_ratio = elapsed_slot / 30.0;

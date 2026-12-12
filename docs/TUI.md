@@ -40,7 +40,7 @@ Click a tab or press its number.
 
 | Key | Tab | What you can do |
 | --- | --- | --- |
-| `1` | Monitor | Follow sync progress and snapshot verification. Near the tip, compare block times and transaction counts. On wide screens recent blocks appear beside the live log. |
+| `1` | Monitor | Follow sync progress and snapshot verification. Near the tip, each chart averages its visible bars. The Block time tile matches the interval chart. On wide screens recent blocks appear beside the live log. |
 | `2` | FluxNode | Check network tiers, PoN readiness, benchmark results and watched nodes. Press `g` to manage nodes in your wallet and `Esc` to return. |
 | `3` | Peers | Check traffic, connection direction and transport. Click a sort control to change order. |
 | `4` | Storage | Inspect database memory, journals, compactions, keyspaces and block filter indexing. |
