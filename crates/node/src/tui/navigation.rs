@@ -100,6 +100,9 @@ pub(super) fn draw_header(
     if state.privacy_mode {
         badges.push(("PRIV".to_owned(), style_warn()));
     }
+    if snap.is_some_and(|s| s.upgrade_notice.is_some() && !s.assumeutxo_mismatch) {
+        badges.push(("UPGRADE?".to_owned(), style_warn()));
+    }
     badges.push(match snap {
         Some(s) if s.assumeutxo_mismatch => ("MISMATCH".to_owned(), style_error()),
         Some(s) if is_synced(s) => ("SYNCED".to_owned(), style_ok()),
@@ -230,10 +233,9 @@ fn hints(state: &TuiState) -> &'static [&'static str] {
             WalletMode::Standard => &["T history", "c copy", "o explorer"],
             WalletMode::SspMultisig if state.ssp_vault.is_none() => &["n initialize", "r relay"],
             WalletMode::SspMultisig => &["k switch QR", "v show/hide"],
-            WalletMode::PqVault if state.pq_vault.as_ref().is_none_or(|v| v.vaults.is_empty()) => {
-                &["n single", "N multisig"]
-            }
-            WalletMode::PqVault => &["k timelocks", "c copy"],
+            WalletMode::Timelock if state.showing_legacy_vaults() => &["k timelocks", "x sweep"],
+            WalletMode::Timelock if state.has_legacy_vaults() => &["k legacy sweep"],
+            WalletMode::Timelock => &["m test transaction"],
             WalletMode::FluxNodes if state.managed_nodes_origin.is_some() => {
                 &["Esc back", "N addresses", "F check PA"]
             }
@@ -292,7 +294,21 @@ pub(super) fn draw_footer(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect
             .last_error
             .clone()
             .map(|s| (s, style_error()))
-            .or_else(|| state.startup_status.clone().map(|s| (s, style_warn())));
+            .or_else(|| state.startup_status.clone().map(|s| (s, style_warn())))
+            .or_else(|| {
+                state
+                    .last_snapshot
+                    .as_ref()
+                    .and_then(|s| s.upgrade_notice)
+                    .map(|notice| {
+                        let visible = if area.width < 125 {
+                            "Check Flux releases"
+                        } else {
+                            notice.message()
+                        };
+                        (visible.to_owned(), style_warn())
+                    })
+            });
         row.gap(1);
         let actions = [
             (commands, OpenCommands, style_key()),

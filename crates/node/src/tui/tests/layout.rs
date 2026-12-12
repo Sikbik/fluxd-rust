@@ -213,9 +213,9 @@ fn node_shortcut_and_empty_wallet_actions_work_in_compact_layout() {
     h.state.set_wallet_mode(WalletMode::SspMultisig);
     let text = h.render(80, 24);
     assert!(text.contains("Initialize (n)") && !text.contains("Sync (N)"));
-    h.state.set_wallet_mode(WalletMode::PqVault);
+    h.state.set_wallet_mode(WalletMode::Timelock);
     let text = h.render(80, 24);
-    assert!(text.contains("Choose a vault") && !text.contains("Sweep (x)"));
+    assert!(text.contains("No timelocked vaults yet.") && !text.contains("Sweep (x)"));
 }
 
 #[test]
@@ -448,4 +448,38 @@ fn pixel_widgets_follow_tabs_and_leave_the_active_overlay_in_control() {
         h.state.close_qr_popup();
         assert!(paint(&mut h.state, w, hgt) >= 4);
     }
+}
+
+#[test]
+fn upgrade_notice_is_visible_without_displacing_chain_mismatch() {
+    let mut h = Harness::new("upgrade-notice");
+    populate(&mut h.state, 0);
+    let mut snap = sample_snapshot(0);
+    snap.upgrade_notice = Some(crate::stats::UpgradeNotice::NewerBlock);
+    h.state.update_snapshot(snap.clone());
+    for &(width, height) in SIZES {
+        let output = h.render(width, height);
+        assert!(output.lines().next().unwrap().contains("UPGRADE?"));
+        assert!(output.lines().next().unwrap().contains("SYNCED"));
+        assert!(output.contains("Check Flux releases"), "{output}");
+    }
+    let mut syncing = sample_snapshot(1_050_000);
+    syncing.upgrade_notice = Some(crate::stats::UpgradeNotice::NewerPeers);
+    h.state.is_remote = true;
+    h.state
+        .update_snapshot(serde_json::from_str(&syncing.to_json()).unwrap());
+    let output = h.render(80, 24);
+    let header = output.lines().next().unwrap();
+    assert!(
+        header.contains("UPGRADE?") && header.contains("50.0%"),
+        "{header}"
+    );
+    snap.assumeutxo_mismatch = true;
+    h.state.update_snapshot(snap);
+    assert!(h
+        .render(80, 24)
+        .lines()
+        .next()
+        .unwrap()
+        .contains("MISMATCH"));
 }

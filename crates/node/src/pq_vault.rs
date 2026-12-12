@@ -1,5 +1,5 @@
-//! Single-use hash-locked P2SH vaults. The legacy `pq` filenames, derivation
-//! domains, RPCs and command names remain stable for existing wallets.
+//! Storage and recovery for legacy hash-locked P2SH vaults. The original
+//! `pq` filenames and derivation domains remain stable for existing wallets.
 //!
 //! ## Construction
 //! ```text
@@ -82,20 +82,11 @@ pub fn stage_encrypt_pq_vault_unlocked(
     data_dir: &Path,
     network: Network,
     key: &[u8; 32],
-    rotated_hd_seed: Option<(Option<&str>, &[u8; 32], &str)>,
 ) -> Result<Option<crate::wallet::StagedPrivateFile>, String> {
     let Some(mut store) = PqVaultStore::load(data_dir)? else {
         return Ok(None);
     };
-    if let Some((old_fp, new_pq_seed, new_fp)) = rotated_hd_seed {
-        if store.vaults.is_empty() && store.hd_fingerprint_hex.as_deref() == old_fp {
-            store.master_seed_hex.zeroize();
-            store.master_seed_hex = crate::ssp::hex_encode(new_pq_seed);
-            store.hd_fingerprint_hex = Some(new_fp.to_string());
-            store.next_single_index = 0;
-            store.next_multisig_index = 0;
-        }
-    }
+    // Even a store with no local records may hold the only seed for legacy recovery.
     store.seal_secrets_with_key(network, key)?;
     let json = serde_json::to_string_pretty(&store)
         .map_err(|e| format!("failed to serialize pq vault: {e}"))?;
@@ -242,33 +233,6 @@ pub fn has_populated_vaults(data_dir: &Path) -> bool {
         Ok(None) => false,
         Err(_) => true,
     }
-}
-
-/// If `pq_vault.json` exists on disk with zero allocated vaults, realigns its master seed to the
-/// wallet's restored HD seed so future PQ vaults remain covered by the restored recovery phrase.
-/// Stores with existing vaults are never overwritten.
-pub fn reset_empty_pq_vault_for_hd_restore(
-    data_dir: &Path,
-    wallet: &crate::wallet::Wallet,
-) -> Result<(), String> {
-    let Some(mut existing) = PqVaultStore::load(data_dir)? else {
-        return Ok(());
-    };
-    if !existing.vaults.is_empty() {
-        return Ok(());
-    }
-    if wallet.is_encrypted() {
-        existing.unseal_with_wallet(wallet)?;
-    }
-    let Some(hd_seed) = wallet
-        .derive_hd_pq_master_seed()
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(());
-    };
-    let mut fresh = PqVaultStore::from_seed(hd_seed.as_ref())?;
-    fresh.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
-    fresh.save_with_wallet(data_dir, wallet)
 }
 
 pub fn reseal_pq_vault_backups_with_wallet(
@@ -436,11 +400,6 @@ impl PqVaultStore {
         data_dir.join(PQ_VAULT_FILE_NAME)
     }
 
-    pub fn generate_new() -> Result<Self, String> {
-        let seed = crate::crypto_rng::random_array::<32>()?;
-        Self::from_seed(seed.as_ref())
-    }
-
     pub fn from_seed(seed: &[u8]) -> Result<Self, String> {
         if seed.len() != 32 {
             return Err(
@@ -521,7 +480,7 @@ impl PqVaultStore {
         Ok(())
     }
 
-    /// Writes a timestamped `0o600` backup of this store before any destructive rotation/switch.
+    /// Writes a timestamped `0o600` backup before recovery switches to another seed.
     /// When `wallet` is encrypted, ensures the backup on disk is ALWAYS sealed (never plaintext).
     pub fn backup_timestamped_with_wallet(
         &self,
@@ -575,31 +534,15 @@ impl PqVaultStore {
         Ok(raw)
     }
 
-    /// Returns the canonical 24-word BIP-39 mnemonic for this store's 256-bit seed.
-    pub fn mnemonic_24(&self) -> Result<Vec<&'static str>, String> {
+    /// Preserve the exact entropy of older vaults. Non-BIP-39 lengths can
+    /// only be exported as hex. Never pad or truncate the original seed.
+    pub fn backup_words(&self) -> Result<Vec<&'static str>, String> {
         let raw = zeroize::Zeroizing::new(self.master_seed_bytes()?);
-        if raw.len() != 32 {
-            return Err("Hash vault master seed is not 32 bytes (256 bits)".to_string());
+        match raw.len() {
+            16 | 20 | 24 | 28 | 32 => entropy_to_bip39(&raw),
+            16..=64 => Ok(Vec::new()),
+            _ => Err("Invalid Hash Vault seed length.".into()),
         }
-        let mut arr = zeroize::Zeroizing::new([0u8; 32]);
-        arr.copy_from_slice(&raw);
-        Ok(entropy_to_bip39_24(&arr))
-    }
-
-    /// Rotates to a brand-new CSPRNG 256-bit PQ seed. Preserves any legacy random PQ vaults
-    /// (whose keys live in `wallet.dat`) and resets deterministic derivation indices to 0.
-    pub fn rotate_new_seed(&mut self) -> Result<(), String> {
-        let seed = crate::crypto_rng::random_array::<32>()?;
-        self.master_seed_hex.zeroize();
-        self.master_seed_hex = crate::ssp::hex_encode(seed.as_ref());
-        self.hd_fingerprint_hex = None;
-        self.next_single_index = 0;
-        self.next_multisig_index = 0;
-        self.vaults.retain(|v| v.derivation_index.is_none());
-        let retained: std::collections::HashSet<_> =
-            self.vaults.iter().map(|v| &v.address).collect();
-        self.spends.retain(|address, _| retained.contains(address));
-        Ok(())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Option<Self>, String> {
@@ -622,11 +565,30 @@ impl PqVaultStore {
         Self::load_from_path(&Self::path_for(data_dir))
     }
 
-    /// Loads `pq_vault.json`, transparently migrating any PQ vaults that previously lived inside
     /// Read-only view of PQ vaults without mutating `pq_vault.json` or `ssp_vault.json`.
     /// Propagates parse/IO errors on either file instead of treating corruption as absence.
     pub fn load_readonly(data_dir: &Path) -> Result<Option<Self>, String> {
-        if let Some(existing) = Self::load(data_dir)? {
+        Self::load_view(data_dir, None)
+    }
+
+    /// Reads an existing seed for backup without creating a sidecar or migrating SSP records.
+    /// Callers must hold `pq_vault_lock` -> `ssp_vault_lock` -> `wallet`.
+    pub fn load_for_backup_with_wallet(
+        data_dir: &Path,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<Option<Self>, String> {
+        wallet.require_unlocked_ref().map_err(|e| e.to_string())?;
+        Self::load_view(data_dir, Some(wallet))
+    }
+
+    fn load_view(
+        data_dir: &Path,
+        backup_wallet: Option<&crate::wallet::Wallet>,
+    ) -> Result<Option<Self>, String> {
+        if let Some(mut existing) = Self::load(data_dir)? {
+            if let Some(wallet) = backup_wallet {
+                existing.unseal_with_wallet(wallet)?;
+            }
             return Ok(Some(existing));
         }
         let Some(mut ssp) = crate::ssp::SspVaultState::load(data_dir)? else {
@@ -634,6 +596,16 @@ impl PqVaultStore {
         };
         if ssp.pq_vaults.is_empty() {
             return Ok(None);
+        }
+        if let Some(wallet) = backup_wallet {
+            // Authenticate and decrypt in the original SSP domain before projecting the records.
+            ssp.unseal_with_wallet(wallet)?;
+            if !ssp.pq_vaults.iter().any(|v| v.derivation_index.is_some()) {
+                return Err(
+                    "These legacy Hash Vaults use independent keys and preimages. Back up the full wallet."
+                        .to_string(),
+                );
+            }
         }
         Ok(Some(Self {
             version: 1,
@@ -647,78 +619,10 @@ impl PqVaultStore {
         }))
     }
 
-    /// Loads `pq_vault.json`, transparently migrating any legacy PQ vaults stored inside
-    /// `ssp_vault.json` into a dedicated `pq_vault.json` with its own independent 256-bit seed.
-    /// Callers must hold `pq_vault_lock` then `ssp_vault_lock`.
-    pub fn load_or_migrate(data_dir: &Path) -> Result<Option<Self>, String> {
-        if let Some(existing) = Self::load(data_dir)? {
-            return Ok(Some(existing));
-        }
-        let Some(mut ssp) = crate::ssp::SspVaultState::load(data_dir)? else {
-            return Ok(None);
-        };
-        if ssp.pq_vaults.is_empty() {
-            return Ok(None);
-        }
-        if ssp.is_sealed() {
-            return Err(
-                "ssp_vault.json contains encrypted secrets; unlock wallet and use wallet-aware migration"
-                    .to_string(),
-            );
-        }
-
-        let has_det = ssp.pq_vaults.iter().any(|v| v.derivation_index.is_some());
-        let mut store = if has_det {
-            // Preserve the seed that derived already-created deterministic PQ vaults.
-            let mut seed = ssp.master_seed_bytes()?;
-            let mut s = Self::from_seed_for_recovery(&seed)?;
-            seed.zeroize();
-            s.next_single_index = ssp.next_pq_single_index;
-            s.next_multisig_index = ssp.next_pq_multisig_index;
-            s
-        } else {
-            // Only legacy random vaults existed — give PQ its own independent 256-bit seed!
-            Self::generate_new()?
-        };
-
-        store.vaults = std::mem::take(&mut ssp.pq_vaults);
-        ssp.next_pq_single_index = 0;
-        ssp.next_pq_multisig_index = 0;
-        store.save(data_dir)?;
-        ssp.save(data_dir)?;
-        Ok(Some(store))
-    }
-
-    /// Loads and unseals `pq_vault.json` using `wallet`, or generates and persists a new store
-    /// sealed with `wallet` when encrypted. Never writes plaintext secrets for an encrypted wallet.
-    /// Callers must hold `pq_vault_lock` -> `ssp_vault_lock` -> `wallet`.
-    pub fn load_or_create_with_wallet(
-        data_dir: &Path,
-        wallet: &crate::wallet::Wallet,
-    ) -> Result<Self, String> {
-        if let Some(existing) = Self::load_or_migrate_with_wallet(data_dir, wallet)? {
-            return Ok(existing);
-        }
-        if wallet.is_encrypted() {
-            wallet.require_unlocked_ref().map_err(|e| e.to_string())?;
-        }
-        let fresh = if let Some(hd_pq_seed) = wallet
-            .derive_hd_pq_master_seed()
-            .map_err(|e| e.to_string())?
-        {
-            let mut store = Self::from_seed(hd_pq_seed.as_ref())?;
-            store.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
-            store
-        } else {
-            Self::generate_new()?
-        };
-        fresh.save_with_wallet(data_dir, wallet)?;
-        Ok(fresh)
-    }
-
     /// Loads and unseals `pq_vault.json`, transparently migrating any legacy PQ vaults from
     /// `ssp_vault.json` while respecting wallet encryption on both files. Propagates
     /// corrupt/unreadable SSP file errors instead of treating them as an absent migration source.
+    /// For non-mutating reads use `load_readonly` or `load_for_backup_with_wallet`.
     /// Callers must hold `pq_vault_lock` -> `ssp_vault_lock` -> `wallet`.
     pub fn load_or_migrate_with_wallet(
         data_dir: &Path,
@@ -739,12 +643,11 @@ impl PqVaultStore {
         }
         let has_det = ssp.pq_vaults.iter().any(|v| v.derivation_index.is_some());
         let mut store = if has_det {
-            let mut seed = ssp.master_seed_bytes()?;
+            let seed = zeroize::Zeroizing::new(ssp.master_seed_bytes()?);
             let mut s = Self::from_seed_for_recovery(&seed)?;
-            seed.zeroize();
             s.hd_fingerprint_hex = ssp.hd_fingerprint_hex.clone();
-            s.next_single_index = ssp.next_pq_single_index;
-            s.next_multisig_index = ssp.next_pq_multisig_index;
+            s.next_single_index = std::mem::take(&mut ssp.next_pq_single_index);
+            s.next_multisig_index = std::mem::take(&mut ssp.next_pq_multisig_index);
             s
         } else if let Some(hd_pq_seed) = wallet
             .derive_hd_pq_master_seed()
@@ -754,23 +657,15 @@ impl PqVaultStore {
             s.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
             s
         } else {
-            Self::generate_new()?
+            // Pre-HD wallets with only random records have no derivation seed.
+            // The v1 file requires one. Keep the SSP pairing seed out of this backup.
+            let seed = crate::crypto_rng::random_array::<32>()?;
+            Self::from_seed(seed.as_ref())?
         };
         store.vaults = std::mem::take(&mut ssp.pq_vaults);
-        ssp.next_pq_single_index = 0;
-        ssp.next_pq_multisig_index = 0;
         store.save_with_wallet(data_dir, wallet)?;
         ssp.save_with_wallet(data_dir, wallet)?;
         Ok(Some(store))
-    }
-
-    pub fn load_or_create(data_dir: &Path) -> Result<Self, String> {
-        if let Some(existing) = Self::load_or_migrate(data_dir)? {
-            return Ok(existing);
-        }
-        let fresh = Self::generate_new()?;
-        fresh.save(data_dir)?;
-        Ok(fresh)
     }
 
     pub fn is_sealed(&self) -> bool {
@@ -1000,76 +895,6 @@ impl PqVaultStore {
         Ok(())
     }
 
-    pub fn allocate_deterministic_single(
-        &mut self,
-        network: Network,
-        created_at: u64,
-    ) -> Result<(PqVaultSpec, crate::ssp::PqVaultRecord), String> {
-        let mut seed = self.master_seed_bytes()?;
-        let idx = self.next_single_index;
-        let res = derive_pq_single_vault(&seed, idx, network);
-        seed.zeroize();
-        let (spec, _sk) = res?;
-        self.next_single_index = idx.saturating_add(1);
-        let rec = crate::ssp::PqVaultRecord {
-            kind: "pq_1of1".to_string(),
-            address: spec.address.clone(),
-            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
-            commits_hex: vec![crate::ssp::hex_encode(&spec.commit_hash)],
-            pubkeys_hex: vec![crate::ssp::hex_encode(&spec.pubkey)],
-            preimages_hex: vec![crate::ssp::hex_encode(&spec.preimage)],
-            created_at,
-            archived: false,
-            spent_txid: None,
-            pending_spend_txid: None,
-            derivation_index: Some(idx),
-        };
-        self.vaults.retain(|v| v.address != rec.address);
-        self.vaults.push(rec.clone());
-        Ok((spec, rec))
-    }
-
-    pub fn allocate_deterministic_multisig(
-        &mut self,
-        network: Network,
-        created_at: u64,
-    ) -> Result<(PqMultisigVaultSpec, crate::ssp::PqVaultRecord), String> {
-        let mut seed = self.master_seed_bytes()?;
-        let idx = self.next_multisig_index;
-        let res = derive_pq_multisig_vault(&seed, idx, network);
-        seed.zeroize();
-        let (spec, _sks) = res?;
-        self.next_multisig_index = idx.saturating_add(1);
-        let rec = crate::ssp::PqVaultRecord {
-            kind: "pq_2of2_multisig".to_string(),
-            address: spec.address.clone(),
-            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
-            commits_hex: spec
-                .commits_sorted
-                .iter()
-                .map(|c| crate::ssp::hex_encode(c))
-                .collect(),
-            pubkeys_hex: spec
-                .pubkeys_sorted
-                .iter()
-                .map(|pk| crate::ssp::hex_encode(pk))
-                .collect(),
-            preimages_hex: spec
-                .preimages_sorted
-                .iter()
-                .map(|p| crate::ssp::hex_encode(p))
-                .collect(),
-            created_at,
-            archived: false,
-            spent_txid: None,
-            pending_spend_txid: None,
-            derivation_index: Some(idx),
-        };
-        self.vaults.retain(|v| v.address != rec.address);
-        self.vaults.push(rec.clone());
-        Ok((spec, rec))
-    }
-
     pub fn derive_signing_key_for_pubkey(
         &self,
         pubkey_bytes: &[u8; 33],
@@ -1119,9 +944,196 @@ impl PqVaultStore {
     }
 }
 
+// Recreate historical stores for wallet, recovery and sweep tests only.
+#[cfg(test)]
+impl PqVaultStore {
+    pub fn generate_new() -> Result<Self, String> {
+        let seed = crate::crypto_rng::random_array::<32>()?;
+        Self::from_seed(seed.as_ref())
+    }
+
+    pub fn load_or_create(data_dir: &Path) -> Result<Self, String> {
+        if let Some(existing) = Self::load(data_dir)? {
+            return Ok(existing);
+        }
+        let fresh = Self::generate_new()?;
+        fresh.save(data_dir)?;
+        Ok(fresh)
+    }
+
+    pub fn load_or_create_with_wallet(
+        data_dir: &Path,
+        wallet: &crate::wallet::Wallet,
+    ) -> Result<Self, String> {
+        if let Some(existing) = Self::load_or_migrate_with_wallet(data_dir, wallet)? {
+            return Ok(existing);
+        }
+        let fresh = if let Some(hd_pq_seed) = wallet
+            .derive_hd_pq_master_seed()
+            .map_err(|e| e.to_string())?
+        {
+            let mut store = Self::from_seed(hd_pq_seed.as_ref())?;
+            store.hd_fingerprint_hex = wallet.hd_fingerprint_hex();
+            store
+        } else {
+            Self::generate_new()?
+        };
+        fresh.save_with_wallet(data_dir, wallet)?;
+        Ok(fresh)
+    }
+
+    pub fn allocate_deterministic_single(
+        &mut self,
+        network: Network,
+        created_at: u64,
+    ) -> Result<(PqVaultSpec, crate::ssp::PqVaultRecord), String> {
+        let seed = zeroize::Zeroizing::new(self.master_seed_bytes()?);
+        let idx = self.next_single_index;
+        let (spec, _) = derive_pq_single_vault(&seed, idx, network)?;
+        self.next_single_index = idx.saturating_add(1);
+        let rec = crate::ssp::PqVaultRecord {
+            kind: "pq_1of1".to_string(),
+            address: spec.address.clone(),
+            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
+            commits_hex: vec![crate::ssp::hex_encode(&spec.commit_hash)],
+            pubkeys_hex: vec![crate::ssp::hex_encode(&spec.pubkey)],
+            preimages_hex: vec![crate::ssp::hex_encode(&spec.preimage)],
+            created_at,
+            archived: false,
+            spent_txid: None,
+            pending_spend_txid: None,
+            derivation_index: Some(idx),
+        };
+        self.vaults.retain(|v| v.address != rec.address);
+        self.vaults.push(rec.clone());
+        Ok((spec, rec))
+    }
+
+    pub fn allocate_deterministic_multisig(
+        &mut self,
+        network: Network,
+        created_at: u64,
+    ) -> Result<(PqMultisigVaultSpec, crate::ssp::PqVaultRecord), String> {
+        let seed = zeroize::Zeroizing::new(self.master_seed_bytes()?);
+        let idx = self.next_multisig_index;
+        let (spec, _) = derive_pq_multisig_vault(&seed, idx, network)?;
+        self.next_multisig_index = idx.saturating_add(1);
+        let rec = crate::ssp::PqVaultRecord {
+            kind: "pq_2of2_multisig".to_string(),
+            address: spec.address.clone(),
+            redeem_script_hex: crate::ssp::hex_encode(&spec.redeem_script),
+            commits_hex: spec
+                .commits_sorted
+                .iter()
+                .map(|c| crate::ssp::hex_encode(c))
+                .collect(),
+            pubkeys_hex: spec
+                .pubkeys_sorted
+                .iter()
+                .map(|pk| crate::ssp::hex_encode(pk))
+                .collect(),
+            preimages_hex: spec
+                .preimages_sorted
+                .iter()
+                .map(|p| crate::ssp::hex_encode(p))
+                .collect(),
+            created_at,
+            archived: false,
+            spent_txid: None,
+            pending_spend_txid: None,
+            derivation_index: Some(idx),
+        };
+        self.vaults.retain(|v| v.address != rec.address);
+        self.vaults.push(rec.clone());
+        Ok((spec, rec))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_wallet_and_ssp_reads_do_not_create_a_hash_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let wallet = crate::wallet::Wallet::load_or_create(dir, Network::Regtest).unwrap();
+        let check_absent = || {
+            assert!(PqVaultStore::load_readonly(dir).unwrap().is_none());
+            assert!(PqVaultStore::load_for_backup_with_wallet(dir, &wallet)
+                .unwrap()
+                .is_none());
+            assert!(PqVaultStore::load_or_migrate_with_wallet(dir, &wallet)
+                .unwrap()
+                .is_none());
+            assert!(!PqVaultStore::path_for(dir).exists());
+        };
+        check_absent();
+        crate::ssp::SspVaultState::load_or_create_with_wallet(dir, None, &wallet).unwrap();
+        check_absent();
+    }
+
+    #[test]
+    fn deterministic_ssp_migration_preserves_both_derivation_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let network = Network::Regtest;
+        let mut wallet = crate::wallet::Wallet::load_or_create(dir, network).unwrap();
+        wallet.encryptwallet("legacy-test-passphrase-123").unwrap();
+        wallet
+            .walletpassphrase("legacy-test-passphrase-123", 60)
+            .unwrap();
+        let seed = [0x45; 32];
+        let mut ssp = crate::ssp::SspVaultState::from_seed(&seed, None).unwrap();
+        let mut legacy = PqVaultStore::from_seed(&seed).unwrap();
+        legacy.next_single_index = 3;
+        legacy.next_multisig_index = 7;
+        let (single, _) = legacy.allocate_deterministic_single(network, 1).unwrap();
+        let (multi, _) = legacy.allocate_deterministic_multisig(network, 2).unwrap();
+        ssp.next_pq_single_index = legacy.next_single_index;
+        ssp.next_pq_multisig_index = legacy.next_multisig_index;
+        ssp.pq_vaults = std::mem::take(&mut legacy.vaults);
+        ssp.save_with_wallet(dir, &wallet).unwrap();
+
+        let view = PqVaultStore::load_readonly(dir).unwrap().unwrap();
+        assert_eq!(view.vaults.len(), 2);
+        assert!(view.is_sealed());
+        let backup = PqVaultStore::load_for_backup_with_wallet(dir, &wallet)
+            .unwrap()
+            .unwrap();
+        assert!(backup.master_seed_hex == legacy.master_seed_hex);
+        assert_eq!(backup.vaults.len(), 2);
+        assert!(!PqVaultStore::path_for(dir).exists());
+        PqVaultStore::load_or_migrate_with_wallet(dir, &wallet)
+            .unwrap()
+            .unwrap();
+        let saved = PqVaultStore::load_for_backup_with_wallet(dir, &wallet)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.next_single_index, 4);
+        assert_eq!(saved.next_multisig_index, 8);
+        assert_eq!(saved.vaults[0].address, single.address);
+        assert_eq!(saved.vaults[1].address, multi.address);
+        for key in [
+            &single.pubkey,
+            &multi.pubkeys_sorted[0],
+            &multi.pubkeys_sorted[1],
+        ] {
+            assert!(saved
+                .derive_signing_key_for_pubkey(key, network, None)
+                .is_some());
+        }
+        let after = crate::ssp::SspVaultState::load_unsealed_with_wallet(dir, &wallet)
+            .unwrap()
+            .unwrap();
+        assert!(after.master_seed_hex == ssp.master_seed_hex);
+        assert!(after.pq_vaults.is_empty());
+        assert_eq!(
+            (after.next_pq_single_index, after.next_pq_multisig_index),
+            (0, 0)
+        );
+    }
+
     #[test]
     fn pq_vault_store_migrates_legacy_records_from_ssp_with_independent_seed() {
         let dir =
@@ -1129,8 +1141,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
+        let mut wallet = crate::wallet::Wallet::load_or_create(&dir, Network::Mainnet).unwrap();
+        wallet.clear_hd_seed_for_legacy_test();
         let mut ssp = crate::ssp::SspVaultState::generate_new(None).unwrap();
-        let ssp_seed = ssp.master_seed_hex.clone();
         ssp.pq_vaults.push(crate::ssp::PqVaultRecord {
             kind: "pq_1of1".to_string(),
             address: "t3LegacyTestAddr".to_string(),
@@ -1146,16 +1159,16 @@ mod tests {
         });
         ssp.save(&dir).unwrap();
 
-        let pq = PqVaultStore::load_or_migrate(&dir)
+        let pq = PqVaultStore::load_or_migrate_with_wallet(&dir, &wallet)
             .unwrap()
             .expect("migrated pq store");
-        assert_ne!(
-            pq.master_seed_hex, ssp_seed,
+        assert!(
+            pq.master_seed_hex != ssp.master_seed_hex,
             "migrated legacy hash vaults must get an independent hash vault master seed"
         );
         assert_eq!(pq.vaults.len(), 1);
         assert_eq!(pq.vaults[0].address, "t3LegacyTestAddr");
-        assert_eq!(pq.mnemonic_24().unwrap().len(), 24);
+        assert_eq!(pq.backup_words().unwrap().len(), 24);
         assert!(PqVaultStore::path_for(&dir).exists());
 
         // ssp_vault.json should now have empty pq_vaults
@@ -1184,9 +1197,7 @@ mod tests {
             .expect("store derive");
         assert_eq!(derived_direct.address, derived_store.address);
 
-        // Freshly created stores still strictly generate 256-bit (24-word) seeds.
-        let fresh = PqVaultStore::generate_new().expect("generate fresh");
-        assert_eq!(fresh.mnemonic_24().expect("24 words").len(), 24);
+        assert_eq!(store.backup_words().unwrap().join(" "), mnemonic_12);
     }
 
     #[test]
@@ -1208,21 +1219,15 @@ mod tests {
             PqVaultStore::load_readonly(&dir).is_err(),
             "corrupt ssp_vault.json must propagate error in load_readonly"
         );
+        let wallet = crate::wallet::Wallet::load_or_create(&dir, Network::Mainnet).unwrap();
         assert!(
-            PqVaultStore::load_or_migrate(&dir).is_err(),
+            PqVaultStore::load_or_migrate_with_wallet(&dir, &wallet).is_err(),
             "corrupt ssp_vault.json must block migration instead of returning None"
         );
         assert!(
             !PqVaultStore::path_for(&dir).exists(),
             "corrupt ssp_vault.json must not cause fresh pq_vault.json creation"
         );
-
-        let wallet = crate::wallet::Wallet::load_or_create(&dir, Network::Mainnet).unwrap();
-        assert!(
-            PqVaultStore::load_or_create_with_wallet(&dir, &wallet).is_err(),
-            "corrupt ssp_vault.json must block load_or_create_with_wallet"
-        );
-        assert!(!PqVaultStore::path_for(&dir).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1268,12 +1273,24 @@ mod tests {
         assert!(on_disk_ssp.master_seed_hex.starts_with("enc:v1:"));
         assert!(on_disk_ssp.pq_vaults[0].preimages_hex[0].starts_with("enc:v1:"));
         assert_ne!(on_disk_ssp.pq_vaults[0].preimages_hex[0], preimage_plain);
+        assert!(PqVaultStore::load_readonly(&dir)
+            .unwrap()
+            .unwrap()
+            .is_sealed());
+        assert!(PqVaultStore::load_or_migrate_with_wallet(&dir, &wallet).is_err());
+        assert!(PqVaultStore::load_for_backup_with_wallet(&dir, &wallet).is_err());
+        assert!(!PqVaultStore::path_for(&dir).exists());
 
         wallet
             .walletpassphrase("strong-test-passphrase-1234", 60)
             .expect("unlock wallet");
 
-        let migrated = PqVaultStore::load_or_create_with_wallet(&dir, &wallet)
+        // Random records cannot be recovered from the SSP pairing seed.
+        let err = PqVaultStore::load_for_backup_with_wallet(&dir, &wallet).unwrap_err();
+        assert!(err.contains("full wallet"));
+        assert!(!PqVaultStore::path_for(&dir).exists());
+        let migrated = PqVaultStore::load_or_migrate_with_wallet(&dir, &wallet)
+            .unwrap()
             .expect("migrate sealed legacy pq vault");
         assert_eq!(migrated.vaults.len(), 1);
         assert_eq!(
@@ -1308,13 +1325,13 @@ mod tests {
             .walletpassphrase("strong-pq-m1-passphrase-1", 60)
             .expect("unlock");
 
-        // Fresh PQ store defaults to the domain-separated HD sub-seed.
+        // Recreate an HD-derived legacy store and verify its backup.
         let expected_hd_pq = wallet.derive_hd_pq_master_seed().unwrap().unwrap();
-        let store = PqVaultStore::load_or_create_with_wallet(&dir, &wallet).expect("create pq");
-        assert_eq!(
-            store.master_seed_hex,
-            crate::ssp::hex_encode(&*expected_hd_pq)
-        );
+        PqVaultStore::load_or_create_with_wallet(&dir, &wallet).expect("legacy fixture");
+        let store = PqVaultStore::load_for_backup_with_wallet(&dir, &wallet)
+            .unwrap()
+            .unwrap();
+        assert!(store.master_seed_hex == crate::ssp::hex_encode(&*expected_hd_pq));
 
         // On-disk copy must have integrity_mac_hex set.
         let mut on_disk = PqVaultStore::load(&dir).unwrap().unwrap();
@@ -1332,7 +1349,8 @@ mod tests {
         // M1 plaintext downgrade: replacing file with an attacker plaintext seed must fail.
         let attacker = PqVaultStore::generate_new().unwrap();
         attacker.save(&dir).unwrap();
-        assert!(PqVaultStore::load_or_create_with_wallet(&dir, &wallet).is_err());
+        assert!(PqVaultStore::load_for_backup_with_wallet(&dir, &wallet).is_err());
+        assert!(PqVaultStore::load_or_migrate_with_wallet(&dir, &wallet).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

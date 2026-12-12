@@ -106,6 +106,7 @@ impl TuiState {
     }
 
     fn clear_fusion_result(&mut self) {
+        self.fusion_review = None;
         self.fusion_pa_quote = None;
         self.fusion_pa_error = None;
         self.fusion_last_claim_txid = None;

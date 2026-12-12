@@ -916,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "argon2",
  "base64",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-chainstate"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fluxd-consensus",
  "fluxd-fluxnode",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-cold"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64",
  "fluxd-consensus",
@@ -1012,11 +1012,11 @@ dependencies = [
 
 [[package]]
 name = "fluxd-consensus"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "fluxd-crypto"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aws-lc-rs",
  "fluxd-log",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-fluxnode"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fluxd-consensus",
  "fluxd-primitives",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-lightserver"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fluxd-consensus",
  "fluxd-primitives",
@@ -1045,11 +1045,11 @@ dependencies = [
 
 [[package]]
 name = "fluxd-log"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "fluxd-p2p"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aws-lc-rs",
  "chacha20poly1305 0.10.1",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-pon"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fluxd-consensus",
  "fluxd-pow",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-pow"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake2b_simd",
  "fluxd-consensus",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-primitives"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bs58",
  "fluxd-consensus",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-rpc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64",
  "tokio",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-script"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake2b_simd",
  "fluxd-consensus",
@@ -1119,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-shielded"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bellman",
  "blake2b_simd",
@@ -1152,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-storage"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fjall",
  "fluxd-log",
@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-tui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "crossterm",
  "fluxd-consensus",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-vaults"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64",
  "bech32",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "fluxd-wallet"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fluxd-consensus",
  "fluxd-crypto",

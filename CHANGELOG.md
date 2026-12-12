@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.1] - 2026-12-12 - Wallet Responsiveness and FluxNode Controls
+
+Version 0.5.1 shows receiving addresses sooner and makes key and delegate choices explicit when managing FluxNodes.
+
+### Updated
+
+- Open Timelocked Vaults to see inheritance and clawback records. New ordinary Hash Vaults are retired. Existing deposits remain available for recovery and withdrawal.
+- Use `pq recover --count` to search farther for old deposits. The wallet skips unused addresses and keeps the saved seed when the search finds nothing.
+- Unlock or lock the wallet directly from Timelocked Vaults, Mobile Multisig and FluxNodes.
+- New SSP node setups ask you to choose an operator key. Generate a separate key for a new VPS or keep the compatible identity on a running node. Existing saved keys stay in place.
+- Review the Fusion server and address before signing a claim. Custom servers need explicit approval. Use a separate address for FluxOS login.
+- The node displays an advisory when most outbound peers consistently report a newer protocol or the synced tip uses a newer block version.
+
+### Fixed
+
+- Linux release checks now detect new validator listeners without reading protected process files.
+- Open the Wallet tab to see addresses, receive codes and recent transactions while the node checks balances. You can switch tabs during the check.
+- Starting one node or all nodes with no delegates selected keeps existing on-chain delegates. The TUI shows how many assignments would change and asks before replacing or clearing them.
+- Fusion now reads decimal quotes at zatoshi precision, including small rewards and fees.
+
 ## [0.5.0] - 2026-12-12 - Chain Validation and Wallet Recovery
 
 Version 0.5.0 updates historical validation and recovery. Keep an independent backup before upgrading.
