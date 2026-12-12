@@ -3537,6 +3537,16 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         }
     }
 
+    // The first normal RPC request must see a committed chain tip. The
+    // pre-genesis snapshot import server returns earlier in startup.
+    ensure_genesis(
+        &chainstate,
+        params.as_ref(),
+        &flags,
+        Some(&connect_metrics),
+        &write_lock,
+    )?;
+
     {
         let chainstate = Arc::clone(&chainstate);
         let store = Arc::clone(&store);
@@ -3621,14 +3631,6 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         verify_settings.shielded_workers,
         verify_settings.verify_queue
     );
-
-    ensure_genesis(
-        &chainstate,
-        params.as_ref(),
-        &flags,
-        Some(&connect_metrics),
-        &write_lock,
-    )?;
 
     if chainstate
         .utxo_stats()
