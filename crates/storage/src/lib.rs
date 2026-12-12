@@ -354,6 +354,17 @@ pub trait ReadSnapshot: Send + Sync {
 }
 
 pub trait KeyValueStore: Send + Sync {
+    /// In-memory views must obey the same failure latch as on-disk reads.
+    #[inline]
+    fn check_health(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// True only when every successful nonempty batch is durably synced.
+    fn batch_is_durable(&self) -> bool {
+        false
+    }
+
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
     fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError>;
     fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError>;
@@ -381,6 +392,13 @@ pub trait KeyValueStore: Send + Sync {
 }
 
 impl<T: KeyValueStore + ?Sized> KeyValueStore for Arc<T> {
+    fn check_health(&self) -> Result<(), StoreError> {
+        self.as_ref().check_health()
+    }
+    fn batch_is_durable(&self) -> bool {
+        self.as_ref().batch_is_durable()
+    }
+
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.as_ref().get(column, key)
     }

@@ -302,7 +302,7 @@ fn rebuilds_cannot_overwrite_a_concurrent_commit() {
     cs.utxos.put(&mut changed, &outpoint(), &coin(17));
     changed.put(Column::Meta, UTXO_STATS_KEY, stats.encode());
     let result = cs.store().during(
-        Pause::Scanned(Column::Utxo),
+        Pause::Snapshot,
         || cs.ensure_utxo_stats(),
         || cs.commit_batch(changed).unwrap(),
     );
@@ -320,7 +320,7 @@ fn rebuilds_cannot_overwrite_a_concurrent_commit() {
     changed.put(Column::Meta, VALUE_POOLS_KEY, pools.encode());
     assert_eq!(cs.value_pools().unwrap(), None);
     let result = cs.store().during(
-        Pause::Read(Column::Meta),
+        Pause::Snapshot,
         || cs.ensure_value_pools(),
         || cs.commit_batch(changed).unwrap(),
     );
@@ -451,7 +451,7 @@ fn failed_payment_load_retries_and_malformed_updates_never_reach_storage() {
 #[test]
 fn same_batch_order_and_overlay_coalescing_are_preserved() {
     let (_dir, cs) = test_state(WriteOverlayStore::new(MemoryStore::new()));
-    cs.store().enable_buffering();
+    cs.store().enable_buffering().unwrap();
     let hash = [3; 32];
     let key = outpoint_key_bytes(&outpoint());
     assert!(cs.payments_cache().unwrap().records_by_outpoint.is_empty());
@@ -626,4 +626,32 @@ fn malformed_snapshot_data_cannot_produce_a_commitment() {
         .put(Column::Meta, VALUE_POOLS_KEY, &[0xff])
         .unwrap();
     assert!(cs.utxo_set_info().is_err());
+}
+
+#[test]
+fn unrelated_header_publication_during_a_cold_scan_is_retriable() {
+    let (_dir, cs) = test_state(TestStore::default());
+    let write = || {
+        let mut batch = WriteBatch::new();
+        batch.put(Column::Meta, b"unrelated_header_update", b"ok");
+        cs.commit_batch(batch).unwrap();
+    };
+    let stats = cs
+        .store()
+        .during(Pause::Snapshot, || cs.ensure_utxo_stats(), write);
+    assert_eq!(stats.unwrap(), UtxoStats::default());
+    let pools = cs
+        .store()
+        .during(Pause::Snapshot, || cs.ensure_value_pools(), write);
+    assert_eq!(pools.unwrap(), ValuePools::default());
+    let initialized = cs.store().during(
+        Pause::Scanned(Column::Fluxnode),
+        || cs.payments_cache().unwrap().initialized,
+        write,
+    );
+    assert!(initialized);
+    let _ = cs
+        .store()
+        .during(Pause::Read(Column::Meta), || cs.sapling_root(), write)
+        .unwrap();
 }

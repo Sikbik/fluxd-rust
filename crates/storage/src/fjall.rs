@@ -413,6 +413,10 @@ impl FjallStore {
 }
 
 impl KeyValueStore for FjallStore {
+    fn batch_is_durable(&self) -> bool {
+        self.fsync_interval_ms == Some(0)
+    }
+
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let ks = self.keyspace(column)?;
         let value = ks.get(key).map_err(map_err)?;

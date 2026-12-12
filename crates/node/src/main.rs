@@ -1692,6 +1692,7 @@ impl HeaderCursor {
 }
 
 struct VerifyJob {
+    compact_pow: bool,
     hash: fluxd_consensus::Hash256,
     height: i32,
     bytes: Arc<Vec<u8>>,
@@ -1716,6 +1717,7 @@ struct VerifyResult {
     bytes: Arc<Vec<u8>>,
     txids: Vec<fluxd_consensus::Hash256>,
     preverified_fluxnode_sigs: fluxd_chainstate::state::PreverifiedFluxnodeSigs,
+    checked_solution: Option<pow_validation::CheckedSolution>,
     needs_shielded: bool,
     error: Option<(String, BlockFailureClass)>,
 }
@@ -1741,6 +1743,7 @@ struct VerifiedBlock {
     bytes: Arc<Vec<u8>>,
     txids: Vec<fluxd_consensus::Hash256>,
     preverified_fluxnode_sigs: fluxd_chainstate::state::PreverifiedFluxnodeSigs,
+    checked_solution: Option<pow_validation::CheckedSolution>,
 }
 
 enum PipelineEvent {
@@ -1781,6 +1784,7 @@ impl VerifyPool {
                                             bytes: job.bytes,
                                             txids: Vec::new(),
                                             preverified_fluxnode_sigs: Default::default(),
+                                            checked_solution: None,
                                             needs_shielded: false,
                                             error: Some((
                                                 "peer invalid block decode: header hash mismatch"
@@ -1800,6 +1804,7 @@ impl VerifyPool {
                                     bytes: job.bytes,
                                     txids: Vec::new(),
                                     preverified_fluxnode_sigs: Default::default(),
+                                    checked_solution: None,
                                     needs_shielded: false,
                                     error: Some((
                                         format!("peer invalid block decode: {err}"),
@@ -1810,13 +1815,30 @@ impl VerifyPool {
                             }
                         };
                         let block_size = u32::try_from(job.bytes.len()).unwrap_or(u32::MAX);
-                        let (txids, error) = match validate_block_with_txids_and_size(
-                            block.as_ref(),
-                            job.height,
-                            &job.consensus,
-                            &job.pre_flags,
-                            Some(block_size),
-                        ) {
+                        // Compact headers arrive without the Equihash solution.
+                        // Verify it on the existing bounded workers when the full
+                        // block arrives, before any transaction-dependent checks.
+                        let mut checked_solution = None;
+                        let checks = (|| {
+                            if job.compact_pow {
+                                checked_solution = Some(
+                                    pow_validation::CheckedSolution::verify(
+                                        &block.header,
+                                        job.height,
+                                        &job.consensus,
+                                    )
+                                    .map_err(ValidationError::from)?,
+                                );
+                            }
+                            validate_block_with_txids_and_size(
+                                block.as_ref(),
+                                job.height,
+                                &job.consensus,
+                                &job.pre_flags,
+                                Some(block_size),
+                            )
+                        })();
+                        let (txids, error) = match checks {
                             Ok(txids) => (txids, None),
                             Err(err) => {
                                 let msg = err.to_string();
@@ -1858,6 +1880,7 @@ impl VerifyPool {
                                             bytes: job.bytes,
                                             txids,
                                             preverified_fluxnode_sigs: Default::default(),
+                                            checked_solution: None,
                                             needs_shielded,
                                             error: Some((
                                                 "shielded queue closed".to_string(),
@@ -1875,6 +1898,7 @@ impl VerifyPool {
                             bytes: job.bytes,
                             txids,
                             preverified_fluxnode_sigs,
+                            checked_solution,
                             needs_shielded,
                             error,
                         }));
@@ -2000,7 +2024,7 @@ impl IbdBatchControl for Store {
         match self {
             Store::Memory(store) => store.enable_buffering(),
             Store::Fjall(store) => store.enable_buffering(),
-        }
+        }?;
         Ok(true)
     }
 
@@ -2040,6 +2064,11 @@ fn configure_durability(chainstate: &Arc<ChainState<Store>>, shutdown: watch::Se
 }
 
 impl KeyValueStore for Store {
+    #[inline]
+    fn check_health(&self) -> Result<(), StoreError> {
+        self.durability().check()
+    }
+
     fn get(
         &self,
         column: fluxd_storage::Column,
@@ -2846,7 +2875,12 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
     if !config.db_info && !is_offline_tool && db_schema_version == LEGACY_DB_SCHEMA_VERSION {
         upgrade_db_schema(store.as_ref())?;
     }
-    if !config.db_info && !is_offline_tool && chainstate.migrate_genesis_utxo().map_err(|e| e.to_string())? {
+    if !config.db_info
+        && !is_offline_tool
+        && chainstate
+            .migrate_genesis_utxo()
+            .map_err(|e| e.to_string())?
+    {
         chainstate.sync().map_err(|e| e.to_string())?;
         log_info!("Removed legacy zero-value genesis coin from the UTXO set");
     }
@@ -3514,6 +3548,7 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
             params.as_ref(),
             &flags,
             write_lock.as_ref(),
+            (config.ibd_batch_mb as usize).saturating_mul(1024 * 1024),
         )?;
     }
 
@@ -3544,7 +3579,9 @@ async fn run_with_config(start_time: Instant, mut config: Config) -> Result<(), 
         Some(&connect_metrics),
         &write_lock,
     )?;
-    let discarded = chainstate.prepare_header_sync(&params.consensus).map_err(|e| e.to_string())?;
+    let discarded = chainstate
+        .prepare_header_sync(&params.consensus)
+        .map_err(|e| e.to_string())?;
     if discarded > 0 {
         log_info!("Re-requesting {discarded} legacy compact headers with authenticated ancestry");
     }
@@ -7185,12 +7222,13 @@ fn remove_undo_flatfiles(blocks_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn reindex_blocks_from_flatfiles<S: KeyValueStore>(
+fn reindex_blocks_from_flatfiles<S: KeyValueStore + IbdBatchControl>(
     chainstate: &ChainState<S>,
     blocks_path: &Path,
     params: &ChainParams,
     flags: &ValidationFlags,
     write_lock: &Mutex<()>,
+    flush_threshold: usize,
 ) -> Result<(), String> {
     if chainstate
         .best_block()
@@ -7200,6 +7238,8 @@ fn reindex_blocks_from_flatfiles<S: KeyValueStore>(
         return Err("reindex expected empty chainstate (db not wiped?)".to_string());
     }
 
+    let mut guard =
+        IbdBatchGuard::enter(chainstate, write_lock, flush_threshold > 0, flush_threshold)?;
     log_info!(
         "Reindexing from flatfiles under {} (no network)",
         blocks_path.display()
@@ -7339,6 +7379,8 @@ fn reindex_blocks_from_flatfiles<S: KeyValueStore>(
                 .commit_batch(batch)
                 .map_err(|err| err.to_string())?;
 
+            drop(_guard);
+            guard.maybe_flush_threshold()?;
             connected_blocks = connected_blocks.saturating_add(1);
             if connected_blocks > 0 && connected_blocks.is_multiple_of(100_000) {
                 let tip = chainstate
@@ -7357,6 +7399,7 @@ fn reindex_blocks_from_flatfiles<S: KeyValueStore>(
         }
     }
 
+    guard.flush_and_disable()?;
     match chainstate.best_block().map_err(|err| err.to_string())? {
         Some(tip) => log_info!(
             "Reindex complete at height {} ({})",
@@ -7385,11 +7428,11 @@ fn rebuild_txindex<S: KeyValueStore>(
     let mut last_progress = Instant::now();
 
     let mut previous = [0; 32];
+    let mut batch = WriteBatch::new();
     for height in 0..=best.height {
         let (block_location, block) =
             secondary_indexes::read_block(chainstate, height, &mut previous)?;
 
-        let mut batch = WriteBatch::new();
         batch.reserve(block.transactions.len());
         for (tx_index, tx) in block.transactions.iter().enumerate() {
             let txid = tx.txid().map_err(|err| err.to_string())?;
@@ -7400,9 +7443,7 @@ fn rebuild_txindex<S: KeyValueStore>(
             batch.put(fluxd_storage::Column::TxIndex, txid, location.encode());
         }
 
-        chainstate
-            .commit_batch(batch)
-            .map_err(|err| err.to_string())?;
+        secondary_indexes::flush_rebuild_batch(chainstate, &mut batch, height, best.height)?;
 
         if height > 0 && height % 100_000 == 0 {
             log_info!(
@@ -7441,10 +7482,10 @@ fn rebuild_spentindex<S: KeyValueStore>(
     let mut tx_cache = TxOutCache::new(TX_CACHE_CAPACITY);
 
     let mut previous = [0; 32];
+    let mut batch = WriteBatch::new();
     for height in 0..=best.height {
         let (_, block) = secondary_indexes::read_block(chainstate, height, &mut previous)?;
 
-        let mut batch = WriteBatch::new();
         let estimated_inputs = block
             .transactions
             .iter()
@@ -7528,9 +7569,7 @@ fn rebuild_spentindex<S: KeyValueStore>(
             tx_cache.insert(txid, outputs);
         }
 
-        chainstate
-            .commit_batch(batch)
-            .map_err(|err| err.to_string())?;
+        secondary_indexes::flush_rebuild_batch(chainstate, &mut batch, height, best.height)?;
 
         if height > 0 && height % 100_000 == 0 {
             log_info!(
@@ -7664,6 +7703,7 @@ fn rebuild_addressindex<S: KeyValueStore>(
     }
 
     let mut previous = [0; 32];
+    let mut batch = WriteBatch::new();
     for height in 0..=best.height {
         let (_, block) = secondary_indexes::read_block(chainstate, height, &mut previous)?;
 
@@ -7679,7 +7719,6 @@ fn rebuild_addressindex<S: KeyValueStore>(
             .map(|tx| tx.vout.len())
             .sum::<usize>();
 
-        let mut batch = WriteBatch::new();
         batch.reserve(
             estimated_inputs
                 .saturating_mul(2)
@@ -7804,9 +7843,7 @@ fn rebuild_addressindex<S: KeyValueStore>(
             batch.put(fluxd_storage::Column::AddressOutpoint, key, []);
         }
 
-        chainstate
-            .commit_batch(batch)
-            .map_err(|err| err.to_string())?;
+        secondary_indexes::flush_rebuild_batch(chainstate, &mut batch, height, best.height)?;
 
         if height > 0 && height % 100_000 == 0 {
             log_info!(
@@ -12843,25 +12880,26 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
     let validation_metrics = flags.metrics.clone();
     let consensus = Arc::new(params.consensus.clone());
 
-    let mut batch_blocks: Vec<(Hash256, i32, ReceivedBlock)> = Vec::with_capacity(received.len());
+    let mut batch_blocks: Vec<(Hash256, i32, ReceivedBlock, bool)> =
+        Vec::with_capacity(received.len());
     for hash in pending.iter().copied() {
         let Some(received_block) = received.remove(&hash) else {
             break;
         };
-        let height = match chainstate
+        let (height, compact_pow) = match chainstate
             .header_entry(&hash)
             .map_err(|err| err.to_string())?
         {
-            Some(entry) => entry.height,
+            Some(entry) => (entry.height, entry.height > 0 && entry.is_compact_header()),
             None => {
                 if hash == params.consensus.hash_genesis_block {
-                    0
+                    (0, false)
                 } else {
                     return Err("missing header entry for block".to_string());
                 }
             }
         };
-        batch_blocks.push((hash, height, received_block));
+        batch_blocks.push((hash, height, received_block, compact_pow));
     }
     received.clear();
 
@@ -12874,16 +12912,17 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
             .windows(2)
             .all(|pair| pair[1].2.prev_block == pair[0].0)
         && {
-            let (tail_hash, tail_height, _) = batch_blocks.last().expect("non-empty batch");
+            let (tail_hash, tail_height, _, _) = batch_blocks.last().expect("non-empty batch");
             chainstate
                 .is_checkpoint_ancestor(tail_hash, *tail_height, &params.consensus)
                 .unwrap_or(false)
         };
 
     let mut received_heights = HashMap::with_capacity(batch_blocks.len());
-    for (hash, height, received_block) in batch_blocks {
+    for (hash, height, received_block, compact_pow) in batch_blocks {
         let bytes = Arc::new(received_block.bytes);
         let job = VerifyJob {
+            compact_pow,
             hash,
             height,
             bytes,
@@ -12936,6 +12975,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                 true,
                 Some(verified_block.txids.as_slice()),
                 Some(&verified_block.preverified_fluxnode_sigs),
+                verified_block.checked_solution.as_ref(),
                 Some(connect_metrics),
                 Some(verified_block.bytes.as_slice()),
                 None,
@@ -13216,6 +13256,7 @@ fn connect_pending<S: KeyValueStore + IbdBatchControl>(
                     bytes: result.bytes,
                     txids: result.txids,
                     preverified_fluxnode_sigs: result.preverified_fluxnode_sigs,
+                    checked_solution: result.checked_solution,
                 };
                 if result.needs_shielded {
                     if shielded_ready.remove(&result.hash) {
@@ -17324,7 +17365,10 @@ mod tests {
         for network in [Network::Mainnet, Network::Testnet, Network::Regtest] {
             let params = chain_params(network);
             let block = build_genesis_block(&params).expect("genesis block");
-            assert_eq!(block.transactions[0].txid().unwrap(), fluxd_chainstate::state::GENESIS_COINBASE_TXID);
+            assert_eq!(
+                block.transactions[0].txid().unwrap(),
+                fluxd_chainstate::state::GENESIS_COINBASE_TXID
+            );
             pow_validation::validate_pow_header(&block.header, 0, &params.consensus)
                 .expect("genesis pow validation");
         }
@@ -17542,12 +17586,20 @@ mod tests {
         for mode in [NodeMode::Full, NodeMode::Lite] {
             let store = Store::memory();
             set_meta_u32(&store, DB_SCHEMA_VERSION_KEY, 2).unwrap();
-            store.put(fluxd_storage::Column::Utxo, b"key", b"old coin").unwrap();
+            store
+                .put(fluxd_storage::Column::Utxo, b"key", b"old coin")
+                .unwrap();
             assert_eq!(ensure_db_schema_version(&store, mode).unwrap(), 2);
             assert_eq!(meta_u32(&store, DB_SCHEMA_VERSION_KEY).unwrap(), Some(2));
             upgrade_db_schema(&store).unwrap();
             assert_eq!(ensure_db_schema_version(&store, mode).unwrap(), 3);
-            assert_eq!(store.get(fluxd_storage::Column::Utxo, b"key").unwrap().unwrap(), b"old coin");
+            assert_eq!(
+                store
+                    .get(fluxd_storage::Column::Utxo, b"key")
+                    .unwrap()
+                    .unwrap(),
+                b"old coin"
+            );
         }
     }
 
@@ -17981,14 +18033,15 @@ mod tests {
             };
             let blocks = files("data");
             let undo = files("undo");
-            // Force small undo flatfiles even where normal IBD can inline undo.
+            // Cover both default inline IBD undo and rollover of undo files.
+            let archive = dir.file_name().is_none_or(|name| name != "standard");
             let chain = Arc::new(ChainState::new_with_utxo_cache_capacity_and_options(
                 Arc::new(store),
                 blocks,
                 undo,
                 128,
                 ChainStateOptions {
-                    prune_undo: false,
+                    prune_undo: !archive,
                     ..ChainStateOptions::standard()
                 },
             ));
@@ -18033,6 +18086,11 @@ mod tests {
                 let params = chain_params(Network::Regtest);
                 ensure_genesis(&chain, &params, &ValidationFlags::default(), None, &lock).unwrap();
                 assert!(chain.store().ibd_dirty_bytes() > 0);
+                let hash = params.consensus.hash_genesis_block;
+                assert!(chain.header_entry(&hash).unwrap().is_some());
+                chain.utxo_stats().unwrap().unwrap();
+                chain.value_pools().unwrap().unwrap();
+                chain.sapling_root().unwrap();
                 // The fd remains writable but the directory barrier must fail.
                 let blocks = dir.path().join("blocks");
                 let moved = dir.path().join("moved");
@@ -18045,6 +18103,10 @@ mod tests {
                 }
                 drop(guard);
                 assert!(*shutdown.borrow(), "{exit}");
+                assert!(chain.header_entry(&hash).is_err());
+                assert!(chain.utxo_stats().is_err());
+                assert!(chain.value_pools().is_err());
+                assert!(chain.sapling_root().is_err());
                 fs::rename(moved, blocks).unwrap();
                 assert!(sync_on_shutdown(chain.as_ref(), &lock).is_err());
                 assert!(chain.store().sync().is_err());
@@ -18085,15 +18147,20 @@ mod tests {
                     std::env::temp_dir().canonicalize().unwrap()
                 );
                 let mode = fs::read_to_string("crash-point").unwrap();
-                assert!(matches!(mode.as_str(), "tip" | "ibd"));
-                let dir = Path::new("node");
+                assert!(matches!(mode.as_str(), "tip" | "ibd" | "standard"));
+                let dir = Path::new(if mode == "standard" {
+                    "standard"
+                } else {
+                    "node"
+                });
                 fs::create_dir(dir).unwrap();
                 let chain = reopen(dir);
                 ensure_genesis(&chain, &params, &ValidationFlags::default(), None, &lock).unwrap();
                 let mut guard = IbdBatchGuard::enter(&chain, &lock, true, 1).unwrap();
-                for height in 1..=12 {
+                let last = if mode == "standard" { 60 } else { 12 };
+                for height in 1..=last {
                     append(&chain, &params, height);
-                    if height == 6 {
+                    if height == last - 6 {
                         guard.maybe_flush_threshold().unwrap();
                     }
                 }
@@ -18110,7 +18177,7 @@ mod tests {
                 panic!("parent closed pipe without killing child");
             }
 
-            for (mode, expected) in [("ibd", 6), ("tip", 13)] {
+            for (mode, expected) in [("ibd", 6), ("tip", 13), ("standard", 54)] {
                 let scratch = tempfile::tempdir().unwrap();
                 fs::write(scratch.path().join("crash-point"), mode).unwrap();
                 let mut child = Command::new(std::env::current_exe().unwrap())
@@ -18136,7 +18203,11 @@ mod tests {
                 assert_eq!(child.wait().unwrap().signal(), Some(9));
                 assert!(ready.exists(), "regtest child timed out");
 
-                let dir = scratch.path().join("node");
+                let dir = scratch.path().join(if mode == "standard" {
+                    "standard"
+                } else {
+                    "node"
+                });
                 let chain = reopen(&dir);
                 let recovered = chain.recover_flatfiles_on_startup().unwrap();
                 if mode == "ibd" {
@@ -18150,7 +18221,9 @@ mod tests {
                     let loc = chain.block_location(&hash).unwrap().unwrap();
                     let block = Block::consensus_decode(&chain.read_block(loc).unwrap()).unwrap();
                     assert_eq!(block.header.hash(), hash);
-                    if height > 0 {
+                    if mode == "standard" && height < expected - 40 {
+                        assert!(!chain.has_block_undo(&hash).unwrap());
+                    } else if height > 0 {
                         assert!(chain
                             .read_block_undo(&hash, &block.header.prev_block)
                             .unwrap()
@@ -18372,7 +18445,10 @@ mod tests {
 
     #[test]
     fn simple_cli_subcommands_route_cleanly() {
-        assert_eq!(resolve_default_data_dir(), test_config_root().join(".fluxd-rust"));
+        assert_eq!(
+            resolve_default_data_dir(),
+            test_config_root().join(".fluxd-rust")
+        );
         let parse = |items: &[&str]| parse_args_from(items.iter().map(|s| s.to_string()), false);
 
         assert!(matches!(parse(&["--help"]), Ok(CliAction::PrintHelp)));
@@ -21420,8 +21496,12 @@ mod tests {
         commit_headers_batch(&chainstate, &params, &ready, 1, &metrics).expect("commit forged");
         // A claimed checkpoint on a network without a segment commitment
         // cannot authorize the transparent script shortcut, even for its prefix.
-        assert!(!chainstate.is_checkpoint_ancestor(&hash1, 1, &params.consensus).unwrap());
-        assert!(!chainstate.is_checkpoint_ancestor(&hash4, 4, &params.consensus).unwrap());
+        assert!(!chainstate
+            .is_checkpoint_ancestor(&hash1, 1, &params.consensus)
+            .unwrap());
+        assert!(!chainstate
+            .is_checkpoint_ancestor(&hash4, 4, &params.consensus)
+            .unwrap());
 
         let mut bb = WriteBatch::new();
         bb.put(

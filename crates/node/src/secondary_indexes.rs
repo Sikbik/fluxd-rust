@@ -167,6 +167,24 @@ pub(super) fn read_block<S: KeyValueStore>(
     Ok((location, block))
 }
 
+/// Index mutations are independent of block application and stay hidden
+/// until the coverage marker is synced at the end. Bound each batch by
+/// both height and operations to avoid one journal sync per block.
+/// Commit genesis separately, then every 256 heights.
+pub(super) fn flush_rebuild_batch<S: KeyValueStore>(
+    chain: &ChainState<S>,
+    batch: &mut WriteBatch,
+    height: i32,
+    last: i32,
+) -> Result<(), String> {
+    if (height == last || height % 256 == 0 || batch.len() >= 8192) && !batch.is_empty() {
+        chain
+            .commit_batch(std::mem::take(batch))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub(super) fn rebuild_timestamps<S: KeyValueStore>(
     chain: &ChainState<S>,
     write_lock: &Mutex<()>,
@@ -177,16 +195,16 @@ pub(super) fn rebuild_timestamps<S: KeyValueStore>(
     };
     let mut previous = [0; 32];
     let mut logical_time = None;
+    let mut batch = WriteBatch::new();
     for height in 0..=tip.height {
         let (_, block) = read_block(chain, height, &mut previous)?;
-        let mut batch = WriteBatch::new();
         logical_time = Some(put_timestamp(
             &mut batch,
             &previous,
             block.header.time,
             logical_time,
         ));
-        chain.commit_batch(batch).map_err(|e| e.to_string())?;
+        flush_rebuild_batch(chain, &mut batch, height, tip.height)?;
     }
     chain
         .publish_rebuilt_index(SecondaryIndex::Timestamp, &tip)

@@ -206,7 +206,7 @@ mod tests {
                 .with_durability(Arc::clone(db.durability()));
             *store.fail_sync.lock().unwrap() = Some(SyncFault::Directory);
             if ibd {
-                db.enable_buffering();
+                db.enable_buffering().unwrap();
                 for _ in 0..20 {
                     let loc = store.append(b"buffered").unwrap();
                     db.put(Column::Meta, b"last", &loc.encode()).unwrap();

@@ -30,17 +30,21 @@ impl<S: KeyValueStore> ChainState<S> {
             return None;
         }
         let guard = consensus_lock(cache);
-        (self.generation() == generation).then_some(guard)
+        (self.generation() == generation && self.store.check_health().is_ok()).then_some(guard)
     }
 
     /// For derived structures that cannot fall back to a single point lookup.
     /// Never wait with a cache guard held.
-    pub(super) fn published_cache<'a, T>(&self, cache: &'a Mutex<T>) -> (u64, MutexGuard<'a, T>) {
+    pub(super) fn published_cache<'a, T>(
+        &self,
+        cache: &'a Mutex<T>,
+    ) -> Result<(u64, MutexGuard<'a, T>), ChainStateError> {
         loop {
             let guard = consensus_lock(cache);
             let generation = self.generation();
             if generation & 1 == 0 {
-                return (generation, guard);
+                self.store.check_health()?;
+                return Ok((generation, guard));
             }
             drop(guard);
             drop(consensus_lock(&self.commit_lock));

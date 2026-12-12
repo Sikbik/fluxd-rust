@@ -3347,7 +3347,7 @@ mod tests {
 
         // Enable IBD write-back overlay + buffered flatfiles on primary, then connect block 3 on
         // top of the snapshot so primary has buffered flatfile bytes + dirty overlay DB writes.
-        overlay.enable_buffering();
+        overlay.enable_buffering().unwrap();
         dst.set_flatfile_sync_on_append(false);
 
         let hash2 = blocks[2].header.hash();

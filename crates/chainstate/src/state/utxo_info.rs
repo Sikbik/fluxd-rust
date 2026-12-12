@@ -103,20 +103,7 @@ impl<S: KeyValueStore> ChainState<S> {
         let value_pools = match snapshot.get(Column::Meta, VALUE_POOLS_KEY)? {
             Some(bytes) => ValuePools::decode(&bytes)
                 .map_err(|_| ChainStateError::CorruptIndex("invalid value pools"))?,
-            None => self.replay_value_pools(tip.map(|(height, _)| height), |height| {
-                // Legacy databases may lack pool metadata. Select block
-                // locations from the snapshot even on this fallback path.
-                let hash = snapshot
-                    .get(Column::HeightIndex, &crate::index::height_key(height))?
-                    .filter(|h| h.len() == 32)
-                    .ok_or(ChainStateError::CorruptIndex("missing height index entry"))?;
-                Ok(snapshot
-                    .get(Column::BlockIndex, &hash)?
-                    .and_then(|bytes| BlockIndexEntry::decode(&bytes))
-                    .filter(|entry| entry.status & STATUS_HAVE_DATA != 0)
-                    .ok_or(ChainStateError::CorruptIndex("missing block index entry"))?
-                    .block)
-            })?,
+            None => self.pools_from_snapshot(snapshot.as_ref(), tip)?,
         };
         let mut commitment = Sha256::new();
         commitment.update(b"FLUXD-UTXO-COMMIT-V1");
@@ -243,12 +230,28 @@ impl<S: KeyValueStore> ChainState<S> {
     }
 
     pub(super) fn compute_value_pools(&self) -> Result<ValuePools, ChainStateError> {
-        self.replay_value_pools(self.best_block()?.map(|tip| tip.height), |height| {
-            let hash = self
-                .height_hash(height)?
+        let snapshot = self.store.snapshot();
+        self.pools_from_snapshot(snapshot.as_ref(), snapshot_tip(snapshot.as_ref())?)
+    }
+
+    fn pools_from_snapshot(
+        &self,
+        snapshot: &dyn ReadSnapshot,
+        tip: Option<(i32, Hash256)>,
+    ) -> Result<ValuePools, ChainStateError> {
+        self.replay_value_pools(tip.map(|(height, _)| height), |height| {
+            // Legacy databases may lack pool metadata. Select block
+            // locations from the snapshot even on this fallback path.
+            let hash = snapshot
+                .get(Column::HeightIndex, &crate::index::height_key(height))?
+                .filter(|h| h.len() == 32)
                 .ok_or(ChainStateError::CorruptIndex("missing height index entry"))?;
-            self.block_location(&hash)?
-                .ok_or(ChainStateError::CorruptIndex("missing block index entry"))
+            Ok(snapshot
+                .get(Column::BlockIndex, &hash)?
+                .and_then(|bytes| BlockIndexEntry::decode(&bytes))
+                .filter(|entry| entry.status & STATUS_HAVE_DATA != 0)
+                .ok_or(ChainStateError::CorruptIndex("missing block index entry"))?
+                .block)
         })
     }
 

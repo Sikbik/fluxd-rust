@@ -117,7 +117,7 @@ impl OverlayState {
         }
     }
 
-    fn build_flush_batch(&self) -> WriteBatch {
+    fn build_flush_batch(&self, base: &impl KeyValueStore) -> Result<WriteBatch, StoreError> {
         let mut batch = WriteBatch::new();
         batch.reserve(self.dirty_ops);
         for column in Column::ALL {
@@ -125,11 +125,16 @@ impl OverlayState {
             for (key, value) in map {
                 match value {
                     Some(bytes) => batch.put(column, key.as_slice(), bytes.as_slice()),
+                    // Short-lived IBD undo often expires before its first
+                    // flush. A reconnect can overwrite an older row, so only
+                    // omit the delete after checking the stable base.
+                    None if column == Column::BlockUndo
+                        && base.get(column, key.as_slice())?.is_none() => {}
                     None => batch.delete(column, key.as_slice()),
                 }
             }
         }
-        batch
+        Ok(batch)
     }
 
     fn clear_after_flush(&mut self, flushed_ops: u64) -> OverlayFlushStats {
@@ -298,8 +303,13 @@ impl<S> WriteOverlayStore<S> {
     }
 
     /// Enables write-back buffering into the in-memory overlay.
-    pub fn enable_buffering(&self) {
-        self.buffering.store(true, Ordering::Release);
+    pub fn enable_buffering(&self) -> Result<(), StoreError> {
+        let _state = self.write_state()?;
+        self.durability.check()?;
+        if self.buffering.swap(true, Ordering::AcqRel) {
+            return Err(StoreError::Backend("overlapping write-back batches".into()));
+        }
+        Ok(())
     }
 
     /// Leave write-back mode only after a successful, ordered sync. A racing
@@ -332,7 +342,9 @@ impl<S: KeyValueStore> WriteOverlayStore<S> {
             self.has_dirty.store(false, Ordering::Release);
             return Ok(OverlayFlushStats::default());
         }
-        let batch = state.build_flush_batch();
+        let batch = state
+            .build_flush_batch(&self.inner)
+            .inspect_err(|e| self.durability.fail(e))?;
         let flushed_ops = batch.len() as u64;
         // Keep the write lock across the barrier and commit. No later references
         // can enter this batch after the files they depend on were synced.
@@ -428,6 +440,11 @@ impl ReadSnapshot for OverlaySnapshot {
 }
 
 impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
+    #[inline]
+    fn check_health(&self) -> Result<(), StoreError> {
+        self.durability.check()
+    }
+
     fn get(&self, column: Column, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.durability.check()?;
         if !self.has_dirty.load(Ordering::Acquire) {
@@ -441,12 +458,8 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
     }
 
     fn put(&self, column: Column, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
-        if !self.buffering.load(Ordering::Acquire) && !self.has_dirty.load(Ordering::Acquire) {
-            return self
-                .durability
-                .publish(|| self.inner.put(column, key, value));
-        }
         let mut state = self.write_state()?;
+        self.durability.check()?;
         if !self.buffering.load(Ordering::Acquire) && state.dirty_ops == 0 {
             return self
                 .durability
@@ -462,10 +475,8 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
     }
 
     fn delete(&self, column: Column, key: &[u8]) -> Result<(), StoreError> {
-        if !self.buffering.load(Ordering::Acquire) && !self.has_dirty.load(Ordering::Acquire) {
-            return self.durability.publish(|| self.inner.delete(column, key));
-        }
         let mut state = self.write_state()?;
+        self.durability.check()?;
         if !self.buffering.load(Ordering::Acquire) && state.dirty_ops == 0 {
             return self.durability.publish(|| self.inner.delete(column, key));
         }
@@ -560,8 +571,11 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
     }
 
     fn sync(&self) -> Result<(), StoreError> {
-        self.flush()?;
+        let flushed = self.flush()?;
         self.durability.check()?;
+        if flushed.flushed_ops > 0 && self.inner.batch_is_durable() {
+            return Ok(());
+        }
         self.inner
             .sync()
             .inspect_err(|err| self.durability.fail(err))
@@ -571,10 +585,8 @@ impl<S: KeyValueStore> KeyValueStore for WriteOverlayStore<S> {
         if batch.is_empty() {
             return self.durability.check();
         }
-        if !self.buffering.load(Ordering::Acquire) && !self.has_dirty.load(Ordering::Acquire) {
-            return self.durability.publish(|| self.inner.write_batch(batch));
-        }
         let mut state = self.write_state()?;
+        self.durability.check()?;
         if !self.buffering.load(Ordering::Acquire) && state.dirty_ops == 0 {
             return self.durability.publish(|| self.inner.write_batch(batch));
         }
@@ -657,7 +669,7 @@ mod tests {
                 writes: AtomicUsize::new(0),
                 syncs: AtomicUsize::new(0),
             });
-            store.enable_buffering();
+            store.enable_buffering().unwrap();
             store.put(Column::Meta, b"tip", b"accepted").unwrap();
             assert!(store.sync().is_err());
             assert!(store.sync().is_err());
@@ -701,7 +713,7 @@ mod tests {
             if mode == "tip" {
                 assert!(store.write_batch(&batch).is_err());
             } else {
-                store.enable_buffering();
+                store.enable_buffering().unwrap();
                 store.write_batch(&batch).unwrap();
                 assert_eq!(calls.load(Ordering::Relaxed), 0);
                 match mode {
@@ -731,7 +743,7 @@ mod tests {
     #[test]
     fn writes_racing_deactivation_cannot_trigger_a_second_flush() {
         let store = WriteOverlayStore::new(MemoryStore::new());
-        store.enable_buffering();
+        store.enable_buffering().unwrap();
         store.put(Column::Meta, b"tip", b"durable").unwrap();
         store.sync().unwrap();
         store.put(Column::Meta, b"tip", b"late").unwrap();
@@ -743,6 +755,33 @@ mod tests {
             store.inner().get(Column::Meta, b"tip").unwrap(),
             Some(b"durable".to_vec())
         );
+    }
+
+    #[test]
+    fn expired_inline_undo_never_creates_a_tombstone_but_reconnect_deletes_existing_data() {
+        let overlay = WriteOverlayStore::new(MemoryStore::new());
+        overlay
+            .put(Column::BlockUndo, &[1; 32], b"previous")
+            .unwrap();
+        overlay.enable_buffering().unwrap();
+        assert!(overlay.enable_buffering().is_err());
+        for i in 0..64u8 {
+            overlay
+                .put(Column::BlockUndo, &[i; 32], b"transient")
+                .unwrap();
+            overlay.delete(Column::BlockUndo, &[i; 32]).unwrap();
+        }
+        let result = overlay.flush().unwrap();
+        assert_eq!(result.absorbed_ops, 128);
+        assert_eq!(result.flushed_ops, 1);
+        assert!(overlay
+            .inner()
+            .scan_prefix(Column::BlockUndo, &[])
+            .unwrap()
+            .is_empty());
+        overlay.disable_if_clean().unwrap();
+        overlay.durability().fail("injected");
+        assert!(overlay.enable_buffering().is_err());
     }
 
     #[test]
@@ -769,7 +808,7 @@ mod tests {
         base.put(Column::Utxo, b"b:0", b"base-b0").unwrap();
 
         let overlay = WriteOverlayStore::new(base);
-        overlay.enable_buffering();
+        overlay.enable_buffering().unwrap();
 
         let mut batch1 = WriteBatch::new();
         batch1.put(Column::Utxo, b"a:1".as_slice(), b"ov-a1".as_slice());
@@ -846,7 +885,7 @@ mod tests {
         base.put(Column::Utxo, b"p:2", b"v2").unwrap();
 
         let overlay = WriteOverlayStore::new(base);
-        overlay.enable_buffering();
+        overlay.enable_buffering().unwrap();
         overlay.delete(Column::Utxo, b"p:1").unwrap();
         assert!(overlay.has_prefix(Column::Utxo, b"p:").unwrap());
 
