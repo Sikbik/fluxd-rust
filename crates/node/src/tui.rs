@@ -27115,6 +27115,11 @@ mod tests {
         assert_eq!(h.state.wallet_import_watch_form.label, "cold storage fund");
         h.key(KeyCode::Esc);
 
+        // The recovery and sweep forms are only available for old deposits.
+        tui_pq_open_recover_modal(&mut h.state);
+        assert!(h.state.wallet_modal.is_none());
+        load_legacy_fixture(&mut h, true);
+
         // Vault sweep destination.
         h.state.wallet_modal = Some(WalletModal::PqSweep);
         h.state.pq_sweep_form = PqSweepForm {
@@ -27128,7 +27133,8 @@ mod tests {
         h.key(KeyCode::Esc);
 
         // Seed recovery: a phrase pasted across lines keeps its word boundaries.
-        tui_pq_open_recover_modal(&mut h.state);
+        h.key(KeyCode::Char('R'));
+        assert_eq!(h.state.wallet_modal, Some(WalletModal::PqRecover));
         h.paste("abandon ability\r\nable   about\n");
         assert_eq!(
             h.state.pq_recover_seed_input.as_str(),
