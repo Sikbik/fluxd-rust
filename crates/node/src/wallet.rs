@@ -3770,6 +3770,16 @@ impl Wallet {
         Ok(())
     }
 
+    // Account 0 may already have issued addresses as a watch-only import.
+    // ZIP-32 counters are numeric, with little-endian storage.
+    fn sapling_viewed_until(&self, extfvk: &[u8; 169]) -> Option<DiversifierIndex> {
+        self.sapling_viewing_keys
+            .iter()
+            .filter(|entry| &entry.extfvk == extfvk)
+            .map(|entry| DiversifierIndex::from(entry.next_diversifier_index))
+            .max()
+    }
+
     pub fn generate_new_sapling_address_bytes(&mut self) -> Result<[u8; 43], WalletError> {
         self.lock_if_expired();
         if self.integrity_alert.is_some() {
@@ -3777,7 +3787,7 @@ impl Wallet {
                 "refusing to generate Sapling addresses while wallet integrity alert is active",
             ));
         }
-        let mut inserted_at_zero = false;
+        let mut pending = None;
         let mut target_idx = 0usize;
         if let Some(hd_seed) = self.hd_seed.as_ref() {
             // Ensure HD Sapling account 0 (`m/32'/19167'/0'`) is always derived and used as the
@@ -3789,16 +3799,11 @@ impl Wallet {
             if let Some(pos) = self.sapling_keys.iter().position(|e| e.extfvk == extfvk) {
                 target_idx = pos;
             } else {
-                self.sapling_keys.insert(
-                    0,
-                    SaplingKeyEntry {
-                        extfvk,
-                        extsk: Some(*extsk_bytes),
-                        next_diversifier_index: [0u8; 11],
-                    },
-                );
-                inserted_at_zero = true;
-                target_idx = 0;
+                pending = Some(SaplingKeyEntry {
+                    extfvk,
+                    extsk: Some(*extsk_bytes),
+                    next_diversifier_index: [0u8; 11],
+                });
             }
         } else if self.sapling_keys.is_empty() {
             self.require_unlocked()?;
@@ -3809,30 +3814,29 @@ impl Wallet {
             ))?;
             let extsk_bytes = Zeroizing::new(extsk.to_bytes());
             let extfvk = sapling_extfvk_from_extsk(&extsk_bytes)?;
-            self.sapling_keys.insert(
-                0,
-                SaplingKeyEntry {
-                    extfvk,
-                    extsk: Some(*extsk_bytes),
-                    next_diversifier_index: [0u8; 11],
-                },
-            );
-            inserted_at_zero = true;
-            target_idx = 0;
+            pending = Some(SaplingKeyEntry {
+                extfvk,
+                extsk: Some(*extsk_bytes),
+                next_diversifier_index: [0u8; 11],
+            });
         }
 
-        let entry = self
-            .sapling_keys
-            .get_mut(target_idx)
+        // Resolve the next valid address before changing either key list. An
+        // exhausted diversifier range must leave the watch-only entry intact.
+        let entry = pending
+            .as_ref()
+            .or_else(|| self.sapling_keys.get(target_idx))
             .ok_or(WalletError::InvalidData("sapling key state missing"))?;
-        let prev_entry = entry.clone();
+        let key = entry.extfvk;
+        let viewed_until = self.sapling_viewed_until(&key);
 
         let extfvk =
             sapling_crypto::zip32::ExtendedFullViewingKey::read(entry.extfvk.as_slice())
                 .map_err(|_| WalletError::InvalidData("invalid sapling viewing key encoding"))?;
         let dfvk = extfvk.to_diversifiable_full_viewing_key();
 
-        let start_index = DiversifierIndex::from(entry.next_diversifier_index);
+        let start_index = DiversifierIndex::from(entry.next_diversifier_index)
+            .max(viewed_until.unwrap_or_default());
         let (found_index, address) =
             dfvk.find_address(start_index)
                 .ok_or(WalletError::InvalidData(
@@ -3843,13 +3847,25 @@ impl Wallet {
         next_index
             .increment()
             .map_err(|_| WalletError::InvalidData("sapling diversifier index overflow"))?;
-        entry.next_diversifier_index = *next_index.as_bytes();
+        let prev_index = entry.next_diversifier_index;
+        let prev_viewing = viewed_until.map(|_| self.sapling_viewing_keys.clone());
+        if prev_viewing.is_some() {
+            self.sapling_viewing_keys.retain(|v| v.extfvk != key);
+        }
+        let inserted_at_zero = pending.is_some();
+        if let Some(new_key) = pending {
+            self.sapling_keys.insert(0, new_key);
+        }
+        self.sapling_keys[target_idx].next_diversifier_index = *next_index.as_bytes();
 
         if let Err(err) = self.save() {
             if inserted_at_zero {
                 self.sapling_keys.remove(0);
-            } else if let Some(slot) = self.sapling_keys.get_mut(target_idx) {
-                *slot = prev_entry;
+            } else {
+                self.sapling_keys[target_idx].next_diversifier_index = prev_index;
+            }
+            if let Some(viewing) = prev_viewing {
+                self.sapling_viewing_keys = viewing;
             }
             return Err(err);
         }
@@ -4032,14 +4048,7 @@ impl Wallet {
             .map_err(|_| WalletError::InvalidData("invalid sapling spending key encoding"))?;
         let extfvk = sapling_extfvk_from_extsk(&secret)?;
 
-        // A watch-only wallet can already have issued several addresses.
-        // Compare the numeric ZIP-32 indexes, not their little-endian bytes.
-        let viewed_until = self
-            .sapling_viewing_keys
-            .iter()
-            .filter(|entry| entry.extfvk == extfvk)
-            .map(|entry| DiversifierIndex::from(entry.next_diversifier_index))
-            .max();
+        let viewed_until = self.sapling_viewed_until(&extfvk);
         if let Some(existing_idx) = self.sapling_keys.iter().position(|e| e.extfvk == extfvk) {
             let entry = &mut self.sapling_keys[existing_idx];
             let recovered = entry.extsk.is_none();
@@ -4069,6 +4078,14 @@ impl Wallet {
             return Ok(recovered);
         }
 
+        let extfvk_parsed = sapling_crypto::zip32::ExtendedFullViewingKey::read(extfvk.as_slice())
+            .map_err(|_| WalletError::InvalidData("invalid sapling viewing key encoding"))?;
+        let (default_index, _) = extfvk_parsed.default_address();
+        let mut next_index = default_index;
+        next_index
+            .increment()
+            .map_err(|_| WalletError::InvalidData("sapling diversifier index overflow"))?;
+
         let prev_sapling_keys = self.sapling_keys.clone();
         let prev_viewing = self.sapling_viewing_keys.clone();
         // Materialize HD Sapling account 0 (`m/32'/19167'/0'`) at index 0 before appending the
@@ -4082,29 +4099,26 @@ impl Wallet {
             let hd_extfvk = sapling_extfvk_from_extsk(&hd_extsk)?;
             if hd_extfvk == extfvk {
                 import_is_hd_account_zero = true;
-            } else if let Some(pos) = self.sapling_keys.iter().position(|e| e.extfvk == hd_extfvk) {
-                if pos != 0 {
-                    let entry = self.sapling_keys.remove(pos);
-                    self.sapling_keys.insert(0, entry);
-                }
             } else {
-                self.sapling_keys.insert(
-                    0,
+                let mut account = if let Some(pos) =
+                    self.sapling_keys.iter().position(|e| e.extfvk == hd_extfvk)
+                {
+                    self.sapling_keys.remove(pos)
+                } else {
                     SaplingKeyEntry {
                         extfvk: hd_extfvk,
                         extsk: Some(*hd_extsk),
                         next_diversifier_index: [0u8; 11],
-                    },
-                );
+                    }
+                };
+                if let Some(stop) = self.sapling_viewed_until(&hd_extfvk) {
+                    let issued = DiversifierIndex::from(account.next_diversifier_index);
+                    account.next_diversifier_index = *issued.max(stop).as_bytes();
+                    self.sapling_viewing_keys.retain(|v| v.extfvk != hd_extfvk);
+                }
+                self.sapling_keys.insert(0, account);
             }
         }
-        let extfvk_parsed = sapling_crypto::zip32::ExtendedFullViewingKey::read(extfvk.as_slice())
-            .map_err(|_| WalletError::InvalidData("invalid sapling viewing key encoding"))?;
-        let (default_index, _) = extfvk_parsed.default_address();
-        let mut next_index = default_index;
-        next_index
-            .increment()
-            .map_err(|_| WalletError::InvalidData("sapling diversifier index overflow"))?;
         let new_entry = SaplingKeyEntry {
             extfvk,
             extsk: Some(*secret),

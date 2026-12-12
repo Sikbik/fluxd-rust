@@ -193,3 +193,90 @@ fn sapling_import_preserves_issued_diversifiers_across_reload() {
         assert!(!issued.contains(&next));
     }
 }
+
+#[test]
+fn sapling_hd_materialization_promotes_watched_account_before_issuing() {
+    for import_unrelated in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Wallet::load_or_create(dir.path(), Network::Regtest).unwrap();
+        let mut wallet = open();
+        let seed = wallet.hd_seed.as_ref().unwrap();
+        let view = sapling_extfvk_from_extsk(&seed.derive_sapling_extsk(0).unwrap()).unwrap();
+        let other = seed.derive_sapling_extsk(1).unwrap();
+        let separate = sapling_extfvk_from_extsk(&seed.derive_sapling_extsk(2).unwrap()).unwrap();
+        let dfvk = sapling_crypto::zip32::ExtendedFullViewingKey::read(view.as_slice())
+            .unwrap()
+            .to_diversifiable_full_viewing_key();
+        let stop = DiversifierIndex::from(256u32);
+        let expected = dfvk.find_address(stop).unwrap().1.to_bytes();
+        assert!(wallet.import_sapling_extfvk(view).unwrap());
+        wallet.sapling_viewing_keys[0].next_diversifier_index = *stop.as_bytes();
+        let issued = wallet.sapling_viewing_addresses_bytes().unwrap();
+        assert!(wallet.import_sapling_extfvk(separate).unwrap());
+        drop(wallet);
+        let mut wallet = open();
+        let original = wallet.path.clone();
+        wallet.path = original.join("not-a-directory");
+        if import_unrelated {
+            assert!(wallet.import_sapling_extsk(*other).is_err());
+        } else {
+            assert!(wallet.generate_new_sapling_address_bytes().is_err());
+        }
+        assert!(wallet.sapling_keys.is_empty());
+        assert_eq!(wallet.sapling_viewing_keys.len(), 2);
+        assert_eq!(
+            wallet.sapling_viewing_keys[0].next_diversifier_index,
+            *stop.as_bytes()
+        );
+        wallet.path = original;
+        if import_unrelated {
+            assert!(wallet.import_sapling_extsk(*other).unwrap());
+            drop(wallet);
+            wallet = open();
+            assert_eq!(
+                wallet.sapling_keys[0].next_diversifier_index,
+                *stop.as_bytes()
+            );
+        }
+        let next = wallet.generate_new_sapling_address_bytes().unwrap();
+        assert_eq!(next, expected);
+        assert!(!issued.contains(&next));
+        drop(wallet);
+        let mut wallet = open();
+        assert_eq!(wallet.sapling_viewing_keys.len(), 1);
+        assert_eq!(wallet.sapling_viewing_keys[0].extfvk, separate);
+        assert_eq!(wallet.sapling_keys[0].extfvk, view);
+        assert!(wallet
+            .sapling_addresses_bytes()
+            .unwrap()
+            .starts_with(&issued));
+        let following = wallet.generate_new_sapling_address_bytes().unwrap();
+        assert_ne!(following, next);
+        assert!(!issued.contains(&following));
+    }
+}
+
+#[test]
+fn exhausted_sapling_watch_range_leaves_account_lists_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wallet = Wallet::load_or_create(dir.path(), Network::Regtest).unwrap();
+    let secret = wallet
+        .hd_seed
+        .as_ref()
+        .unwrap()
+        .derive_sapling_extsk(0)
+        .unwrap();
+    let view = sapling_extfvk_from_extsk(&secret).unwrap();
+    assert!(wallet.import_sapling_extfvk(view).unwrap());
+    wallet.sapling_viewing_keys[0].next_diversifier_index = [0xff; 11];
+    let revision = wallet.revision;
+    assert!(wallet.generate_new_sapling_address_bytes().is_err());
+    assert_eq!(wallet.revision, revision);
+    assert!(wallet.sapling_keys.is_empty());
+    assert_eq!(wallet.sapling_viewing_keys.len(), 1);
+    assert_eq!(wallet.sapling_viewing_keys[0].extfvk, view);
+    assert_eq!(
+        wallet.sapling_viewing_keys[0].next_diversifier_index,
+        [0xff; 11]
+    );
+}
