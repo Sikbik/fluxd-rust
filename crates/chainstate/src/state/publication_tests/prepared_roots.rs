@@ -157,7 +157,10 @@ fn shielded_proposal_does_not_publish_either_tree() {
         .validate_block_proposal(candidate.block, 1, &params, &flags, Some(&candidate.bytes))
         .unwrap();
     assert_eq!(state.shielded_cache_snapshot().unwrap(), before);
-    assert_eq!(state.store().scan_prefix(Column::Meta, &[]).unwrap(), stored);
+    assert_eq!(
+        state.store().scan_prefix(Column::Meta, &[]).unwrap(),
+        stored
+    );
     assert_eq!(
         sprout_tree_to_bytes(&state.shielded_cache_sprout_tree().unwrap()).unwrap(),
         before.1
