@@ -593,6 +593,47 @@ mod tests {
     use fluxd_primitives::transaction::{TxIn, TxOut, SAPLING_VERSION_GROUP_ID};
     use secp256k1::Secp256k1;
 
+    #[test]
+    fn single_and_multisig_derivation_match_fixed_addresses_and_scripts() {
+        // Public seed 00..1f, big-endian index. Expected commitments and
+        // addresses were calculated separately with Python hmac, hashlib
+        // and OpenSSL compressed secp256k1 public keys.
+        let seed: [u8; 32] = std::array::from_fn(|i| i as u8);
+        for (index, address, script_hash, multi_address, multi_hash) in [
+            (
+                0x00000000,
+                "t3S7NBMGrqN8NosQXfaZLUJ17zf4FMN9uh6",
+                "e0c4893899f1f1439f5220a75d3dd4fff06a881770efeba3ef8864d78e4d5894",
+                "t3ceSmwjBE2cpYgWL1PNu8SUh6CG6g4y6dj",
+                "866215e57d3c6e4fea4350a23e02aae730330493614348ac9db25052b5d6751e",
+            ),
+            (
+                0x01020304,
+                "t3g2ytVxrKvyub9Xt2U6XF4883pgk9TRSRT",
+                "3f67996bbee91b0550ffb09bf1b7b3a6c7106e563d643a0fcfb0e50d92cfcc6a",
+                "t3Rw8966eVhMmGFLqBnv9jxq8bNeKuvFu7U",
+                "2bf4656ba195389377acb646cee7e994567e54dbaf350c729804e0d07079d588",
+            ),
+        ] {
+            let (single, _) = derive_pq_single_vault(&seed, index, Network::Mainnet).unwrap();
+            assert_eq!(single.address, address);
+            assert_eq!(
+                fluxd_primitives::hash::hex_encode(&sha256(&single.redeem_script)),
+                script_hash
+            );
+            assert_eq!(sha256(&single.preimage), single.commit_hash);
+            let (multi, _) = derive_pq_multisig_vault(&seed, index, Network::Mainnet).unwrap();
+            assert_eq!(multi.address, multi_address);
+            assert_eq!(
+                fluxd_primitives::hash::hex_encode(&sha256(&multi.redeem_script)),
+                multi_hash
+            );
+            for (opening, commit) in multi.preimages_sorted.iter().zip(&multi.commits_sorted) {
+                assert_eq!(&sha256(opening), commit);
+            }
+        }
+    }
+
     fn sample_sapling_spend_tx(dest_script: Vec<u8>, value: i64) -> Transaction {
         Transaction {
             f_overwintered: true,
