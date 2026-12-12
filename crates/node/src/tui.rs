@@ -7,6 +7,7 @@ mod managed_nodes;
 mod navigation;
 mod overview;
 mod telemetry;
+mod vault_refresh;
 mod wallet_home;
 mod wallet_refresh;
 
@@ -3773,7 +3774,7 @@ fn submit_wallet_send(state: &mut TuiState, wallet_ops: Option<&InProcessWalletO
 
     let selected_inputs = if state.wallet_selected_inputs.is_empty() {
         None
-    } else if state.wallet_transparent.is_none() {
+    } else if state.wallet_transparent.is_none() || state.wallet_balances_stale {
         state.wallet_status =
             Some("Wait for the selected inputs to be checked before sending.".into());
         return;
@@ -9210,6 +9211,7 @@ struct TuiState {
     wallet_recent_txs: Vec<WalletTxRow>,
     wallet_pending_ops: Vec<crate::rpc::AsyncOpSnapshot>,
     wallet_detail_error: Option<String>,
+    wallet_balances_stale: bool,
     wallet_addresses: Vec<WalletAddressRow>,
     wallet_selected_address: usize,
     wallet_tx_selected: usize,
@@ -9403,6 +9405,7 @@ impl TuiState {
             wallet_recent_txs: Vec::new(),
             wallet_pending_ops: Vec::new(),
             wallet_detail_error: None,
+            wallet_balances_stale: false,
             wallet_addresses: Vec::new(),
             wallet_selected_address: 0,
             wallet_tx_selected: 0,
@@ -11523,6 +11526,9 @@ pub fn run_tui(
     init_rx: Receiver<TuiInit>,
 ) -> Result<(), String> {
     set_color_mode(color_mode_from_env());
+    // Restore terminal input and the main screen before joining any final reads.
+    let mut wallet_refresh = wallet_refresh::WalletRefresh::default();
+    let mut vault_refresh = vault_refresh::VaultRefresh::default();
     let _guard = TerminalGuard::enter()?;
     let term_backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(term_backend).map_err(|err| err.to_string())?;
@@ -11542,7 +11548,6 @@ pub fn run_tui(
     set_mouse_capture(state.mouse_capture)?;
     let mut next_sample = Instant::now();
     let mut next_wallet_refresh = Instant::now();
-    let mut wallet_refresh = wallet_refresh::WalletRefresh::default();
     let mut next_tier_refresh = Instant::now();
     let mut next_splash_frame = Instant::now();
     let mut graphics = graphics::Renderer::detect();
@@ -11560,6 +11565,7 @@ pub fn run_tui(
             match init_rx.try_recv() {
                 Ok(init) => {
                     runtime = Some(init);
+                    state.wallet_detail_error = None;
                     state.wallet_force_refresh = state.screen == Screen::Wallet;
                     state.startup_status = Some("Loading shielded params...".to_string());
                     needs_redraw = true;
@@ -11783,6 +11789,7 @@ pub fn run_tui(
 
         if let Some(runtime) = runtime.as_ref() {
             needs_redraw |= wallet_refresh.poll(&mut state, &runtime.chainstate, &runtime.wallet);
+            needs_redraw |= vault_refresh.poll(&mut state);
         }
         if matches!(state.screen, Screen::Wallet)
             && (state.wallet_force_refresh || now >= next_wallet_refresh)
@@ -11827,43 +11834,8 @@ pub fn run_tui(
                 .as_ref()
                 .map(|snap| snap.best_block_height);
             if let Some(runtime) = runtime.as_ref() {
-                if state.wallet_mode == WalletMode::PqVault && state.pq_timelock_open {
-                    state.pq_timelock_snapshot = crate::tui_features::load_timelock_snapshot(
-                        runtime.chainstate.as_ref(),
-                        runtime.mempool.as_ref(),
-                        runtime.wallet.as_ref(),
-                        tip_height.unwrap_or(0),
-                        unix_seconds(),
-                    );
-                    state.pq_timelock_selected = state
-                        .pq_timelock_selected
-                        .min(state.pq_timelock_snapshot.rows.len().saturating_sub(1));
-                } else if let Err(err) = crate::rpc::reconcile_pq_timelock_pending_spends(
-                    runtime.chainstate.as_ref(),
-                    runtime.mempool.as_ref(),
-                    runtime.wallet.as_ref(),
-                    state.network,
-                ) {
-                    state.pq_timelock_snapshot = crate::tui_features::TimelockSnapshot {
-                        error: Some(err),
-                        ..Default::default()
-                    };
-                }
-                match crate::rpc::reconcile_pq_vault_pending_spends(
-                    runtime.chainstate.as_ref(),
-                    runtime.mempool.as_ref(),
-                    runtime.wallet.as_ref(),
-                    state.network,
-                ) {
-                    Ok(true) => state.reload_ssp_vault(),
-                    Ok(false) => {}
-                    Err(err) => {
-                        state.pq_vault = None;
-                        state.wallet_status = Some(format!("Vault verification failed. {err}"));
-                    }
-                }
-                state.recheck_vault_qr();
                 wallet_refresh.start(&mut state, runtime);
+                vault_refresh.refresh(&mut state, runtime, tip_height.unwrap_or(0));
                 if state.wallet_mode == WalletMode::SspMultisig {
                     state.ssp_balance_zat = state.ssp_vault.as_ref().and_then(|v| {
                         if v.is_paired_flux() {

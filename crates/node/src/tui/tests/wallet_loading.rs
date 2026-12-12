@@ -159,9 +159,141 @@ fn equal_height_reorg_cannot_publish_old_coins_or_write_history() {
     }
     set_tip(&rt, [3; 32]);
     finish(&mut worker, &mut h, &rt);
-    assert!(h.state.wallet_force_refresh);
+    // A moving tip must not drive a tight rescan loop during sync.
+    assert!(!h.state.wallet_force_refresh);
     assert!(h.state.wallet_utxos.is_empty());
     assert_eq!(rt.wallet.lock().unwrap().tx_count(), 0);
+}
+
+#[test]
+fn basic_mode_reselects_funded_watch_rows_and_keeps_them_on_label_updates() {
+    let (mut h, rt, _) = fixture();
+    h.state.advanced = false;
+    let script = [vec![0x76, 0xa9, 0x14], vec![42; 20], vec![0x88, 0xac]].concat();
+    let watch = script_pubkey_to_address(&script, Network::Mainnet).unwrap();
+    fund(&rt, &watch);
+    rt.wallet
+        .lock()
+        .unwrap()
+        .import_watch_script_pubkey(script.clone())
+        .unwrap();
+    h.state.wallet_select_after_refresh = Some(watch.clone());
+    let mut worker = WalletRefresh::default();
+    worker.start(&mut h.state, &rt);
+    finish(&mut worker, &mut h, &rt);
+    assert_eq!(
+        h.state.wallet_addresses[h.state.wallet_selected_address].address,
+        watch
+    );
+    rt.wallet
+        .lock()
+        .unwrap()
+        .set_label_for_script_pubkey(script, "Watch".into())
+        .unwrap();
+    worker.start(&mut h.state, &rt);
+    assert_eq!(
+        h.state.wallet_addresses[h.state.wallet_selected_address].address,
+        watch
+    );
+    assert_eq!(
+        h.state
+            .wallet_transparent_watchonly
+            .as_ref()
+            .unwrap()
+            .confirmed,
+        123456789
+    );
+    assert_eq!(h.state.wallet_utxos.len(), 1);
+    finish(&mut worker, &mut h, &rt);
+    assert_eq!(
+        h.state.wallet_addresses[h.state.wallet_selected_address].address,
+        watch
+    );
+}
+
+#[test]
+fn locked_wallet_keeps_checked_balance_and_retries_a_history_write_failure() {
+    let (mut h, rt, address) = fixture();
+    fund(&rt, &address);
+    let path = {
+        let mut w = rt.wallet.lock().unwrap();
+        w.encryptwallet("isolated wallet loading test").unwrap();
+        w.walletlock().unwrap();
+        w.data_dir().join(crate::wallet::WALLET_FILE_NAME)
+    };
+    let tmp = path.with_extension("saved");
+    std::fs::rename(&path, &tmp).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut worker = WalletRefresh::default();
+    worker.start(&mut h.state, &rt);
+    assert_eq!(h.state.active_wallet_qr_payload().unwrap().1, address);
+    finish(&mut worker, &mut h, &rt);
+    assert_eq!(
+        h.state.wallet_transparent.as_ref().unwrap().confirmed,
+        123456789
+    );
+    assert!(h
+        .state
+        .wallet_detail_error
+        .as_deref()
+        .unwrap()
+        .contains("history"));
+    assert_eq!(rt.wallet.lock().unwrap().tx_count(), 0);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(tmp, &path).unwrap();
+    worker.start(&mut h.state, &rt);
+    assert!(h.state.wallet_detail_error.is_some());
+    finish(&mut worker, &mut h, &rt);
+    assert!(h.state.wallet_detail_error.is_none());
+    assert_eq!(h.state.wallet_recent_txs.len(), 1);
+    let w = rt.wallet.lock().unwrap();
+    assert_eq!(w.tx_count(), 1);
+    assert!(!w.is_unlocked_in_memory());
+}
+
+#[test]
+fn hidden_vault_checks_are_bounded_and_do_not_block_the_receive_screen() {
+    let (mut h, rt, address) = fixture();
+    let mut balances = WalletRefresh::default();
+    balances.start(&mut h.state, &rt);
+    finish(&mut balances, &mut h, &rt);
+    let mut checks = super::super::vault_refresh::VaultRefresh::default();
+    let before = Arc::strong_count(&rt.chainstate);
+    checks.refresh(&mut h.state, &rt, 0);
+    assert_eq!(Arc::strong_count(&rt.chainstate), before);
+    let path = crate::pq_vault::PqVaultStore::path_for(&h.state.data_dir);
+    std::fs::write(path, b"unreadable test fixture").unwrap();
+    // Hold a lock required for reconciliation, with a timeout so a regression
+    // fails the test instead of hanging the suite.
+    let (ready, locked) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wallet = Arc::clone(&rt.wallet);
+    let holder = std::thread::spawn(move || {
+        let _guard = wallet.lock().unwrap();
+        ready.send(()).unwrap();
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+    });
+    locked.recv().unwrap();
+    for _ in 0..3 {
+        checks.refresh(&mut h.state, &rt, 0);
+        assert_eq!(Arc::strong_count(&rt.chainstate), before + 1);
+        assert!(!checks.poll(&mut h.state));
+        assert_eq!(h.state.active_wallet_qr_payload().unwrap().1, address);
+    }
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !checks.poll(&mut h.state) {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(h
+        .state
+        .wallet_status
+        .as_deref()
+        .unwrap()
+        .contains("Vault verification failed"));
+    assert_eq!(Arc::strong_count(&rt.chainstate), before);
 }
 
 #[test]

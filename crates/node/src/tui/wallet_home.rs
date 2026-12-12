@@ -371,6 +371,8 @@ pub(super) fn draw(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
             && state.wallet_detail_error.is_none()
         {
             "Balances · Checking..."
+        } else if !state.is_remote && state.wallet_balances_stale {
+            "Balances · Refreshing..."
         } else {
             "Balances"
         },

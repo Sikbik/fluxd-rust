@@ -32,6 +32,9 @@ struct WalletDetails {
 pub(super) struct WalletRefresh {
     preview_revision: Option<u64>,
     pending: Option<JoinHandle<Result<WalletDetails, String>>>,
+    // In basic mode a change/watch row may be hidden until it has funds.
+    // Remember the fallback row too, so we never override a user's later move.
+    deferred_selection: Option<(String, Option<String>)>,
 }
 
 impl Drop for WalletRefresh {
@@ -45,6 +48,46 @@ impl Drop for WalletRefresh {
 }
 
 impl WalletRefresh {
+    fn preview(&mut self, state: &mut TuiState, mut rows: Vec<WalletAddressRow>) {
+        let selected = |state: &TuiState| {
+            state
+                .wallet_addresses
+                .get(state.wallet_selected_address)
+                .map(|row| row.address.clone())
+        };
+        let previous = selected(state);
+        let requested = state
+            .wallet_select_after_refresh
+            .clone()
+            .or_else(|| {
+                self.deferred_selection
+                    .take()
+                    .filter(|(_, fallback)| *fallback == previous)
+                    .map(|(target, _)| target)
+            })
+            .or(previous);
+        // Preserve the last checked view across label changes, lock updates
+        // and scan-height changes. Never reuse it for a different address set.
+        if rows.len() == state.wallet_addresses.len()
+            && rows
+                .iter()
+                .zip(&state.wallet_addresses)
+                .all(|(a, b)| a.address == b.address && a.kind == b.kind)
+        {
+            for (new, old) in rows.iter_mut().zip(&state.wallet_addresses) {
+                new.transparent_balance = old.transparent_balance.clone();
+            }
+            state.wallet_balances_stale = state.wallet_transparent.is_some();
+        } else {
+            state.clear_wallet_balances();
+        }
+        state.update_wallet_addresses(rows);
+        let fallback = selected(state);
+        self.deferred_selection = requested
+            .filter(|target| Some(target) != fallback.as_ref())
+            .map(|target| (target, fallback));
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -101,8 +144,7 @@ impl WalletRefresh {
         let wallet_network = guard.network();
         if changed {
             let rows = address_rows(&guard, &watch_scripts)?;
-            state.clear_wallet_balances();
-            state.update_wallet_addresses(rows);
+            self.preview(state, rows);
             state.wallet_sapling_scan_height = Some(guard.sapling_scan_height());
             state.wallet_sapling_note_count = Some(guard.sapling_note_count());
             update_history(state, &guard);
@@ -113,7 +155,6 @@ impl WalletRefresh {
         if !scan_needed {
             return Ok(None);
         }
-        state.wallet_detail_error = None;
         let mut sapling_notes = Vec::new();
         if guard.has_sapling_keys() {
             for note in guard.sapling_note_map().values() {
@@ -193,18 +234,29 @@ impl WalletRefresh {
             .map_err(|_| "wallet lock poisoned".to_string())?;
         if details.revision != guard.revision() || details.tip != tip {
             // Never record transactions from a superseded wallet or branch.
-            state.wallet_force_refresh = true;
+            // Refresh local edits promptly. A moving chain can change on
+            // every read during sync, so pace tip retries on the usual timer.
+            state.wallet_balances_stale = state.wallet_transparent.is_some();
+            state.wallet_force_refresh |= details.tip == tip;
             return Ok(());
         }
+        let mut history_warning = None;
         if !details.utxos.is_empty() {
             let txids = details
                 .utxos
                 .iter()
                 .map(|u| u.outpoint.hash)
                 .collect::<HashSet<_>>();
-            if guard.record_txids(txids).map_err(|e| e.to_string())? > 0 {
-                update_history(state, &guard);
-                self.preview_revision = Some(guard.revision());
+            match guard.record_txids(txids) {
+                Ok(0) => {}
+                Ok(_) => {
+                    update_history(state, &guard);
+                    self.preview_revision = Some(guard.revision());
+                }
+                Err(_) => {
+                    history_warning =
+                        Some("Could not save transaction history. Will retry on refresh.".into())
+                }
             }
         }
         drop(guard);
@@ -213,6 +265,18 @@ impl WalletRefresh {
                 row.transparent_balance = address_to_script_pubkey(&row.address, state.network)
                     .ok()
                     .and_then(|script| details.balances_by_script.get(&script).cloned());
+            }
+        }
+        if let Some((target, fallback)) = self.deferred_selection.take() {
+            let current = state.wallet_addresses.get(state.wallet_selected_address);
+            if current.map(|r| &r.address) == fallback.as_ref() {
+                if let Some(index) = state
+                    .wallet_addresses
+                    .iter()
+                    .position(|r| r.address == target)
+                {
+                    state.wallet_selected_address = index;
+                }
             }
         }
         state.wallet_clamp_selection();
@@ -238,13 +302,15 @@ impl WalletRefresh {
             .wallet_selected_inputs
             .retain(|key| valid_keys.contains(key));
 
-        state.wallet_detail_error = None;
+        state.wallet_detail_error = history_warning;
+        state.wallet_balances_stale = false;
         Ok(())
     }
 }
 
 impl TuiState {
     fn clear_wallet_balances(&mut self) {
+        self.wallet_balances_stale = false;
         self.wallet_transparent = None;
         self.wallet_transparent_watchonly = None;
         self.wallet_sapling_spendable = None;

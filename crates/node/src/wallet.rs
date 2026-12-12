@@ -2719,18 +2719,32 @@ impl Wallet {
     ) -> Result<usize, WalletError> {
         self.lock_if_expired();
         let now = current_unix_seconds();
-        let prev_len = self.tx_history.len();
+        let mut inserted = Vec::new();
         for txid in txids {
             if self.tx_history.insert(txid) {
-                self.tx_received_at.entry(txid).or_insert(now);
+                let stamp = self.tx_received_at.entry(txid);
+                inserted.push((
+                    txid,
+                    matches!(stamp, std::collections::btree_map::Entry::Vacant(_)),
+                ));
+                stamp.or_insert(now);
             }
         }
-        let added = self.tx_history.len().saturating_sub(prev_len);
-        if added > 0 {
-            self.save()?;
+        if !inserted.is_empty() {
+            if let Err(err) = self.save() {
+                // A failed history write must remain retryable. Preserve any
+                // timestamp recorded before this call, including imported ones.
+                for (txid, new_stamp) in inserted {
+                    self.tx_history.remove(&txid);
+                    if new_stamp {
+                        self.tx_received_at.remove(&txid);
+                    }
+                }
+                return Err(err);
+            }
             self.revision = self.revision.saturating_add(1);
         }
-        Ok(added)
+        Ok(inserted.len())
     }
 
     pub fn record_transactions(
