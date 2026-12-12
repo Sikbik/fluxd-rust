@@ -33,6 +33,7 @@ Version 0.5.0 updates historical validation and recovery. Keep an independent ba
 - Minting stops if the node cannot read or save its slot record. The terminal, getmininginfo and node metrics show the halt. Check the slot record and storage before restarting.
 - The node saves block and undo data before publishing database changes. Storage failures now reach the shutdown status.
 - UTXO totals and the new UTXO commitment come from one consistent view. The node removes the legacy zero-value genesis output on upgrade.
+- The shadow comparison recognizes the C++ and Rust formats for the same FluxNode collateral. A different next payee in any tier still reports a mismatch.
 - Command parsing tests use temporary data directories so local node settings cannot affect the results.
 
 ## [0.4.0] - 2026-12-11 - Terminal Navigation and Wallet Dashboard

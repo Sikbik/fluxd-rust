@@ -56,6 +56,36 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(self.run_once(Node()), 0)
         self.assertEqual(self.run_once(Node(total=1)), 1)
 
+    def test_payee_identity_uses_tier_and_complete_outpoint(self):
+        class WithPayees(Node):
+            def __init__(self, winners):
+                super().__init__()
+                self.winners = winners
+
+            def call(self, method, params=None):
+                if method == "fluxnodecurrentwinner":
+                    return {tier: {"collateral": col} for tier, col in self.winners.items()}
+                return super().call(method, params)
+
+        txid, other = "1a" * 32, "cb" * 32
+        low, high = "CUMULUS Winner", "STRATUS Winner"
+        cpp = WithPayees({low: f"COutPoint({txid}, 0)", high: f"COutPoint({other}, 12)"})
+        rust = {high: f"{other}:12", low: f"{txid}:0"}
+        self.assertEqual(self.run_once(WithPayees(rust), cpp=cpp), 0)
+        for different in (rust | {low: f"{txid}:1"}, rust | {low: f"{other}:0"},
+                          {low: rust[high], high: rust[low]}, {low: rust[low]}):
+            with self.subTest(different=different):
+                self.assertEqual(self.run_once(WithPayees(different), cpp=cpp), 1)
+        for invalid in (None, "", f"{txid}:-1", f"{txid}:4294967296", f"COutPoint({txid}, )"):
+            with self.subTest(invalid=invalid):
+                incomplete = WithPayees({low: invalid})
+                self.assertEqual(self.run_once(incomplete, cpp=incomplete), 2)
+
+    def test_pending_and_cooldown_outpoints_keep_all_index_bits(self):
+        txid = "f2" * 32
+        entries = [{"collateral": f"COutPoint({txid}, 4294967295)"}, {"collateral": f"{txid}:0"}]
+        self.assertEqual(shadow.normalize_outpoint_set(entries), {f"{txid}:4294967295", f"{txid}:0"})
+
     def test_inconclusive_exit(self):
         for case in (Node(height=19), Node(moved=(21, "a" * 64), total=1),
                      Node(moved=(20, "b" * 64)), Node(utxo_hash="c" * 64)):

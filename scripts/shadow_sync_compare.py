@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -123,18 +124,26 @@ def normalize_fluxnode_list(entries: list[dict[str, Any]]) -> dict[str, dict[str
     return out
 
 
+def normalize_outpoint(value: Any) -> str:
+    """Compare the same collateral across C++ and Rust display formats."""
+    if not isinstance(value, str):
+        raise ValueError("missing FluxNode collateral")
+    match = (re.fullmatch(r"COutPoint\(([0-9a-fA-F]{64}), *([0-9]{1,10})\)", value)
+             or re.fullmatch(r"([0-9a-fA-F]{64}):([0-9]{1,10})", value))
+    if not match or int(match[2]) > 0xFFFFFFFF:
+        raise ValueError("invalid FluxNode collateral")
+    return f"{match[1].lower()}:{int(match[2])}"
+
+
 def normalize_outpoint_set(entries: list[dict[str, Any]]) -> set[str]:
-    result: set[str] = set()
-    for entry in entries:
-        col = str(entry.get("collateral", ""))
-        # Normalize both "COutPoint(hash, idx)" and "hash:idx"
-        if col.startswith("COutPoint(") and col.endswith(")"):
-            inner = col[len("COutPoint(") : -1]
-            parts = [p.strip() for p in inner.split(",")]
-            if len(parts) == 2:
-                col = f"{parts[0]}:{parts[1]}"
-        result.add(col)
-    return result
+    return {normalize_outpoint(entry["collateral"]) for entry in entries}
+
+
+def normalize_winners(winners: dict[str, Any]) -> dict[str, str]:
+    return {
+        tier: normalize_outpoint(row["collateral"] if isinstance(row, dict) else row)
+        for tier, row in winners.items()
+    }
 
 
 def diff_snapshots(
@@ -177,14 +186,8 @@ def diff_snapshots(
             if len(diffs) >= 20:
                 break
 
-    cpp_winners = {
-        k: (v.get("collateral") if isinstance(v, dict) else v)
-        for k, v in cpp["winners"].items()
-    }
-    rust_winners = {
-        k: (v.get("collateral") if isinstance(v, dict) else v)
-        for k, v in rust["winners"].items()
-    }
+    cpp_winners = normalize_winners(cpp["winners"])
+    rust_winners = normalize_winners(rust["winners"])
     if cpp_winners != rust_winners:
         diffs.append(f"fluxnodecurrentwinner mismatch: cpp={cpp_winners} rust={rust_winners}")
 
@@ -399,6 +402,7 @@ def run_self_test() -> int:
         "utxo": {"txouts": 10, "total_amount": 500, "hash_serialized": "d" * 64},
     }
     rust_same = json.loads(json.dumps(base))
+    rust_same["winners"]["Cumulus Winner"]["collateral"] = f"{'b'*64}:0"
     rust_same["start_list"] = [{"collateral": f"{'c'*64}:1"}]
     assert diff_snapshots(base, rust_same) == [], "expected zero diffs for equivalent snapshots"
 

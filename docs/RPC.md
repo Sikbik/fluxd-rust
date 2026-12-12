@@ -1313,7 +1313,9 @@ Returns counts of confirmed fluxnodes by tier (Cumulus/Nimbus/Stratus) using the
 
 ### listfluxnodes / listzelnodes / viewdeterministicfluxnodelist / viewdeterministiczelnodelist
 
-Returns a list of confirmed fluxnodes matching the C++ daemon field shape:
+Returns a list of confirmed FluxNodes. Rust displays `collateral` as
+`txid:vout` and returns `outidx` as a number. C++ v9.1.0 displays
+`COutPoint(txid, vout)` and returns the index as a decimal string.
 
 - `collateral`, `txhash`, `outidx`
 - `ip`, `network`
@@ -1325,7 +1327,9 @@ Note: `activesince` and `lastpaid` follow C++ behavior: either a string unix tim
 
 ### fluxnodecurrentwinner / zelnodecurrentwinner
 
-Returns the per-tier deterministic next payee (C++ `fluxnodecurrentwinner` shape).
+Returns the deterministic next payee for each tier. As in the confirmed list,
+`collateral` identifies the same transaction and output in the two display
+formats. The shadow comparison checks both parts of the outpoint for each tier.
 
 Note: keys like `"CUMULUS Winner"` are only present when a payee exists.
 
