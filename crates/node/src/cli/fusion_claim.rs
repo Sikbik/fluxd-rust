@@ -27,7 +27,10 @@ pub(super) fn history_amount(entry: &Value) -> String {
     match entry.get("amount_zat") {
         Some(amount) => amount.as_i64().map(fusion::display_amount),
         // Older daemons only expose a floating-point history display field.
-        None => entry["amount_flux"].as_f64().map(|a| format!("{a:.8}")),
+        None => entry["amount_flux"].as_f64().map(|amount| {
+            let value = if amount == 0.0 { 0.0 } else { amount };
+            format!("{value:.8}")
+        }),
     }
     .unwrap_or_else(|| "unknown".into())
 }
@@ -134,6 +137,7 @@ mod tests {
         );
         assert_eq!(history_amount(&json!({"amount_zat":1})), "0.00000001");
         assert_eq!(history_amount(&json!({"amount_flux":0.75})), "0.75000000");
+        assert_eq!(history_amount(&json!({"amount_flux":-0.0})), "0.00000000");
     }
 
     #[test]
