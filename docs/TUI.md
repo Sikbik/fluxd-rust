@@ -40,7 +40,7 @@ Click a tab or press its number.
 
 | Key | Tab | What you can do |
 | --- | --- | --- |
-| `1` | Monitor | Follow sync progress and snapshot verification. Near the tip, compare block times and transaction counts. On wide screens recent blocks appear beside the live log. |
+| `1` | Monitor | Follow sync progress and snapshot verification. Near the tip, each chart averages its visible bars. The Block time tile matches the interval chart. On wide screens recent blocks appear beside the live log. |
 | `2` | FluxNode | Check network tiers, PoN readiness, benchmark results and watched nodes. Press `g` to manage nodes in your wallet and `Esc` to return. |
 | `3` | Peers | Check traffic, connection direction and transport. Click a sort control to change order. |
 | `4` | Storage | Inspect database memory, journals, compactions, keyspaces and block filter indexing. |
@@ -48,6 +48,8 @@ Click a tab or press its number.
 | `6` | Wallet | Send and receive, manage addresses, set up mobile signing and vaults, or open FluxNodes & PA. |
 | `7` | Logs | Search, pause or filter local and attached logs. |
 | `8` | Stats | Check coin supply, services and validation time. Open the local explorer when available. |
+
+**Block Interval** uses the timestamps in consecutive block headers on a local node. In attach mode it estimates intervals from observed tip changes. If several blocks arrive between updates, they share the elapsed time equally.
 
 - `Tab` / `Shift+Tab` / `←` / `→`: cycle tabs
 - Open the command palette with `/`, `:` or `Ctrl+K`. In Logs, `/` searches the log, so use `:` or `Ctrl+K` for commands. Type to filter, select with `↑` or `↓`, and press `Enter` or click to run. Press `Esc` to close. Try `/nodes`, `/simulate`, `/timelock` or `/explorer`.
@@ -107,7 +109,7 @@ The Standard view shows addresses, receive codes and recent wallet history befor
   - Use `S` for one node or `A` for Start All. Review the on-chain count. Leaving every box unchecked preserves existing delegates. Selecting keys replaces each affected list. Confirm a replacement with `Y`. To revoke all, uncheck every box, then press `C` and confirm with `Y`. Press `Esc` to cancel.
 - **Fusion Parallel Assets** lets you check one address at a time, even with no listed nodes. Click the address or press `N` to choose from collateral owners, Standard receive and imported addresses, and paired SSP receive addresses. Use the arrow keys and `Enter`, click a row, or press `n` in the panel to cycle. For an SSP `t3` address, complete pairing and confirm the Flux address in the 2-of-2 Mobile Multisig tab first. Press `s` in the list to jump to the first SSP address. Browsing stays local. Press `F` to check the displayed address, then `C` to review an available claim. Check the complete address and server before pressing `Enter`. A claim signs a message supplied by the server. Use a dedicated address and keep FluxOS login separate. A paired SSP claim includes the FluxID. Privacy Mode and a clipped review prevent submission.
 - **2-of-2 Mobile Multisig (SSP-Compatible)**: BIP 48 `m/48'/19167'/0'/0'` 2-of-2 P2SH compatible with mobile SSP Key apps via the third-party public relay (`https://relay.sspwallet.io`) or the built-in self-hosted relay (`--ssp-relay-server`). Private Step 1 and Step 2 pairing QRs and pairing identifiers (`Wallet ID` and `Paired key`) are hidden by default behind a greyed-out synthetic QR mosaic with a centered `[ Show Pairing QR (v) ]` button; click the button or press `v` to reveal (and `[ Hide (v) ]` or `v` to hide again). Pressing `Enter` while hidden refuses to open the full-size QR popup, and pairing QRs re-hide automatically when switching tabs, switching wallet modes, or enabling Privacy Mode.
-- **Timelocked Vaults** opens the inheritance and clawback list. The `/timelock` command goes straight there. Select a record to check its countdown, spending branch and alarms. Create vaults with `fluxd-rust pq inheritance-new` or `fluxd-rust pq clawback-new`. Keep the recovery kit.
+- **Timelocked Vaults** opens the inheritance and clawback list. Use [the vault controls](#timelocked-vault-controls) to create, import or spend. Select a record to check its countdown, spending branch and alarms.
 - **Legacy sweep** appears only if this wallet has older Hash Vault records. Press `k` to open or leave the withdrawal view. Press `u` to include archived records and `x` to review a sweep. There is no receive QR. Use [legacy recovery](UPGRADING.md#single-use-vaults) if you have only a backup.
 - **Consensus VM Dry-Run Simulator (`m` or `/simulate`)**: Available from the Wallet and Pool tabs; paste raw transaction hex to execute read-only script VM, sigop, locktime, fee, and mempool policy checks without mutating chainstate or broadcasting.
 
@@ -115,9 +117,28 @@ In any local wallet view, click **E Unlock** or press `E` to unlock without swit
 
 Use `n` or `N` for a new Standard address, `x` to send or sweep, `m` to test a transaction and `k` to cycle SSP codes. Where a receive address is available, use `Enter` for the QR popup, `c` to copy and `o` for the explorer.
 
-- **Vault sweeps** are locked to the vault that was selected when the form opened. `Enter` moves from the form to a review step that shows the source vault, destination, exact amount, fee, and the single-use burn warning; only `y` (or the `Broadcast sweep` pill) broadcasts.
+- **Legacy sweeps** stay locked to the vault selected when the form opened. Press `Enter` to review the source, destination, exact amount, fee and single-use warning. Press `y` or click **Broadcast sweep** to broadcast.
 - **QR codes** keep a 4-module quiet zone and are only drawn when they fit completely. On a short terminal the pane shows the required size instead of a cropped code.
 - If `ssp_vault.json` cannot be read, the wallet shows the error and leaves the file untouched.
+
+### Timelocked vault controls
+
+Open **Wallet → Timelocks** or type `/timelock` on the local node. Unlock with `E` if needed and turn off Privacy Mode to review addresses. Click a button or use its key. Move between fields with `Tab` and `Shift+Tab`. Press `Enter` to review, `Esc` to go back, or `Shift+Y` to confirm the displayed action.
+
+Wait for the node to sync to a recent tip before creating a vault or withdrawing funds. If the full review does not fit, enlarge the terminal to enable confirmation. Locking the wallet or turning on Privacy Mode closes the dialog.
+
+| Key | Action | What to enter |
+| --- | --- | --- |
+| `I` | Inheritance | A future block height or Unix time in seconds. The owner can spend immediately. The heir must wait. Leave the heir public key blank to generate and keep both keys in this wallet. |
+| `C` | Clawback | A delay in blocks from the current tip and a compressed emergency public key from an offline wallet. The emergency key can spend immediately. The hot key must wait until the displayed height. |
+| `r` | Import kit | The full path to a recovery kit JSON file. Check the address and locktime. Import adds public tracking information only. Keep the file for spending. |
+| `x` | Spend | Select a vault, enter a different transparent destination, then click the branch selector or press `Ctrl+F` to switch branches. The optional minimum fee is in zatoshis. The review shows the actual fee. |
+
+**Back up before depositing.** Choose an existing folder on encrypted offline storage. The wallet creates a new subfolder named after the vault address. It writes two **plaintext** files, `owner.json` and `heir.json` or `hot.json` and `emergency.json`. Separate the kits and store them offline. Keep any external private key and the original preimage for any external SHA-256 commitment. The hot wallet does not retain the emergency preimage.
+
+For a withdrawal, leave the file fields blank when the wallet already holds the selected branch's secrets. Otherwise enter the full path to the matching kit file and supply any missing WIF or hex preimage by file path. Keep emergency signing on a trusted recovery machine. Changing branches clears the file fields.
+
+The wallet checks confirmed inputs in the background. Press `Esc` to return to editing while it checks. Review the source, destination, amount, fee and branch. **Y Broadcast** sends the reviewed sweep. If the tip or inputs have changed, review the new amounts first. A partial sweep leaves additional outputs to recover. Spending exposes the branch preimage. Never reuse the vault address.
 
 ## Setup Wizard (`s` / `F2`)
 

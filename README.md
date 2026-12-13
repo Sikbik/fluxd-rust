@@ -92,7 +92,7 @@ The node reads compatible directives from `flux.conf`. By default data lives und
 
 `backupwallet` creates a [versioned recovery directory](docs/UPGRADING.md#wallet-backup-and-restore). Keep the whole directory private, including the history files. Restore to an empty location and check recovery before retiring the original.
 
-**Timelocked Vaults** support inheritance and emergency clawback. The wallet shows the unlock countdown and spend alerts. Use `fluxd-rust pq` to list them. Keep the recovery kit and a full wallet backup. Existing [legacy Hash Vaults](docs/UPGRADING.md#single-use-vaults) can still be recovered and swept. Avoid new deposits to those addresses.
+**Timelocked Vaults** support inheritance and emergency clawback. Use [Wallet → Timelocks](docs/TUI.md#timelocked-vault-controls) to create a vault, import a recovery kit, check the countdown and spend alerts, or review a withdrawal. Use `fluxd-rust pq` to list vaults from the command line. Keep the two recovery kits separate on encrypted offline storage and keep a full wallet backup. Existing [legacy Hash Vaults](docs/UPGRADING.md#single-use-vaults) can still be recovered and swept. Avoid new deposits to those addresses.
 
 This project is independent of InFlux Technologies Limited.
 

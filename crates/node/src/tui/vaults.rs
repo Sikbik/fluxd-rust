@@ -38,8 +38,39 @@ pub(super) fn draw(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
         return;
     }
 
-    let [actions, content] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    let [primary, actions, content] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    let mut create = PillRow::new(primary);
+    use timelocks::Action::*;
+    let short = primary.width < 56;
+    for (label, action) in [
+        (
+            if short { "I Inherit" } else { "I Inheritance" },
+            Inheritance,
+        ),
+        ("C Clawback", Clawback),
+        (if short { "r Import" } else { "r Import kit" }, Import),
+    ] {
+        create.pill(
+            state,
+            label,
+            UiButtonAction::TimelockOpen(action),
+            PillTone::Violet,
+        );
+    }
+    if !state.pq_timelock_snapshot.rows.is_empty() {
+        create.pill(
+            state,
+            "x Spend",
+            UiButtonAction::TimelockOpen(Spend),
+            PillTone::Primary,
+        );
+    }
+    frame.render_widget(Paragraph::new(create.line()).style(style_base()), primary);
     let mut row = PillRow::new(actions);
     if state.has_legacy_vaults() {
         row.pill(
@@ -52,7 +83,7 @@ pub(super) fn draw(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     if !state.privacy_mode && state.active_wallet_qr_payload().is_some() {
         row.pill(
             state,
-            "c Copy address",
+            if short { "c Copy" } else { "c Copy address" },
             UiButtonAction::WalletCopyReceiveAddress,
             PillTone::Normal,
         );
@@ -65,7 +96,11 @@ pub(super) fn draw(frame: Frame<'_, '_>, state: &mut TuiState, area: Rect) {
     }
     row.pill(
         state,
-        "m Test transaction",
+        if row.remaining() < 20 {
+            "m Test"
+        } else {
+            "m Test transaction"
+        },
         UiButtonAction::WalletOpenTxSimulate,
         PillTone::Normal,
     );

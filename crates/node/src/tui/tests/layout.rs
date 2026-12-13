@@ -237,6 +237,77 @@ fn no_match_stays_editable_and_quit_uses_the_normal_confirmation() {
 }
 
 #[test]
+fn recent_chart_averages_follow_visible_bars_and_tip_changes() {
+    let render = |state: &mut TuiState, width| {
+        let mut terminal = Terminal::new(TestBackend::new(width, 34)).unwrap();
+        terminal
+            .draw(|frame| {
+                overview::draw(
+                    frame,
+                    &mut Plots::default(),
+                    state,
+                    &PeerSummary::default(),
+                    frame.area(),
+                );
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    let mut state = TuiState::new();
+    state.last_snapshot = Some(sample_snapshot(0));
+    assert!(render(&mut state, 105).contains("Awaiting block"));
+    // Mainnet intervals from the two Monitor views. The transaction counts are synthetic.
+    let sample = |height| RecentBlock {
+        height,
+        interval_secs: match height {
+            3_207_331 => 34,
+            3_207_332 => 26,
+            3_207_341 => 60,
+            _ => 30,
+        },
+        tx_count: Some(if height == 3_207_341 { 7 } else { 1 }),
+    };
+    state.recent_blocks = (3_207_305..=3_207_352).map(sample).collect();
+    // Both a side-by-side pair and a stacked pair have room for 12 bars.
+    for width in [105, 52] {
+        let text = render(&mut state, width);
+        assert!(text.contains("Block Interval · avg 32.5s"), "{text}");
+        assert!(text.contains("Tx per Block · avg 1.5"), "{text}");
+        if width == 105 {
+            assert!(text.contains("32.5s avg / 30s"), "{text}");
+        }
+    }
+    // Narrowing hides the 60s block while leaving the history untouched.
+    let text = render(&mut state, 85);
+    assert!(text.contains("Block Interval · avg 30.0s"), "{text}");
+    assert!(text.contains("Tx per Block · avg 1.0"), "{text}");
+    let compact = render(&mut state, 74);
+    assert!(compact.contains("30.0s / 30s"), "{compact}");
+
+    state.push_recent_block(sample(3_207_353));
+    state.push_recent_block(sample(3_207_354));
+    let text = render(&mut state, 105);
+    assert!(text.contains("Block Interval · avg 30.0s"), "{text}");
+    assert!(text.contains("Tx per Block · avg 1.0"), "{text}");
+    assert!(text.contains("30.0s avg / 30s"), "{text}");
+
+    // Attach mode has one full-width chart and no transaction counts.
+    state.is_remote = true;
+    for block in &mut state.recent_blocks {
+        block.tx_count = None;
+    }
+    let text = render(&mut state, 60);
+    assert!(text.contains("Block Interval · avg 32.1s"), "{text}");
+    assert!(!text.contains("Tx per Block"));
+}
+
+#[test]
 fn sync_and_tip_use_current_samples_and_readable_badges() {
     let mut h = Harness::new("chain-summary");
     populate(&mut h.state, 60_000);

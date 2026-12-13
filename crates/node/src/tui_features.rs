@@ -208,17 +208,6 @@ fn build_timelock_row(
     }
 }
 
-/// Safe operator CLI guidance for spending a timelock vault without ever placing secrets in argv.
-pub(crate) fn safe_timelock_spend_hint(row: &TimelockVaultRow) -> String {
-    let branch = match row.kind {
-        PqTimelockVaultKind::Inheritance => "owner|heir",
-        PqTimelockVaultKind::Clawback => "emergency|hot",
-    };
-    format!(
-        "fluxd-rust pq timelock-spend <vault> <{branch}> <dest> --privkey-file <k> --preimage-file <p> --redeem-script @<kit>"
-    )
-}
-
 /// Compact structured result shown inside the TUI Consensus VM Dry-Run Simulator modal.
 #[derive(Clone, Debug)]
 pub(crate) struct TxSimInputRow {
