@@ -226,8 +226,7 @@ fn timelock_import_is_watch_only_and_rejects_mismatched_metadata() {
     assert!(!PqTimelockVaultStore::path_for(&wrong.data_dir).exists());
 }
 
-fn seed_coins(h: &mut Harness, address: &str, tag: u8, remove: Option<u8>) -> String {
-    use fluxd_storage::{Column, WriteBatch};
+fn init_regtest(h: &mut Harness) {
     let env = h.wallet_env.as_mut().unwrap();
     let cs = &env.chainstate;
     if cs.best_block().unwrap().is_none() {
@@ -245,6 +244,13 @@ fn seed_coins(h: &mut Harness, address: &str, tag: u8, remove: Option<u8>) -> St
             }
         }
     }
+}
+
+fn seed_coins(h: &mut Harness, address: &str, tag: u8, remove: Option<u8>) -> String {
+    use fluxd_storage::{Column, WriteBatch};
+    init_regtest(h);
+    let env = h.wallet_env.as_mut().unwrap();
+    let cs = &env.chainstate;
     let script = address_to_script_pubkey(address, Network::Regtest).unwrap();
     let mut batch = WriteBatch::new();
     for id in remove.into_iter().chain([tag]) {
@@ -637,10 +643,35 @@ fn timelock_rejects_an_emergency_kit_with_an_incorrect_unlock_height() {
         .contains("metadata"));
 }
 
-#[test]
-fn timelock_heir_and_hot_spend_only_after_the_displayed_height_is_reached() {
+fn set_height_one(h: &Harness, tag: u8) {
     use fluxd_chainstate::index::{ChainIndex, HeaderEntry};
     use fluxd_storage::WriteBatch;
+    let env = h.wallet_env.as_ref().unwrap();
+    let index = ChainIndex::new(Arc::clone(&env.store));
+    let genesis = env.chainstate.height_hash(0).unwrap().unwrap();
+    let tip = [tag; 32];
+    let mut batch = WriteBatch::new();
+    index.put_header(
+        &mut batch,
+        &tip,
+        &HeaderEntry {
+            prev_hash: genesis,
+            skip_hash: genesis,
+            height: 1,
+            time: unix_seconds() as u32,
+            bits: 1,
+            chainwork: [1; 32],
+            status: 0,
+        },
+    );
+    index.set_height_hash(&mut batch, 1, &tip);
+    index.set_best_block(&mut batch, &tip);
+    index.set_best_header(&mut batch, &tip);
+    env.chainstate.commit_batch(batch).unwrap();
+}
+
+#[test]
+fn timelock_heir_and_hot_spend_only_after_the_displayed_height_is_reached() {
     for (key, branch) in [('I', "heir"), ('C', "hot")] {
         let mut h = fixture();
         h.key(KeyCode::Char(key));
@@ -665,29 +696,7 @@ fn timelock_heir_and_hot_spend_only_after_the_displayed_height_is_reached() {
 
         // Simulate a new regtest tip at the exact unlock height. A transaction
         // with nLockTime 1 first becomes eligible for inclusion in block 2.
-        let env = h.wallet_env.as_ref().unwrap();
-        let index = ChainIndex::new(Arc::clone(&env.store));
-        let genesis = env.chainstate.best_block().unwrap().unwrap();
-        let tip = [121; 32];
-        let mut batch = WriteBatch::new();
-        index.put_header(
-            &mut batch,
-            &tip,
-            &HeaderEntry {
-                prev_hash: genesis.hash,
-                skip_hash: genesis.hash,
-                height: 1,
-                time: unix_seconds() as u32,
-                bits: 1,
-                chainwork: [1; 32],
-                status: 0,
-            },
-        );
-        index.set_height_hash(&mut batch, 1, &tip);
-        index.set_best_block(&mut batch, &tip);
-        index.set_best_header(&mut batch, &tip);
-        env.chainstate.commit_batch(batch).unwrap();
-
+        set_height_one(&h, 121);
         review_withdrawal(&mut h);
         let review = h.render(80, 24);
         assert!(
@@ -709,4 +718,124 @@ fn timelock_heir_and_hot_spend_only_after_the_displayed_height_is_reached() {
             crate::pq_timelock::CLTV_NON_FINAL_SEQUENCE
         );
     }
+}
+
+#[test]
+fn timelock_clawback_rechecks_the_displayed_unlock_height_before_writing() {
+    let mut h = fixture();
+    init_regtest(&mut h);
+    let backup = h.root.join("kits");
+    fs::create_dir(&backup).unwrap();
+    h.key(KeyCode::Char('C'));
+    h.paste("120");
+    h.key(KeyCode::Tab);
+    h.paste(backup.to_str().unwrap());
+    h.key(KeyCode::Tab);
+    h.paste(EXTERNAL_KEY);
+    h.key(KeyCode::Enter);
+    assert!(h.render(80, 24).contains("block 120"));
+    set_height_one(&h, 22);
+    h.key(KeyCode::Char('Y'));
+    assert!(!PqTimelockVaultStore::path_for(&h.data_dir).exists());
+    assert_eq!(fs::read_dir(&backup).unwrap().count(), 0);
+    assert!(h.render(80, 24).contains("Review the new unlock height"));
+    h.key(KeyCode::Enter);
+    assert!(h.render(80, 24).contains("block 121"));
+    h.key(KeyCode::Char('Y'));
+    let store = PqTimelockVaultStore::load(&h.data_dir).unwrap().unwrap();
+    assert_eq!(store.vaults[0].locktime, 121);
+}
+
+#[test]
+fn timelock_replaced_tip_invalidates_a_review_even_with_identical_coins_and_height() {
+    let mut h = fixture();
+    let address = new_inheritance(&mut h);
+    let dest = seed_coins(&mut h, &address, 67, None);
+    set_height_one(&h, 11);
+    h.key(KeyCode::Char('x'));
+    h.paste(&dest);
+    review_withdrawal(&mut h);
+    assert!(h.render(80, 24).contains("Y Broadcast"));
+    set_height_one(&h, 12);
+    h.key(KeyCode::Char('Y'));
+    let view = h.render(80, 24);
+    assert!(
+        view.contains("tip changed") && !view.contains("Y Broadcast"),
+        "{view}"
+    );
+    let env = h.wallet_env.as_ref().unwrap();
+    assert!(env.mempool.lock().unwrap().txids().is_empty());
+    let store = PqTimelockVaultStore::load(&h.data_dir).unwrap().unwrap();
+    assert!(!store.spends.contains_key(&address));
+}
+
+#[test]
+fn timelock_unix_locktime_is_displayed_and_blocks_an_early_heir_sweep() {
+    let mut h = fixture();
+    let future = unix_seconds() as u32 + 86_400;
+    h.key(KeyCode::Char('I'));
+    h.paste(&future.to_string());
+    h.key(KeyCode::Tab);
+    h.paste(h.root.clone().to_str().unwrap());
+    h.key(KeyCode::Enter);
+    assert!(h.render(80, 24).contains(&format!("Unix time {future}")));
+    h.key(KeyCode::Char('Y'));
+    let store = PqTimelockVaultStore::load(&h.data_dir).unwrap().unwrap();
+    assert_eq!(store.vaults[0].locktime, future);
+    let dest = seed_coins(&mut h, &store.vaults[0].address, 65, None);
+    h.key(KeyCode::Char('x'));
+    h.key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    h.paste(&dest);
+    review_withdrawal(&mut h);
+    let view = h.render(80, 24);
+    assert!(
+        view.contains("still locked") && !view.contains("Y Broadcast"),
+        "{view}"
+    );
+}
+
+#[test]
+fn timelock_locked_wallet_blocks_open_import_and_a_completed_spend_scan() {
+    let mut h = fixture();
+    let wallet = h.wallet_env.as_ref().unwrap().wallet.clone();
+    let pass = "disposable timelock wallet";
+    wallet.lock().unwrap().encryptwallet(pass).unwrap();
+    for key in ['I', 'C', 'r', 'x'] {
+        h.key(KeyCode::Char(key));
+        assert!(h.state.wallet_modal.is_none());
+        assert!(h.state.wallet_status.as_deref().unwrap().contains("Unlock"));
+    }
+
+    let mut source = fixture();
+    let address = new_inheritance(&mut source);
+    let kit = source.data_dir.join(&address).join("owner.json");
+    wallet.lock().unwrap().walletpassphrase(pass, 600).unwrap();
+    h.key(KeyCode::Char('r'));
+    h.paste(kit.to_str().unwrap());
+    h.key(KeyCode::Enter);
+    assert!(h.render(80, 24).contains("Y Confirm"));
+    wallet.lock().unwrap().walletlock().unwrap();
+    h.key(KeyCode::Char('Y'));
+    assert!(!PqTimelockVaultStore::path_for(&h.data_dir).exists());
+    h.key(KeyCode::Esc);
+
+    wallet.lock().unwrap().walletpassphrase(pass, 600).unwrap();
+    let address = new_inheritance(&mut h);
+    let dest = seed_coins(&mut h, &address, 52, None);
+    h.key(KeyCode::Char('x'));
+    h.paste(&dest);
+    h.key(KeyCode::Enter);
+    let mut reader = SweepReader::default();
+    let env = h.wallet_env.as_ref().unwrap();
+    let rt = env.to_tui_init();
+    assert!(reader.poll(&mut h.state, &rt, &env.chain_params));
+    wallet.lock().unwrap().walletlock().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !reader.poll(&mut h.state, &rt, &env.chain_params) {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert!(h.state.wallet_modal.is_none() && h.state.timelock_form.is_none());
+    assert!(h.state.wallet_status.as_deref().unwrap().contains("Unlock"));
+    assert!(rt.mempool.lock().unwrap().txids().is_empty());
 }

@@ -12,6 +12,7 @@ Version 0.6.0 lets you manage inheritance and clawback vaults from the terminal 
 ### Fixed
 
 - Monitor now averages only the visible bars in each chart and shows the average block interval to one decimal place.
+- Timelock withdrawals stop before signing if the chain tip changes while the wallet checks inputs. Review the balance and try again.
 
 ## [0.5.1] - 2026-12-12 - Wallet Responsiveness and FluxNode Controls
 

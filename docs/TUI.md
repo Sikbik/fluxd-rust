@@ -49,6 +49,8 @@ Click a tab or press its number.
 | `7` | Logs | Search, pause or filter local and attached logs. |
 | `8` | Stats | Check coin supply, services and validation time. Open the local explorer when available. |
 
+**Block Interval** uses the timestamps in consecutive block headers on a local node. In attach mode it estimates intervals from observed tip changes. If several blocks arrive between updates, they share the elapsed time equally.
+
 - `Tab` / `Shift+Tab` / `←` / `→`: cycle tabs
 - Open the command palette with `/`, `:` or `Ctrl+K`. In Logs, `/` searches the log, so use `:` or `Ctrl+K` for commands. Type to filter, select with `↑` or `↓`, and press `Enter` or click to run. Press `Esc` to close. Try `/nodes`, `/simulate`, `/timelock` or `/explorer`.
 - `?`, `h` or `F1`: toggle the help overlay (scrollable)
@@ -122,6 +124,8 @@ Use `n` or `N` for a new Standard address, `x` to send or sweep, `m` to test a t
 ### Timelocked vault controls
 
 Open **Wallet → Timelocks** or type `/timelock` on the local node. Unlock with `E` if needed and turn off Privacy Mode to review addresses. Click a button or use its key. Move between fields with `Tab` and `Shift+Tab`. Press `Enter` to review, `Esc` to go back, or `Shift+Y` to confirm the displayed action.
+
+Wait for the node to sync to a recent tip before creating a vault or withdrawing funds. If the full review does not fit, enlarge the terminal to enable confirmation. Locking the wallet or turning on Privacy Mode closes the dialog.
 
 | Key | Action | What to enter |
 | --- | --- | --- |

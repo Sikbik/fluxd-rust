@@ -113,7 +113,7 @@ pub(in crate::rpc) fn plan_sweep<S: fluxd_storage::KeyValueStore>(
     if tip_hash != before {
         return Err(RpcError::new(
             RPC_TRANSACTION_ERROR,
-            "The chain tip changed. Review the sweep again.",
+            "The chain tip changed while checking inputs. Retry the withdrawal.",
         ));
     }
     let tip_height = tip.map_or(0, |t| t.height);

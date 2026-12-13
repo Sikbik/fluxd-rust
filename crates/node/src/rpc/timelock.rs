@@ -7,6 +7,8 @@ use crate::pq_timelock::{
 use zeroize::Zeroizing;
 mod kit;
 mod spend;
+#[cfg(test)]
+mod tests;
 pub(crate) use kit::Import;
 pub(super) use spend::{plan_sweep, Overrides, MAX_TIMELOCK_SWEEP_FEE_ZAT};
 pub(crate) use spend::{SweepPlan, Withdrawal};
