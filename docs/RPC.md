@@ -378,6 +378,8 @@ Notes:
 
 Use `createpqinheritancevault`, `createpqclawbackvault`, `importpqtimelockvault`, `listpqtimelockvaults` and `spendpqtimelockvault` for timelocks. Running `fluxd-rust pq` lists timelocks.
 
+Keep the wallet unlocked through import and signing. A clawback delay must produce an unlock height below 500,000,000. If `spendpqtimelockvault` reports that the tip changed while checking inputs, it stopped before signing. Check the current balance and retry the withdrawal.
+
 For existing ordinary Hash Vaults, use `listpqvaults`, `recoverpqvaults`, `spendpqvault` or `spendpqmultisigvault`. The [upgrade guide](UPGRADING.md#single-use-vaults) covers withdrawal and backup. The creation methods `createpqvault` and `createpqmultisigvault`, and the seed replacement method `alignpqtohd`, are retired. `getpqseed` only exports an existing seed. It rejects rotation and forced replacement. On an unencrypted wallet, the explicit export opt-in remains `[false, false, true]`. Keep the response private.
 
 `listpqvaults` and `listpqtimelockvaults` report `pendingSpendTxid`, `spentTxid`, `spentHeight`, `spentBlockHash` and `preimageExposed`. Disclosure can be recorded before submission and survives reorgs. Confirmation requires evidence of the actual spender on the active chain. The scripts still use ECDSA.

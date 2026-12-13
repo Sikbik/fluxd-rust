@@ -4640,7 +4640,7 @@ fn map_wallet_error(err: WalletError) -> RpcError {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct WalletUtxoRow {
     pub(crate) outpoint: OutPoint,
     pub(crate) value: i64,
@@ -12311,6 +12311,7 @@ fn verify_pq_timelock_bookkeeping_write(
     Ok(())
 }
 
+pub(crate) mod timelock;
 mod vault_spends;
 pub(crate) use vault_spends::{
     reconcile_pq_timelock_pending_spends, reconcile_pq_vault_pending_spends,
@@ -14264,6 +14265,15 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
     params: Vec<Value>,
     chain_params: &ChainParams,
 ) -> Result<Value, RpcError> {
+    let request = prepare_inheritance(chainstate, &params, chain_params)?;
+    create_inheritance(wallet, chain_params, request, None)
+}
+
+fn prepare_inheritance<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: &[Value],
+    chain_params: &ChainParams,
+) -> Result<timelock::Creation, RpcError> {
     if params.is_empty() || params.len() > 5 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -14351,6 +14361,31 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
         }
     }
 
+    Ok(timelock::Creation {
+        kind: crate::pq_timelock::PqTimelockVaultKind::Inheritance,
+        locktime,
+        height: tip_height,
+        header_height: None,
+        external_key: ext_heir_pubkey,
+        commitment: ext_heir_commit,
+        label,
+    })
+}
+
+fn create_inheritance(
+    wallet: &Mutex<Wallet>,
+    chain_params: &ChainParams,
+    request: timelock::Creation,
+    backup: Option<&timelock::BackupFolder>,
+) -> Result<Value, RpcError> {
+    let timelock::Creation {
+        height: tip_height,
+        locktime,
+        external_key: ext_heir_pubkey,
+        commitment: ext_heir_commit,
+        label,
+        ..
+    } = request;
     let (owner_sk, owner_pk) = crate::pq_timelock::generate_fresh_keypair()
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
     let owner_preimage = crate::pq_timelock::generate_fresh_preimage()
@@ -14429,25 +14464,14 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
         pending_spend_branch: None,
     };
 
-    {
-        let _pq_lock = crate::pq_vault::pq_vault_lock()
-            .lock()
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
-        let mut guard = wallet
-            .lock()
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        guard.require_unlocked_mut().map_err(map_wallet_error)?;
-        let data_dir = guard.data_dir();
-        let mut store =
-            crate::pq_timelock::PqTimelockVaultStore::load_or_create_with_wallet(&data_dir, &guard)
-                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        store.vaults.retain(|v| v.address != record.address);
-        store.vaults.push(record);
-        store
-            .save_with_wallet(&data_dir, &guard)
-            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        let _ = guard.import_redeem_script(spec.redeem_script.clone());
-    }
+    let saved = timelock::save_created(
+        wallet,
+        record,
+        &spec.redeem_script,
+        backup,
+        &owner_backup,
+        &heir_kit,
+    );
 
     let blocks_remaining = match spec.locktime_kind {
         crate::pq_timelock::LocktimeKind::BlockHeight => {
@@ -14456,28 +14480,33 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
         crate::pq_timelock::LocktimeKind::UnixTimestamp => None,
     };
 
-    let response = json!({
-        "kind": "inheritance",
-        "address": spec.address,
-        "label": label,
-        "scriptPubKey": hex_bytes(&spec.script_pubkey),
-        "redeemScript": hex_bytes(&spec.redeem_script),
-        "scriptSize": spec.redeem_script.len(),
-        "sigops": crate::pq_timelock::PQ_TIMELOCK_SIGOPS,
-        "locktime": spec.locktime,
-        "locktimeKind": spec.locktime_kind.as_str(),
-        "timelockEnforcement": "BIP65_OP_CHECKLOCKTIMEVERIFY",
-        "currentHeight": tip_height,
-        "blocksRemaining": blocks_remaining,
-        "ownerPubkey": hex_bytes(&spec.owner_pubkey),
-        "ownerCommit": hex_bytes(&spec.owner_commit),
-        "ownerPreimage": hex_bytes(&spec.owner_preimage),
-        "heirPubkey": hex_bytes(&spec.heir_pubkey),
-        "heirCommit": hex_bytes(&spec.heir_commit),
-        "externalHeir": external_heir,
-        "ownerRecoveryBackup": &owner_backup,
-        "heirRecoveryKit": &heir_kit,
-        "singleUseWarning": "Store the Owner Recovery Backup and Heir Recovery Kit offline (heir branch is unspendable until locktime). Never reuse this hash vault address after spending."
+    let response = saved.map(|()| {
+        if backup.is_some() {
+            return json!({ "address": spec.address });
+        }
+        json!({
+            "kind": "inheritance",
+            "address": spec.address,
+            "label": label,
+            "scriptPubKey": hex_bytes(&spec.script_pubkey),
+            "redeemScript": hex_bytes(&spec.redeem_script),
+            "scriptSize": spec.redeem_script.len(),
+            "sigops": crate::pq_timelock::PQ_TIMELOCK_SIGOPS,
+            "locktime": spec.locktime,
+            "locktimeKind": spec.locktime_kind.as_str(),
+            "timelockEnforcement": "BIP65_OP_CHECKLOCKTIMEVERIFY",
+            "currentHeight": tip_height,
+            "blocksRemaining": blocks_remaining,
+            "ownerPubkey": hex_bytes(&spec.owner_pubkey),
+            "ownerCommit": hex_bytes(&spec.owner_commit),
+            "ownerPreimage": hex_bytes(&spec.owner_preimage),
+            "heirPubkey": hex_bytes(&spec.heir_pubkey),
+            "heirCommit": hex_bytes(&spec.heir_commit),
+            "externalHeir": external_heir,
+            "ownerRecoveryBackup": &owner_backup,
+            "heirRecoveryKit": &heir_kit,
+            "singleUseWarning": "Store the Owner Recovery Backup and Heir Recovery Kit offline (heir branch is unspendable until locktime). Never reuse this hash vault address after spending."
+        })
     });
 
     zeroize::Zeroize::zeroize(&mut owner_wif);
@@ -14492,7 +14521,7 @@ fn rpc_createpqinheritancevault<S: fluxd_storage::KeyValueStore>(
     drop(heir_kit);
     drop(spec);
 
-    Ok(response)
+    response
 }
 
 fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
@@ -14501,6 +14530,15 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
     params: Vec<Value>,
     chain_params: &ChainParams,
 ) -> Result<Value, RpcError> {
+    let request = prepare_clawback(chainstate, &params, chain_params)?;
+    create_clawback(wallet, chain_params, request, None)
+}
+
+fn prepare_clawback<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    params: &[Value],
+    chain_params: &ChainParams,
+) -> Result<timelock::Creation, RpcError> {
     if params.is_empty() || params.len() > 6 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -14599,6 +14637,43 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
     };
     let creation_height = best_block_height.max(0) as u32;
 
+    let locktime = creation_height
+        .checked_add(delay_blocks)
+        .filter(|&n| n < crate::pq_timelock::LOCKTIME_THRESHOLD)
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "computed unlock height must be below 500000000",
+            )
+        })?;
+    Ok(timelock::Creation {
+        kind: crate::pq_timelock::PqTimelockVaultKind::Clawback,
+        locktime,
+        height: creation_height,
+        header_height: Some(best_header_height),
+        external_key: ext_emerg_pubkey,
+        commitment: ext_emerg_commit,
+        label,
+    })
+}
+
+fn create_clawback(
+    wallet: &Mutex<Wallet>,
+    chain_params: &ChainParams,
+    request: timelock::Creation,
+    backup: Option<&timelock::BackupFolder>,
+) -> Result<Value, RpcError> {
+    let timelock::Creation {
+        height: creation_height,
+        header_height,
+        locktime,
+        external_key: ext_emerg_pubkey,
+        commitment: ext_emerg_commit,
+        label,
+        ..
+    } = request;
+    let delay_blocks = locktime - creation_height;
+    let best_header_height = header_height.unwrap_or_default();
     let (hot_sk, hot_pk) = crate::pq_timelock::generate_fresh_keypair()
         .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
     let hot_preimage = crate::pq_timelock::generate_fresh_preimage()
@@ -14668,51 +14743,45 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
         unix_now_secs(),
     );
 
-    {
-        let _pq_lock = crate::pq_vault::pq_vault_lock()
-            .lock()
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "pq vault lock poisoned"))?;
-        let mut guard = wallet
-            .lock()
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
-        guard.require_unlocked_mut().map_err(map_wallet_error)?;
-        let data_dir = guard.data_dir();
-        let mut store =
-            crate::pq_timelock::PqTimelockVaultStore::load_or_create_with_wallet(&data_dir, &guard)
-                .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        store.vaults.retain(|v| v.address != record.address);
-        store.vaults.push(record);
-        store
-            .save_with_wallet(&data_dir, &guard)
-            .map_err(|err| RpcError::new(RPC_INTERNAL_ERROR, err))?;
-        let _ = guard.import_redeem_script(spec.redeem_script.clone());
-    }
+    let saved = timelock::save_created(
+        wallet,
+        record,
+        &spec.redeem_script,
+        backup,
+        &hot_backup,
+        &emergency_kit,
+    );
 
-    let response = json!({
-        "kind": "clawback",
-        "address": spec.address,
-        "label": label,
-        "scriptPubKey": hex_bytes(&spec.script_pubkey),
-        "redeemScript": hex_bytes(&spec.redeem_script),
-        "scriptSize": spec.redeem_script.len(),
-        "sigops": crate::pq_timelock::PQ_TIMELOCK_SIGOPS,
-        "creationHeight": spec.creation_height,
-        "bestHeaderHeight": best_header_height.max(0) as u32,
-        "delayBlocks": spec.delay_blocks,
-        "unlockLocktime": spec.unlock_locktime,
-        "locktime": spec.unlock_locktime,
-        "locktimeKind": "block_height",
-        "timelockEnforcement": "BIP65_OP_CHECKLOCKTIMEVERIFY",
-        "blocksRemaining": spec.delay_blocks,
-        "emergencyPubkey": hex_bytes(&spec.emergency_pubkey),
-        "emergencyCommit": hex_bytes(&spec.emergency_commit),
-        "externalEmergency": external_emergency,
-        "hotPubkey": hex_bytes(&spec.hot_pubkey),
-        "hotCommit": hex_bytes(&spec.hot_commit),
-        "hotPreimage": hex_bytes(&spec.hot_preimage),
-        "hotRecoveryBackup": &hot_backup,
-        "emergencyRecoveryKit": &emergency_kit,
-        "securityNote": "Enforced on live Flux mainnet via BIP 65 OP_CHECKLOCKTIMEVERIFY (0xb1): hot branch cannot spend before unlockLocktime, while the emergency cold key can claw back immediately at any height. Emergency secrets are NOT persisted on disk and are shown once in emergencyRecoveryKit; store them offline immediately. Anti-theft delay expires at unlockLocktime: move funds before expiry and never deposit into an expired clawback vault."
+    let response = saved.map(|()| {
+        if backup.is_some() {
+            return json!({ "address": spec.address });
+        }
+        json!({
+            "kind": "clawback",
+            "address": spec.address,
+            "label": label,
+            "scriptPubKey": hex_bytes(&spec.script_pubkey),
+            "redeemScript": hex_bytes(&spec.redeem_script),
+            "scriptSize": spec.redeem_script.len(),
+            "sigops": crate::pq_timelock::PQ_TIMELOCK_SIGOPS,
+            "creationHeight": spec.creation_height,
+            "bestHeaderHeight": best_header_height.max(0) as u32,
+            "delayBlocks": spec.delay_blocks,
+            "unlockLocktime": spec.unlock_locktime,
+            "locktime": spec.unlock_locktime,
+            "locktimeKind": "block_height",
+            "timelockEnforcement": "BIP65_OP_CHECKLOCKTIMEVERIFY",
+            "blocksRemaining": spec.delay_blocks,
+            "emergencyPubkey": hex_bytes(&spec.emergency_pubkey),
+            "emergencyCommit": hex_bytes(&spec.emergency_commit),
+            "externalEmergency": external_emergency,
+            "hotPubkey": hex_bytes(&spec.hot_pubkey),
+            "hotCommit": hex_bytes(&spec.hot_commit),
+            "hotPreimage": hex_bytes(&spec.hot_preimage),
+            "hotRecoveryBackup": &hot_backup,
+            "emergencyRecoveryKit": &emergency_kit,
+            "securityNote": "Enforced on live Flux mainnet via BIP 65 OP_CHECKLOCKTIMEVERIFY (0xb1): hot branch cannot spend before unlockLocktime, while the emergency cold key can claw back immediately at any height. Emergency secrets are NOT persisted on disk and are shown once in emergencyRecoveryKit; store them offline immediately. Anti-theft delay expires at unlockLocktime: move funds before expiry and never deposit into an expired clawback vault."
+        })
     });
 
     zeroize::Zeroize::zeroize(&mut hot_wif);
@@ -14727,7 +14796,7 @@ fn rpc_createpqclawbackvault<S: fluxd_storage::KeyValueStore>(
     drop(emergency_kit);
     drop(spec);
 
-    Ok(response)
+    response
 }
 
 fn parse_timelock_vault_kind_str(
@@ -14752,6 +14821,14 @@ fn rpc_importpqtimelockvault(
     params: Vec<Value>,
     chain_params: &ChainParams,
 ) -> Result<Value, RpcError> {
+    let record = prepare_timelock_import(&params, chain_params)?;
+    save_timelock_import(wallet, &record)
+}
+
+fn prepare_timelock_import(
+    params: &[Value],
+    chain_params: &ChainParams,
+) -> Result<crate::pq_timelock::PqTimelockVaultRecord, RpcError> {
     if params.is_empty() || params.len() > 3 {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -14980,6 +15057,41 @@ fn rpc_importpqtimelockvault(
     let label = explicit_label.or(kit_label);
     let canonical_redeem_hex = hex_bytes(&redeem_script);
 
+    Ok(crate::pq_timelock::PqTimelockVaultRecord {
+        kind,
+        address,
+        label,
+        redeem_script_hex: canonical_redeem_hex,
+        locktime: parsed.locktime,
+        locktime_kind: parsed.locktime_kind(),
+        creation_height,
+        delay_blocks,
+        immediate_pubkey_hex: hex_bytes(&parsed.immediate_pubkey),
+        immediate_commit_hex: hex_bytes(&parsed.immediate_commit),
+        immediate_privkey_wif: None,
+        immediate_preimage_hex: None,
+        delayed_pubkey_hex: hex_bytes(&parsed.delayed_pubkey),
+        delayed_commit_hex: hex_bytes(&parsed.delayed_commit),
+        delayed_privkey_wif: None,
+        delayed_preimage_hex: None,
+        created_at: unix_now_secs(),
+        archived: false,
+        spent_txid: None,
+        spent_branch: None,
+        pending_spend_txid: None,
+        pending_spend_branch: None,
+    })
+}
+
+fn save_timelock_import(
+    wallet: &Mutex<Wallet>,
+    record: &crate::pq_timelock::PqTimelockVaultRecord,
+) -> Result<Value, RpcError> {
+    let redeem_script = bytes_from_hex(&record.redeem_script_hex)
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "invalid redeem script"))?;
+    let script_pubkey = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
+    let address = &record.address;
+    let label = &record.label;
     // Store ONLY public watch/spend metadata under strict lock order:
     // pq_vault_lock -> ssp_vault_lock -> wallet. Never persist private keys or preimages on import.
     let already_existed = {
@@ -14992,16 +15104,17 @@ fn rpc_importpqtimelockvault(
         let mut guard = wallet
             .lock()
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        guard.require_unlocked_mut().map_err(map_wallet_error)?;
         let data_dir = guard.data_dir();
         let mut store =
             crate::pq_timelock::PqTimelockVaultStore::load_or_create_with_wallet(&data_dir, &guard)
                 .map_err(|err| RpcError::new(RPC_WALLET_UNLOCK_NEEDED, err))?;
 
-        let existing = store.vaults.iter_mut().find(|v| v.address == address);
+        let existing = store.vaults.iter_mut().find(|v| &v.address == address);
         let existed = if let Some(rec) = existing {
             if !rec
                 .redeem_script_hex
-                .eq_ignore_ascii_case(&canonical_redeem_hex)
+                .eq_ignore_ascii_case(&record.redeem_script_hex)
             {
                 return Err(RpcError::new(
                     RPC_INVALID_PARAMETER,
@@ -15015,32 +15128,7 @@ fn rpc_importpqtimelockvault(
             }
             true
         } else {
-            store
-                .vaults
-                .push(crate::pq_timelock::PqTimelockVaultRecord {
-                    kind,
-                    address: address.clone(),
-                    label: label.clone(),
-                    redeem_script_hex: canonical_redeem_hex.clone(),
-                    locktime: parsed.locktime,
-                    locktime_kind: parsed.locktime_kind(),
-                    creation_height,
-                    delay_blocks,
-                    immediate_pubkey_hex: hex_bytes(&parsed.immediate_pubkey),
-                    immediate_commit_hex: hex_bytes(&parsed.immediate_commit),
-                    immediate_privkey_wif: None,
-                    immediate_preimage_hex: None,
-                    delayed_pubkey_hex: hex_bytes(&parsed.delayed_pubkey),
-                    delayed_commit_hex: hex_bytes(&parsed.delayed_commit),
-                    delayed_privkey_wif: None,
-                    delayed_preimage_hex: None,
-                    created_at: unix_now_secs(),
-                    archived: false,
-                    spent_txid: None,
-                    spent_branch: None,
-                    pending_spend_txid: None,
-                    pending_spend_branch: None,
-                });
+            store.vaults.push(record.clone());
             false
         };
         store
@@ -15053,17 +15141,17 @@ fn rpc_importpqtimelockvault(
     Ok(json!({
         "imported": true,
         "alreadyExisted": already_existed,
-        "kind": kind.as_str(),
+        "kind": record.kind.as_str(),
         "address": address,
         "label": label,
         "scriptPubKey": hex_bytes(&script_pubkey),
-        "redeemScript": canonical_redeem_hex,
-        "locktime": parsed.locktime,
-        "locktimeKind": parsed.locktime_kind().as_str(),
-        "immediatePubkey": hex_bytes(&parsed.immediate_pubkey),
-        "immediateCommit": hex_bytes(&parsed.immediate_commit),
-        "delayedPubkey": hex_bytes(&parsed.delayed_pubkey),
-        "delayedCommit": hex_bytes(&parsed.delayed_commit),
+        "redeemScript": record.redeem_script_hex,
+        "locktime": record.locktime,
+        "locktimeKind": record.locktime_kind.as_str(),
+        "immediatePubkey": record.immediate_pubkey_hex,
+        "immediateCommit": record.immediate_commit_hex,
+        "delayedPubkey": record.delayed_pubkey_hex,
+        "delayedCommit": record.delayed_commit_hex,
         "watchOnlyImported": true,
     }))
 }
@@ -15409,7 +15497,59 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         (addr, branch, dest, fee_zat, wif, pre, rs, allow_high_fees)
     };
 
-    const MAX_TIMELOCK_SWEEP_FEE_ZAT: i64 = 100_000_000;
+    submit_timelock_sweep(
+        chainstate,
+        mempool,
+        mempool_policy,
+        mempool_metrics,
+        fee_estimator,
+        mempool_flags,
+        wallet,
+        timelock::Withdrawal {
+            vault_addr,
+            branch,
+            destination,
+            requested_fee_zat,
+        },
+        timelock::Overrides {
+            wif: override_wif,
+            preimage: override_preimage_hex,
+        },
+        override_redeem_script_hex,
+        allow_high_fees,
+        None,
+        chain_params,
+        tx_announce,
+    )
+}
+
+fn submit_timelock_sweep<S: fluxd_storage::KeyValueStore>(
+    chainstate: &ChainState<S>,
+    mempool: &Mutex<Mempool>,
+    mempool_policy: &MempoolPolicy,
+    mempool_metrics: &MempoolMetrics,
+    fee_estimator: &Mutex<FeeEstimator>,
+    mempool_flags: &ValidationFlags,
+    wallet: &Mutex<Wallet>,
+    request: timelock::Withdrawal,
+    secrets: timelock::Overrides,
+    override_redeem_script_hex: Option<String>,
+    allow_high_fees: bool,
+    reviewed: Option<&timelock::SweepPlan>,
+    chain_params: &ChainParams,
+    tx_announce: &broadcast::Sender<Hash256>,
+) -> Result<Value, RpcError> {
+    let timelock::Withdrawal {
+        ref vault_addr,
+        branch,
+        ref destination,
+        requested_fee_zat,
+    } = request;
+    let timelock::Overrides {
+        wif: override_wif,
+        preimage: override_preimage_hex,
+    } = secrets;
+    use timelock::MAX_TIMELOCK_SWEEP_FEE_ZAT;
     if !allow_high_fees && requested_fee_zat > MAX_TIMELOCK_SWEEP_FEE_ZAT {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
@@ -15419,7 +15559,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
         ));
     }
 
-    let to_script = address_to_script_pubkey(&destination, chain_params.network)
+    let to_script = address_to_script_pubkey(destination, chain_params.network)
         .map_err(|_| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "invalid destination address"))?;
 
     // Resolve vault metadata and branch signing secrets. If `redeem_script_hex` is supplied,
@@ -15440,7 +15580,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
 
         let local_rec_idx = store
             .as_ref()
-            .and_then(|s| s.vaults.iter().position(|v| v.address == vault_addr));
+            .and_then(|s| s.vaults.iter().position(|v| &v.address == vault_addr));
 
         let (kind, locktime, redeem_bytes, local_rec) = if let Some(rs_hex) =
             override_redeem_script_hex.as_deref()
@@ -15463,7 +15603,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                         "failed to derive P2SH address from redeem_script_hex",
                     )
                 })?;
-            if derived_addr != vault_addr {
+            if &derived_addr != vault_addr {
                 return Err(RpcError::new(
                     RPC_INVALID_PARAMETER,
                     format!(
@@ -15581,7 +15721,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                         "failed to derive P2SH address from stored redeem_script_hex",
                     )
                 })?;
-            if derived_addr != vault_addr {
+            if &derived_addr != vault_addr {
                 let alert = format!(
                     "SECURITY ALERT: stored redeem_script_hex for time-locked vault '{vault_addr}' derives P2SH address '{derived_addr}'. Possible local vault tampering"
                 );
@@ -15629,10 +15769,14 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                 zeroize::Zeroizing::new(stored.ok_or_else(|| {
                     RpcError::new(
                         RPC_WALLET_ERROR,
-                        format!(
-                            "no local private key stored for '{}' branch; supply override_privkey_wif",
-                            branch.as_str()
-                        ),
+                        if reviewed.is_some() {
+                            format!("Choose a Kit file or Key file with the {} private key.", branch.as_str())
+                        } else {
+                            format!(
+                                "no local private key stored for '{}' branch; supply override_privkey_wif",
+                                branch.as_str()
+                            )
+                        },
                     )
                 })?)
             }
@@ -15654,10 +15798,14 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
                 zeroize::Zeroizing::new(stored.ok_or_else(|| {
                     RpcError::new(
                         RPC_WALLET_ERROR,
-                        format!(
-                            "no local preimage stored for '{}' branch; supply override_preimage_hex",
-                            branch.as_str()
-                        ),
+                        if reviewed.is_some() {
+                            format!("Choose a Kit file or Secret file with the {} preimage.", branch.as_str())
+                        } else {
+                            format!(
+                                "no local preimage stored for '{}' branch; supply override_preimage_hex",
+                                branch.as_str()
+                            )
+                        },
                     )
                 })?)
             }
@@ -15684,128 +15832,56 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
 
     let expected_spk = crate::pq_vault::pq_vault_script_pubkey(&redeem_script);
 
-    // Collect ONLY confirmed UTXOs so unconfirmed dust/double-spend outputs cannot taint sweeps.
-    let all_utxos = collect_wallet_utxos(
+    let plan = timelock::plan_sweep(
         chainstate,
         mempool,
-        std::slice::from_ref(&expected_spk),
-        false,
+        mempool_policy,
+        chain_params,
+        &request,
+        expected_spk,
+        to_script,
+        vault_locktime,
+        allow_high_fees,
     )?;
-    let confirmed_utxos: Vec<WalletUtxoRow> = all_utxos
-        .into_iter()
-        .filter(|u| u.confirmations > 0)
-        .collect();
-    let total_confirmed_utxos = confirmed_utxos.len();
-    let mut spendable: Vec<WalletUtxoRow> = confirmed_utxos
-        .into_iter()
-        .filter(|u| {
-            !u.is_coinbase || u.confirmations >= fluxd_consensus::constants::COINBASE_MATURITY
-        })
-        .collect();
-    if spendable.is_empty() {
-        return Err(RpcError::new(
-            RPC_TRANSACTION_ERROR,
-            "Time-locked vault has no confirmed spendable UTXOs",
-        ));
+    if let Some(expected) = reviewed {
+        if &plan != expected {
+            return Err(RpcError::new(
+                RPC_TRANSACTION_ERROR,
+                "The vault, inputs, fee or tip changed. Review the withdrawal again.",
+            ));
+        }
+        plan.check_ready(chainstate, chain_params)?;
     }
-    spendable.sort_by(|a, b| {
-        b.value
-            .cmp(&a.value)
-            .then_with(|| a.outpoint.hash.cmp(&b.outpoint.hash))
-            .then_with(|| a.outpoint.index.cmp(&b.outpoint.index))
-    });
-    if spendable.len() > vault_spends::MAX_SWEEP_INPUTS {
-        spendable.truncate(vault_spends::MAX_SWEEP_INPUTS);
-    }
-    let swept_all_confirmed = spendable.len() == total_confirmed_utxos;
-
-    let est_tx_bytes: i64 = 120 + (spendable.len() as i64) * 265;
-    let min_relay_fee_kb = mempool_policy.min_relay_fee_per_kb.max(1_000);
-    let size_scaled_fee = ((est_tx_bytes.saturating_mul(min_relay_fee_kb)) + 999) / 1000;
-    let effective_fee = requested_fee_zat.max(size_scaled_fee);
-    if !allow_high_fees && effective_fee > MAX_TIMELOCK_SWEEP_FEE_ZAT {
-        return Err(RpcError::new(
-            RPC_INVALID_PARAMETER,
-            format!(
-                "requested fee {effective_fee} zat exceeds maximum safety cap ({MAX_TIMELOCK_SWEEP_FEE_ZAT} zat = 1.0 FLUX); pass allowhighfees=true to override"
-            ),
-        ));
-    }
-
-    let total_in: i64 = spendable
-        .iter()
-        .try_fold(0i64, |acc, u| acc.checked_add(u.value))
-        .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "UTXO sum overflow"))?;
-    let send_zat = total_in.saturating_sub(effective_fee);
-    if send_zat < 546 {
-        return Err(RpcError::new(
-            RPC_TRANSACTION_ERROR,
-            "Time-locked vault balance is too small to cover fee above dust threshold",
-        ));
-    }
-
-    let tip_height = chainstate
-        .best_block()
-        .map_err(map_internal)?
-        .map(|tip| tip.height)
-        .unwrap_or(0);
-    let next_height = tip_height.saturating_add(1);
-    let branch_id = current_epoch_branch_id(next_height, &chain_params.consensus.upgrades);
-    let expiry_height = if network_upgrade_active(
-        next_height,
-        &chain_params.consensus.upgrades,
-        UpgradeIndex::Acadia,
-    ) {
-        (next_height.saturating_add(40)) as u32
-    } else {
-        0
-    };
-
-    let tx_lock_time = if branch.is_delayed() {
-        vault_locktime
-    } else {
-        0
-    };
-    let mut tx = Transaction {
-        f_overwintered: true,
-        version: 4,
-        version_group_id: fluxd_primitives::transaction::SAPLING_VERSION_GROUP_ID,
-        vin: spendable
-            .iter()
-            .map(|u| TxIn {
-                prevout: u.outpoint.clone(),
-                script_sig: Vec::new(),
-                sequence: crate::pq_timelock::CLTV_NON_FINAL_SEQUENCE,
-            })
-            .collect(),
-        vout: vec![TxOut {
-            value: send_zat,
-            script_pubkey: to_script,
-        }],
-        lock_time: tx_lock_time,
-        expiry_height,
-        value_balance: 0,
-        shielded_spends: Vec::new(),
-        shielded_outputs: Vec::new(),
-        join_splits: Vec::new(),
-        join_split_pub_key: [0u8; 32],
-        join_split_sig: [0u8; 64],
-        binding_sig: [0u8; 64],
-        fluxnode: None,
-    };
-
-    for (idx, utxo) in spendable.iter().enumerate() {
-        crate::pq_timelock::sign_pq_timelock_spend(
-            &mut tx,
-            idx,
-            utxo.value,
-            branch_id,
-            branch,
-            &secret_key,
-            &preimage,
-            &redeem_script,
-        )
-        .map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
+    let timelock::SweepPlan {
+        mut tx,
+        spendable,
+        branch_id,
+        effective_fee,
+        tip_height,
+        swept_all_confirmed,
+        ..
+    } = plan;
+    let send_zat = tx.vout[0].value;
+    {
+        // A wallet can lock while a full UTXO scan runs. Guard signing only,
+        // releasing this mutex before disclosure bookkeeping or submission.
+        let mut guard = wallet
+            .lock()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "wallet lock poisoned"))?;
+        for (idx, utxo) in spendable.iter().enumerate() {
+            guard.require_unlocked_mut().map_err(map_wallet_error)?;
+            crate::pq_timelock::sign_pq_timelock_spend(
+                &mut tx,
+                idx,
+                utxo.value,
+                branch_id,
+                branch,
+                &secret_key,
+                &preimage,
+                &redeem_script,
+            )
+            .map_err(|err| RpcError::new(RPC_TRANSACTION_ERROR, err))?;
+        }
     }
     drop(preimage);
 
@@ -15826,7 +15902,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     let inputs = vault_spends::sweep_inputs(&spendable, swept_all_confirmed);
     vault_spends::record(
         wallet,
-        &vault_addr,
+        vault_addr,
         &txid_hex,
         &inputs,
         Some(branch),
@@ -15852,7 +15928,7 @@ fn rpc_spendpqtimelockvault<S: fluxd_storage::KeyValueStore>(
     if swept_all_confirmed {
         vault_spends::submitted(
             wallet,
-            &vault_addr,
+            vault_addr,
             &txid_hex,
             &inputs,
             Some(branch),

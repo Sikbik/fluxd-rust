@@ -224,12 +224,10 @@ pub(super) fn draw(
     ])
     .areas(area);
     chain_summary(frame, plots, state, header);
-    if tiles > 0 {
-        draw_monitor_kpi_strip(frame, plots, state, summary, kpis);
-    }
+    let mut interval_avg = None;
     if charts.height >= 4 {
         if near_tip {
-            draw_recent_blocks(frame, plots, state, charts);
+            interval_avg = draw_recent_blocks(frame, plots, state, charts);
         } else {
             let (left, right) = if charts.width >= 72 {
                 let [a, _, b] = Layout::horizontal([
@@ -272,6 +270,9 @@ pub(super) fn draw(
                 );
             }
         }
+    }
+    if tiles > 0 {
+        draw_monitor_kpi_strip(frame, plots, state, summary, kpis, interval_avg);
     }
     if activity.height < 3 {
         return;
